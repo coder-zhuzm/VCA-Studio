@@ -1,170 +1,67 @@
-# VCA-Studio
+# VCA-Studio V2
 
-VCA-Studio 是桌面级 **AI 翻唱编排工作台**：单模型翻唱、多模型混唱、片段时间轴、局部重渲染与原唱解析 MVP 已接入后端；详细阶段说明见 [VCA_IMPLEMENTATION_ROADMAP.md](./VCA_IMPLEMENTATION_ROADMAP.md)，从当前 MVP 到完整版与长期演进的规划见 [PRODUCT_PLAN.md](./PRODUCT_PLAN.md)。
+面向个人高质量翻唱、改词、改音高与自定义声学模型训练的生产力工作台。
+采用 **「`app/` 本地轻量控制面 + `worker/` 三端统一重算力执行面」** 进程级解耦架构，原生适配：
 
-## 当前进度（2026-07-26）
+- **macOS 开发机**：本地控制面 + 轻量单句调试 + 前端工作台
+- **Windows 台式机 (`RTX 2060 SUPER 8GB`)**：严格串行模型加载与 `VRAMGuard` 显存守卫，峰值显存 `<5.5GB`
+- **Google Colab (`NVIDIA L4 24GB`)**：通过官方 Google Drive 投递箱（`jobs_inbox / jobs_outbox`）+ `models_cache` 持久化缓存运行（**无任何内网穿透**）
+- **AutoDL (`RTX 4090 24GB`)**：SSH 端口转发 + SFTP 自动同步 + 队列清空自动关机省费
 
-> ⚠️ 状态分两级：**代码完成** ≠ **真机验证**。推理全链路（RVC / SVC / UVR）尚未在配置好 runtime 的真机上验收，验收前不视为可用。
+---
 
-**后端（代码完成）**：P0 单模型闭环、So-VITS-SVC 双引擎（`svc_worker.py` 直驱 `infer_tool.Svc`）、P1 多模型整轨推理 + 绝对时间轴拼接、合唱/limiter、`rerender_work`（缺缓存时按片段指派补推理）、UVR 分离（可降级）、模型链接/ZIP 导入、音高解析与歌词对齐 API。
+## 核心特性
 
-**2026-07-26 审计修复**：RVC CLI 改为 rvc-python 真实接口（`cli -i/-o/-mp` + `-de` 设备传递）；SVC 弃用猜测式 CLI 改走 worker，speaker 改为名称字符串；拼接改为绝对时间轴（前导/gap/尾部静音、片段格式统一）；崩溃恢复（启动时 running→failed）；新增引擎命令与拼接测试。
+1. **三段式高保真分离 (`worker/pipelines/separate.py`)**
+   - 串行执行：BS-Roformer / Mel-Band 主伴奏分离 → Karaoke 去和声（主唱/和声拆离）→ Mel-Band DeReverb 主唱去混响，每步 `finally` 释放显存。
+2. **干声 80/20 黄金配比体检与建档 (`worker/pipelines/dataset_qc.py`)**
+   - 支持「低音/中音/高音歌曲 + 普通话朗读」分档上传，湿声/串音自动检测抢救、48kHz `-18 LUFS` 归一化、80ms 呼吸缓冲切片（3.5s~10s）、朗读时长默认上限锁定 `20%`（按 SNR 择优），并生成歌手 RMVPE 音域分位数档案 `model_profile.json`。
+3. **自包含 RVC v2 (`48k`) 训练与 FAISS 索引推理 (`worker/pipelines/rvc_core/`)**
+   - 彻底废弃仅支持推理的 `rvc-python`；支持 48k/40k 数据预处理、RMVPE 提 F0、768 维特征、FAISS `.index` 自动构建与校验检索、8G/24G 自适应 Batch 训练及验证集过拟合监控。
+4. **免乐理改高改词与 ACE Studio 双向互通 (`score_reflow.py`, `midi_io.py`, `svs_render.py`)**
+   - 一键智能定调（同性别同步移调 / 跨性别八度贴合）
+   - 分句任意增减字自动排音（连音 `-` 转实字 + 长音符对半切分 + `pypinyin` 歌唱多音字 + 倒字检测）
+   - 默认开启 **Scale Lock（调内防跑调吸附）** 的 Canvas 汉字音高条（按住 `Alt` 临时允许调外半音）
+   - 完整 UTF-8 中文歌词 `.mid` 导出/导入，无缝对接 **ACE Studio**；支持拖回 ACE 导唱干声直接走 48k RVC + 自动混音
+   - 句级 SHA1 增量缓存渲染与交叉淡化拼接
+5. **棚级自动混音与母带 (`worker/pipelines/auto_mix.py`)**
+   - `pyrubberband` 无损伴奏移调 + `pedalboard` 效果器链（90Hz 高通、去齿音、260Hz 减浑浊、10kHz 空气感、双级压缩、25ms 预延迟板式混响）+ 和声轨同/跨性别智能混回 + `pyloudnorm`（`-10.5 LUFS` 热歌 / `-14.0 LUFS` 流媒体）+ `-1.0 dBFS` 真峰值限制器。
 
-**前端**：Runtime / 模型 / 新建翻唱（单模型）/ 作品库 / 时间轴编辑（`/editor/:id`）/ 原唱解析面板 / 从链接导入模型。
+---
 
-**下一步（阻塞级）**：真机配置 Runtime 后全链路验收：RVC、SVC、UVR、ffmpeg 路径正确时，`start_work` 走分离 → 推理 → 混音并写出 `output/final.wav`。
+## 快速开始
 
-### 已实现能力摘要
+### 1. macOS 一键初始化与启动
+```bash
+chmod +x scripts/setup_macos.sh scripts/run_macos.sh
+./scripts/setup_macos.sh
+./scripts/run_macos.sh
+```
+启动后自动打开 `http://127.0.0.1:17860`。
 
-- ✅ React + Vite + TypeScript + Ant Design + pywebview + bridge + mock fallback
-- ✅ JSON 存储、`/runtime` 深度检测（ffmpeg / SVC / RVC / UVR）
-- ✅ `/models` 本地导入 + **从 http(s)/file 链接或 ZIP 导入**
-- ✅ `/create` 三种输入模式、RVC 参数、可选输入 WAV 规范化
-- ✅ `/works` 列表、详情、步骤、进度、日志、重试、导出、打开目录
-- ✅ 后台**串行任务队列**执行 `start_work`
-- ✅ `/editor/:id` 片段表编辑、保存时间轴、局部/整轨重渲染、原唱解析
-- ✅ 多模型 + `segments`：**API/`create_work` 已支持**；创建页 UI 仍以单模型为主
-
-### 已知缺口（产品层）
-
-- 多模型 per-model 参数 UI 仅覆盖变调/Index，SVC 专项参数仍待暴露
-- 长任务无取消能力；原唱解析为同步纯 Python 实现（长音频会卡 UI，视为实验性）
-- 试听走 base64 过桥（大文件内存开销高）；链接导入模型为同步下载
-- 完整多轨波形编辑器、在线曲库、ModelScope 全站、自动安装器、Guide Singer 仍后置
-
-## 已有页面
-
-| 路由 | 状态 | 说明 |
-|---|---|---|
-| `/` | 已实现 | 应用状态、数据目录、最近作品 |
-| `/runtime` | 已实现 | 路径保存、深度检测、单组件重测 |
-| `/models` | 已实现 | 本地导入、检查、链接导入 |
-| `/create` | 已实现 | 单/多模型、LRC 时间轴、创建作品 |
-| `/works` | 已实现 | 作品库、运行中轮询、详情内试听 |
-| `/editor` | 已实现 | 作品选择列表 |
-| `/editor/:id` | 已实现 | 时间轴编辑、重渲染、原唱解析 |
-
-## macOS 快速验收（Apple Silicon / Intel）
-
-1. `/runtime` **本机环境**：Apple Silicon 推荐 **mps**，Intel Mac 推荐 **cpu**
-2. **可选安装**（点「安装」才执行）：
-   - **安装 ffmpeg（Homebrew）**（需已装 `brew`）
-   - **仅检测 ffmpeg**
-   - **RVC 虚拟环境（Apple Silicon / MPS）** 或 **macOS CPU**
-3. 保存并检测 → 导入模型 → `/create` 设备 **mps** 或 **cpu**，优先 **人声+伴奏**
-
-数据目录：`~/Library/Application Support/VCA-Studio/.vca_studio`，日志 `runtime_install.log`。
-
-## Windows 快速验收（例：i5-12400 + RTX 2060 SUPER）
-
-1. 启动桌面应用 → `/runtime` **本机摘要**应见 GPU 与推荐设备 **cuda**
-2. **就绪清单**：检测/安装 **ffmpeg**（winget 安装或「检测并绑定」）→ 状态 `ready`
-3. **就绪清单**：安装 **RVC（CUDA）** → 状态 `ready`（自动写入 `rvc_python`）
-4. `/models` 导入 RVC `.pth` → `/create` 设备默认 **cuda** → 勾选立即开始 → `/works` 试听
-
-UVR / So-VITS-SVC 仍手填路径（本页不提供一键安装）。日志：数据目录下 `runtime_install.log`。
-
-
-## 翻唱核心流程验收（桌面）
-
-1. `/runtime` 配置 **ffmpeg**、**RVC**（`rvc_python`）或 **So-VITS-SVC**（`svc_python` + `sovits_repo` 指向含 `inference/infer_tool.py` 的仓库）；`song` 模式还需 **UVR**
-2. `/models` 导入 **RVC**（`.pth` + 可选 `.index`）或 **SVC**（`G_*.pth` + `config.json`，可选浅扩散）
-3. `/create`：选模型后表单会切换 **RVC / So-VITS-SVC** 参数 → 输入音频 → 默认 **创建后立即开始翻唱**
-4. 跳转 `/works` 等待 `done`，详情中 **试听成品** 或导出 `final.wav`
-
-`vocals` 模式仅输出 AI 干声（`final.wav` = 干声）；`stems` / `song`（分离出伴奏）会走 **推理 → 混音** 并写入 `output/final.wav`。
-
-## 本地启动
-
-### 1. 准备环境
-
-- Python 3.10+
-- Node.js 20.19+
-- Git
-
-### 2. 安装并构建前端
-
+### 2. Windows (`RTX 2060S 8GB`) 一键初始化与启动
+在 PowerShell 中运行：
 ```powershell
-cd web
-npm install
-npm run build
+.\scripts\setup_win_2060s.ps1
+.\scripts\run_win_2060s.ps1
 ```
 
-### 3. 启动桌面应用（生产模式）
+### 3. Google Colab (`L4 24GB`) 云端算力接入
+1. 在 Google Colab 中上传并打开 `notebooks/VCA_Colab_Worker.ipynb`（运行时选择 `L4 GPU`）。
+2. 依次运行 3 个单元格，挂载 Google Drive 并启动 `/content/drive/MyDrive/VCA-Studio/jobs_inbox` 监听。
+3. 在本地 Web UI 的「算力节点配置」页面新增 **Colab Drive 投递箱** 节点，指向本机同步的 Google Drive `VCA-Studio` 目录并设为当前节点。
 
-```powershell
-cd ..\app
-pip install pywebview
-python main.py
+### 4. AutoDL (`RTX 4090`) 云端算力接入
+1. 在 AutoDL 实例启动远端 Worker 服务：
+   ```bash
+   python -m worker.cli serve --host 127.0.0.1 --port 18860
+   ```
+2. 在本地 Web UI「算力节点配置」中新增 **AutoDL SSH 隧道** 节点，填写 SSH 主机/端口/凭据，可勾选「队列清空后自动关机」。
+
+---
+
+## 自动化测试
+```bash
+.venv/bin/python -m pytest -q tests/
+cd web && npm run build
 ```
-
-### 4. 开发模式启动
-
-终端 1：
-
-```powershell
-cd web
-npm install
-npm run dev
-```
-
-终端 2：
-
-```powershell
-cd app
-pip install pywebview
-python main.py --dev
-```
-
-开发模式桌面壳加载 `http://localhost:5173?desktop=1`；浏览器直连 `http://localhost:5173` 使用 mock API。
-
-## Runtime Manager
-
-`/runtime` 为**手动路径 + 检测**，不自动安装完整 AI runtime。
-
-| Key | 说明 |
-|---|---|
-| `ffmpeg_path` / `ffprobe_path` | 留空则尝试 PATH |
-| `svc_python` / `sovits_repo` | So-VITS-SVC |
-| `rvc_python` | RVC |
-| `uvr_python` / `uvr_model_dir` | UVR 分离 |
-
-## 作品流水线（`start_work`）
-
-| 模式 | 行为 |
-|---|---|
-| `song` | UVR 分离（失败可降级为人声=原曲）→ 推理 → 有伴奏则混音 |
-| `vocals` / `stems` | 使用已准备人声 → 推理；`stems` 可与伴奏混音 |
-| 含 `segments` | 各模型整轨推理 → 裁切拼接（含 choir/mute/original）→ 混音 |
-
-作品目录见路线图：`.vca_studio/works/<id>/`（`input/`、`stems/`、`renders/`、`inference/`、`output/`、`run.log`）。
-
-## 技术结构
-
-```text
-VCA-Studio/
-├─ app/
-│  ├─ api/bridge.py
-│  ├─ application/          # work, model, runtime, lrc, stitch, stem_preparer, …
-│  ├─ infrastructure/       # rvc/svc engine, uvr, pitch, model_downloader, …
-│  └─ main.py
-├─ web/src/pages/           # Home, Runtime, Models, Create, Works, Editor
-├─ VCA_IMPLEMENTATION_ROADMAP.md
-├─ PROJECT_COPY_REPORT.md   # 参考项目对齐清单（§10 已与 2026-07-09 代码同步）
-└─ README.md
-```
-
-## 本地数据目录
-
-环境变量 `VCA_DATA_DIR` 可覆盖默认路径（Windows `%APPDATA%/VCA-Studio/.vca_studio` 等）。
-
-## 后续优先（对齐路线图）
-
-1. Create：LRC + 多模型 UI  
-2. Works：运行中轮询 + 试听  
-3. 真机全链路验收（RVC/SVC/UVR）  
-4. Guide Singer、波形多轨编辑器、在线曲库（后置）
-
-## 参考项目
-
-功能规划参考 [SDIJF1521/xb-svcb](https://github.com/SDIJF1521/xb-svcb)。本仓库 MIT，使用第三方模型与 runtime 请遵守各自许可。

@@ -1,0 +1,327 @@
+"""Zero-music-theory phrase lyric reflow, polyphone pinyin, scale lock, and Daozi detection (Section 4.4.2)."""
+
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any
+
+from pypinyin import Style, lazy_pinyin
+
+# Built-in singing polyphone phrase dictionary (common Chinese song lyrics)
+SINGING_POLYPHONE_DICT: dict[str, list[str]] = {
+    "长大": ["zhang", "da"],
+    "长夜": ["chang", "ye"],
+    "音乐": ["yin", "yue"],
+    "快乐": ["kuai", "le"],
+    "曾经": ["ceng", "jing"],
+    "重逢": ["chong", "feng"],
+    "重要": ["zhong", "yao"],
+    "朝霞": ["zhao", "xia"],
+    "朝着": ["chao", "zhe"],
+    "着迷": ["zhao", "mi"],
+    "看着": ["kan", "zhe"],
+    "还有": ["hai", "you"],
+    "还给": ["huan", "gei"],
+    "觉得": ["jue", "de"],
+    "睡觉": ["shui", "jiao"],
+    "寂寞": ["ji", "mo"],
+    "落寞": ["luo", "mo"],
+    "行囊": ["xing", "nang"],
+    "银行": ["yin", "hang"],
+    "倔强": ["jue", "jiang"],
+    "坚强": ["jian", "qiang"],
+    "模样": ["mu", "yang"],
+    "模糊": ["mo", "hu"],
+    "仿佛": ["fang", "fu"],
+    "薄荷": ["bo", "he"],
+    "单薄": ["dan", "bo"],
+}
+
+_CHAR_STRIP_RE = re.compile(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()【】\[\]《》<>—…·~～\-]+")
+MIN_SPLIT_DURATION = 0.12  # seconds
+
+
+def extract_singable_chars(text: str) -> list[str]:
+    """Extract clean singable characters (Chinese Hanzi or single word tokens) from lyric text."""
+    cleaned = _CHAR_STRIP_RE.sub("", text or "")
+    return list(cleaned)
+
+
+def lyrics_to_pinyins(chars: list[str]) -> tuple[list[str], list[int]]:
+    """Convert singable characters to toneless pinyins and Mandarin tone numbers (1-5).
+
+    Applies `SINGING_POLYPHONE_DICT` overrides for common singing polyphones.
+    """
+    if not chars:
+        return [], []
+    joined = "".join(chars)
+    base_py = lazy_pinyin(joined, style=Style.NORMAL, errors="default")
+    tone_py = lazy_pinyin(joined, style=Style.TONE3, neutral_tone_with_five=True, errors="default")
+
+    # Apply singing polyphone overrides
+    py_list = list(base_py)
+    for word, override in SINGING_POLYPHONE_DICT.items():
+        start = 0
+        while True:
+            idx = joined.find(word, start)
+            if idx < 0:
+                break
+            for offset, p in enumerate(override):
+                if idx + offset < len(py_list):
+                    py_list[idx + offset] = p
+            start = idx + len(word)
+
+    tones: list[int] = []
+    for item in tone_py:
+        if item and item[-1].isdigit():
+            tones.append(int(item[-1]))
+        else:
+            tones.append(5)
+
+    # Guarantee 1:1 length with chars
+    while len(py_list) < len(chars):
+        py_list.append(chars[len(py_list)])
+    while len(tones) < len(chars):
+        tones.append(5)
+    return py_list[: len(chars)], tones[: len(chars)]
+
+
+def snap_midi_to_scale(midi: int, scale_pitch_classes: list[int]) -> int:
+    """Snap a MIDI pitch to the nearest pitch class in `scale_pitch_classes` (Scale Lock)."""
+    if not scale_pitch_classes:
+        return int(midi)
+    allowed = {int(pc) % 12 for pc in scale_pitch_classes}
+    if int(midi) % 12 in allowed:
+        return int(midi)
+    for delta in range(1, 7):
+        if (int(midi) + delta) % 12 in allowed:
+            return int(midi) + delta
+        if (int(midi) - delta) % 12 in allowed:
+            return int(midi) - delta
+    return int(midi)
+
+
+def detect_daozi_warnings(notes: list[dict[str, Any]], tones: list[int]) -> list[dict[str, Any]]:
+    """Detect potential Chinese tone-melody clashes (倒字) between adjacent lyric notes."""
+    lyric_notes = [n for n in notes if n.get("type") == "lyric"]
+    warnings: list[dict[str, Any]] = []
+    count = min(len(lyric_notes), len(tones))
+    for i in range(count - 1):
+        n1, n2 = lyric_notes[i], lyric_notes[i + 1]
+        t1, t2 = tones[i], tones[i + 1]
+        m1, m2 = int(n1.get("midi") or 60), int(n2.get("midi") or 60)
+        interval = m2 - m1
+
+        # Tone 3 (low dipping) followed by Tone 1/2 should not drop sharply;
+        # Tone 1 (high level) followed by Tone 3 should not jump steeply upward;
+        # Tone 2 (rising) on a sharp downward leap > 4 semitones;
+        # Tone 4 (falling) on a sharp upward leap > 4 semitones.
+        reason = ""
+        if t1 == 3 and t2 in (1, 2) and interval <= -4:
+            reason = f"「{n1['char']}」(三声)→「{n2['char']}」旋律下行 {interval} 半音，可能倒字"
+        elif t1 == 1 and t2 == 3 and interval >= 5:
+            reason = f"「{n1['char']}」(一声)→「{n2['char']}」(三声)旋律上跳 +{interval} 半音，可能倒字"
+        elif t2 == 2 and interval <= -5:
+            reason = f"「{n2['char']}」(阳平二声)落在大下行 ({interval} 半音) 处，可能听感偏四声"
+        elif t2 == 4 and interval >= 5:
+            reason = f"「{n2['char']}」(去声四声)落在大上行 (+{interval} 半音) 处，可能听感偏二声"
+
+        if reason:
+            warnings.append(
+                {
+                    "note_id": n2.get("id", ""),
+                    "char_index": i + 1,
+                    "char": n2.get("char", ""),
+                    "reason": reason,
+                }
+            )
+    return warnings
+
+
+def _renumber_note_ids(phrase_id: str, notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for idx, note in enumerate(notes):
+        note["id"] = f"{phrase_id}_n{idx + 1:03d}"
+    return notes
+
+
+def reflow_phrase_notes(
+    phrase: dict[str, Any],
+    new_lyrics: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Reflow a single phrase's notes to fit `new_lyrics` with arbitrary add/remove chars.
+
+    Rules (Section 4.4.2):
+      - K == M_lyric: keep slurs intact, 1:1 replace lyric chars & pinyin.
+      - K > M_lyric (Add):
+          1) Convert longest existing `slur` ("-") notes to `lyric` first.
+          2) Split longest notes (>0.35s preferred, >=0.24s fallback) in half while
+             keeping each resulting note >= 0.12s.
+      - K < M_lyric (Remove):
+          1) Merge adjacent same-pitch short fragment notes if possible.
+          2) Convert trailing / shortest transitional lyric notes into `slur` ("-").
+    """
+    updated = copy.deepcopy(phrase)
+    phrase_id = str(updated.get("id") or "phr")
+    notes: list[dict[str, Any]] = [copy.deepcopy(n) for n in (updated.get("notes") or [])]
+
+    chars = extract_singable_chars(new_lyrics)
+    k = len(chars)
+    updated["new_lyrics"] = "".join(chars)
+    updated["dirty"] = True
+
+    if not notes:
+        if k > 0:
+            p_start = float(updated.get("start") or 0.0)
+            p_end = float(updated.get("end") or (p_start + k * 0.35))
+            step = max(MIN_SPLIT_DURATION, (p_end - p_start) / k)
+            pinyins, tones = lyrics_to_pinyins(chars)
+            notes = [
+                {
+                    "id": f"{phrase_id}_n{i + 1:03d}",
+                    "start": round(p_start + i * step, 3),
+                    "end": round(p_start + (i + 1) * step, 3),
+                    "midi": 60,
+                    "char": ch,
+                    "pinyin": py,
+                    "type": "lyric",
+                }
+                for i, (ch, py) in enumerate(zip(chars, pinyins))
+            ]
+            updated["notes"] = notes
+            return updated, detect_daozi_warnings(notes, tones)
+        return updated, []
+
+    if k == 0:
+        for n in notes:
+            if n.get("type") != "rest":
+                n["type"] = "rest"
+                n["char"] = ""
+                n["pinyin"] = ""
+        updated["notes"] = _renumber_note_ids(phrase_id, notes)
+        return updated, []
+
+    active_indices = [i for i, n in enumerate(notes) if n.get("type") != "rest"]
+    lyric_indices = [i for i in active_indices if notes[i].get("type") == "lyric"]
+    m_lyric = len(lyric_indices)
+
+    # Case 1: Add characters (K > M_lyric)
+    if k > m_lyric:
+        deficit = k - m_lyric
+        # Step 1a: Promote existing slurs from longest to shortest
+        slur_indices = [i for i in active_indices if notes[i].get("type") == "slur"]
+        slur_indices.sort(
+            key=lambda i: float(notes[i]["end"]) - float(notes[i]["start"]),
+            reverse=True,
+        )
+        for idx in slur_indices:
+            if deficit <= 0:
+                break
+            notes[idx]["type"] = "lyric"
+            deficit -= 1
+
+        # Step 1b: Split longest notes in half (>0.35s first, then >=0.24s) respecting 0.12s min
+        while deficit > 0:
+            candidates = [
+                (i, float(notes[i]["end"]) - float(notes[i]["start"]))
+                for i in range(len(notes))
+                if notes[i].get("type") in ("lyric", "slur")
+            ]
+            # Prefer > 0.35s
+            preferred = [c for c in candidates if c[1] > 0.35]
+            pool = preferred if preferred else [c for c in candidates if c[1] >= 2.0 * MIN_SPLIT_DURATION]
+            if not pool:
+                break
+            split_idx, dur = max(pool, key=lambda x: x[1])
+            orig = notes[split_idx]
+            mid_t = round(float(orig["start"]) + dur / 2.0, 4)
+            left = copy.deepcopy(orig)
+            left["end"] = mid_t
+            left["type"] = "lyric"
+            right = copy.deepcopy(orig)
+            right["start"] = mid_t
+            right["type"] = "lyric"
+            notes[split_idx : split_idx + 1] = [left, right]
+            deficit -= 1
+
+    # Case 2: Remove characters (K < M_lyric)
+    elif k < m_lyric:
+        surplus = m_lyric - k
+        # Step 2a: Merge adjacent same-pitch short lyric notes (<= 0.30s) first
+        i = 0
+        while surplus > 0 and i < len(notes) - 1:
+            n1, n2 = notes[i], notes[i + 1]
+            if (
+                n1.get("type") == "lyric"
+                and n2.get("type") == "lyric"
+                and int(n1.get("midi") or 0) == int(n2.get("midi") or -1)
+                and (float(n2["start"]) - float(n1["end"])) <= 0.05
+                and (float(n2["end"]) - float(n2["start"])) <= 0.30
+            ):
+                n1["end"] = n2["end"]
+                notes.pop(i + 1)
+                surplus -= 1
+                continue
+            i += 1
+
+        # Step 2b: Convert trailing / shortest non-first lyric notes into slurs ("-")
+        while surplus > 0:
+            cur_lyrics = [idx for idx, n in enumerate(notes) if n.get("type") == "lyric"]
+            if len(cur_lyrics) <= k or len(cur_lyrics) <= 1:
+                break
+            # Never convert the very first lyric note into a slur; pick shortest among remaining
+            # with slight preference for trailing notes
+            removable = cur_lyrics[1:]
+            victim = min(
+                removable,
+                key=lambda idx: (
+                    float(notes[idx]["end"]) - float(notes[idx]["start"]),
+                    -idx,
+                ),
+            )
+            notes[victim]["type"] = "slur"
+            notes[victim]["char"] = "-"
+            notes[victim]["pinyin"] = "-"
+            surplus -= 1
+
+    # Assign chars and pinyins 1:1 to all `lyric` notes
+    final_lyric_indices = [idx for idx, n in enumerate(notes) if n.get("type") == "lyric"]
+    # Truncate or pad if extreme short notes prevented further splitting
+    use_chars = chars[: len(final_lyric_indices)]
+    pinyins, tones = lyrics_to_pinyins(use_chars)
+
+    for pos, note_idx in enumerate(final_lyric_indices):
+        if pos < len(use_chars):
+            notes[note_idx]["char"] = use_chars[pos]
+            notes[note_idx]["pinyin"] = pinyins[pos]
+            notes[note_idx]["type"] = "lyric"
+        else:
+            notes[note_idx]["char"] = "-"
+            notes[note_idx]["pinyin"] = "-"
+            notes[note_idx]["type"] = "slur"
+
+    for n in notes:
+        if n.get("type") == "slur":
+            n["char"] = "-"
+            n["pinyin"] = "-"
+
+    updated["notes"] = _renumber_note_ids(phrase_id, notes)
+    warnings = detect_daozi_warnings(updated["notes"], tones)
+    return updated, warnings
+
+
+def reflow_score_phrase(
+    score: dict[str, Any],
+    phrase_id: str,
+    new_lyrics: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Update a target phrase inside a full `VocalScore` dict."""
+    out = copy.deepcopy(score)
+    phrases = out.get("phrases") or []
+    for idx, phr in enumerate(phrases):
+        if str(phr.get("id")) == str(phrase_id):
+            new_phr, warnings = reflow_phrase_notes(phr, new_lyrics)
+            phrases[idx] = new_phr
+            out["phrases"] = phrases
+            return out, warnings
+    raise KeyError(f"Phrase not found: {phrase_id}")

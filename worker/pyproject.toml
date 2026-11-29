@@ -1,0 +1,38 @@
+[project]
+name = "vca-studio-worker"
+version = "2.0.0"
+description = "VCA-Studio V2 unified compute worker (Local 2060S / Colab L4 / AutoDL 4090)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "soundfile>=0.12.1",
+    "pydantic>=2.9.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pyloudnorm>=0.1.1",
+]
+
+[project.optional-dependencies]
+audio = [
+    "pedalboard>=0.9.16",
+    "pyrubberband>=0.4.0",
+    "librosa>=0.10.2",
+    "faiss-cpu>=1.8.0",
+    "pypinyin>=0.53.0",
+]
+gpu = [
+    "torch>=2.3.0",
+    "torchaudio>=2.3.0",
+    "audio-separator[gpu]>=0.24.0",
+    "faster-whisper>=1.0.3",
+    "onnxruntime-gpu>=1.18.0",
+]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"

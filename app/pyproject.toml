@@ -1,11 +1,28 @@
 [project]
 name = "vca-studio-app"
-version = "0.1.0"
-description = "VCA-Studio desktop backend"
+version = "2.0.0"
+description = "VCA-Studio V2 lightweight local control plane"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "python-multipart>=0.0.12",
+    "httpx>=0.27.0",
+    "mido>=1.3.2",
+    "pypinyin>=0.53.0",
+    "paramiko>=3.5.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+desktop = [
     "pywebview>=6.2.1",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
 ]
 
 [tool.uv]

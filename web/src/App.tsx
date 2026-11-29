@@ -1,49 +1,53 @@
-import { Layout, Menu, Typography } from 'antd'
+import { Layout, Menu, Tag, Typography } from 'antd'
+import { useEffect, useState } from 'react'
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom'
-import { Create } from './pages/Create'
-import { Editor } from './pages/Editor'
-import { EditorPicker } from './pages/EditorPicker'
-import { Home } from './pages/Home'
-import { Models } from './pages/Models'
-import { Runtime } from './pages/Runtime'
-import { Works } from './pages/Works'
+import { type ComputeNode, v2Api } from './api/v2'
+import { ComputeNodes } from './pages/ComputeNodes'
+import { DatasetTrain } from './pages/DatasetTrain'
+import { Workbench } from './pages/Workbench'
 
 const items = [
-  { key: '/', label: <Link to="/">首页</Link> },
-  { key: '/runtime', label: <Link to="/runtime">运行环境</Link> },
-  { key: '/models', label: <Link to="/models">模型管理</Link> },
-  { key: '/create', label: <Link to="/create">新建翻唱</Link> },
-  { key: '/works', label: <Link to="/works">作品库</Link> },
-  { key: '/editor', label: <Link to="/editor">时间轴编辑</Link> },
+  { key: '/workbench', label: <Link to="/workbench">改高改词工作台</Link> },
+  { key: '/train', label: <Link to="/train">干声体检与训练</Link> },
+  { key: '/nodes', label: <Link to="/nodes">算力节点配置</Link> },
 ]
 
 export function App() {
   const location = useLocation()
+  const [activeNode, setActiveNode] = useState<ComputeNode | null>(null)
+
+  useEffect(() => {
+    v2Api
+      .health()
+      .then((res) => setActiveNode(res.active_node))
+      .catch(() => setActiveNode(null))
+  }, [location.pathname])
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
-      <Layout.Sider width={220} theme="dark">
-        <Typography.Title level={4} style={{ color: 'white', padding: '20px 20px 8px', margin: 0 }}>
-          VCA-Studio
+      <Layout.Sider width={210} theme="dark">
+        <Typography.Title level={4} style={{ color: 'white', padding: '18px 18px 6px', margin: 0 }}>
+          VCA-Studio V2
         </Typography.Title>
+        <div style={{ padding: '0 18px 14px' }}>
+          <Tag color={activeNode ? 'green' : 'red'}>
+            {activeNode ? `算力: ${activeNode.name}` : '后端未连接'}
+          </Tag>
+        </div>
         <Menu
           theme="dark"
           mode="inline"
-          selectedKeys={[location.pathname.startsWith('/editor') ? '/editor' : location.pathname]}
+          selectedKeys={[location.pathname]}
           items={items}
         />
       </Layout.Sider>
       <Layout>
-        <Layout.Content style={{ padding: 24 }}>
+        <Layout.Content style={{ padding: 20 }}>
           <Routes>
-            <Route path="/" element={<Home />} />
-            <Route path="/runtime" element={<Runtime />} />
-            <Route path="/models" element={<Models />} />
-            <Route path="/create" element={<Create />} />
-            <Route path="/works" element={<Works />} />
-            <Route path="/editor" element={<EditorPicker />} />
-            <Route path="/editor/:id" element={<Editor />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
+            <Route path="/workbench" element={<Workbench />} />
+            <Route path="/train" element={<DatasetTrain />} />
+            <Route path="/nodes" element={<ComputeNodes />} />
+            <Route path="*" element={<Navigate to="/workbench" replace />} />
           </Routes>
         </Layout.Content>
       </Layout>

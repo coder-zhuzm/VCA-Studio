@@ -9,6 +9,7 @@ const STATUS_COLOR: Record<WorkStatus, string> = {
   running: 'processing',
   done: 'green',
   failed: 'red',
+  cancelled: 'default',
 }
 
 export function Home() {

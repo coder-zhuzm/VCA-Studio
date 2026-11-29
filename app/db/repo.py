@@ -1,0 +1,639 @@
+"""Thread-safe SQLite WAL repository for VCA-Studio V2 control plane."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def _jdump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _jload(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return default
+
+
+class SQLiteRepo:
+    """SQLite WAL-mode repository managing compute_nodes, datasets, models, projects, jobs, settings."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path).expanduser().resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+        with self._lock, self._connect() as conn:
+            conn.executescript(schema_sql)
+            # Ensure a default local compute node always exists
+            row = conn.execute("SELECT id FROM compute_nodes WHERE id = 'node_local'").fetchone()
+            if row is None:
+                now = utc_now()
+                any_active = conn.execute(
+                    "SELECT id FROM compute_nodes WHERE is_active = 1 LIMIT 1"
+                ).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO compute_nodes (id, name, node_type, config_json, status, is_active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "node_local",
+                        "本机算力 (Local)",
+                        "local",
+                        _jdump({"python_executable": "", "device": "auto"}),
+                        "ready",
+                        0 if any_active else 1,
+                        now,
+                        now,
+                    ),
+                )
+
+    def get_journal_mode(self) -> str:
+        with self._connect() as conn:
+            row = conn.execute("PRAGMA journal_mode;").fetchone()
+            return str(row[0]).lower() if row else ""
+
+    # ------------------------------------------------------------------
+    # Compute Nodes
+    # ------------------------------------------------------------------
+    def _row_to_node(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "node_type": row["node_type"],
+            "config": _jload(row["config_json"], {}),
+            "status": row["status"],
+            "is_active": bool(row["is_active"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_compute_nodes(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM compute_nodes ORDER BY is_active DESC, created_at ASC"
+            ).fetchall()
+            return [self._row_to_node(r) for r in rows]
+
+    def get_compute_node(self, node_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM compute_nodes WHERE id = ?", (node_id,)).fetchone()
+            return self._row_to_node(row) if row else None
+
+    def get_active_compute_node(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM compute_nodes WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
+            if row:
+                return self._row_to_node(row)
+            fallback = conn.execute("SELECT * FROM compute_nodes LIMIT 1").fetchone()
+            assert fallback is not None
+            return self._row_to_node(fallback)
+
+    def upsert_compute_node(
+        self,
+        *,
+        name: str,
+        node_type: str,
+        config: dict[str, Any],
+        node_id: str | None = None,
+        status: str = "idle",
+        is_active: bool = False,
+    ) -> dict[str, Any]:
+        if node_type not in ("local", "autodl_ssh", "colab_drive"):
+            raise ValueError(f"Unsupported node_type: {node_type}")
+        nid = node_id or new_id("node")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            if is_active:
+                conn.execute("UPDATE compute_nodes SET is_active = 0")
+            existing = conn.execute("SELECT id FROM compute_nodes WHERE id = ?", (nid,)).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE compute_nodes
+                    SET name = ?, node_type = ?, config_json = ?, status = ?, is_active = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (name, node_type, _jdump(config), status, 1 if is_active else 0, now, nid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO compute_nodes (id, name, node_type, config_json, status, is_active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (nid, name, node_type, _jdump(config), status, 1 if is_active else 0, now, now),
+                )
+            row = conn.execute("SELECT * FROM compute_nodes WHERE id = ?", (nid,)).fetchone()
+            assert row is not None
+            return self._row_to_node(row)
+
+    def set_active_compute_node(self, node_id: str) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM compute_nodes WHERE id = ?", (node_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Compute node not found: {node_id}")
+            conn.execute("UPDATE compute_nodes SET is_active = 0")
+            conn.execute(
+                "UPDATE compute_nodes SET is_active = 1, updated_at = ? WHERE id = ?",
+                (utc_now(), node_id),
+            )
+            updated = conn.execute("SELECT * FROM compute_nodes WHERE id = ?", (node_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_node(updated)
+
+    def delete_compute_node(self, node_id: str) -> bool:
+        if node_id == "node_local":
+            raise ValueError("Cannot delete built-in local compute node")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM compute_nodes WHERE id = ?", (node_id,))
+            if cur.rowcount > 0:
+                active = conn.execute(
+                    "SELECT id FROM compute_nodes WHERE is_active = 1 LIMIT 1"
+                ).fetchone()
+                if active is None:
+                    conn.execute("UPDATE compute_nodes SET is_active = 1 WHERE id = 'node_local'")
+                return True
+            return False
+
+    # ------------------------------------------------------------------
+    # Datasets
+    # ------------------------------------------------------------------
+    def _row_to_dataset(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "status": row["status"],
+            "files": _jload(row["files_json"], []),
+            "qc_report": _jload(row["qc_report_json"], {}),
+            "output_dir": row["output_dir"],
+            "total_song_sec": float(row["total_song_sec"]),
+            "total_speech_sec": float(row["total_speech_sec"]),
+            "speech_ratio": float(row["speech_ratio"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_dataset(self, name: str, files: list[dict[str, Any]] | None = None, output_dir: str = "") -> dict[str, Any]:
+        did = new_id("ds")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO datasets (id, name, status, files_json, output_dir, created_at, updated_at)
+                VALUES (?, ?, 'draft', ?, ?, ?, ?)
+                """,
+                (did, name.strip() or did, _jdump(files or []), output_dir, now, now),
+            )
+            row = conn.execute("SELECT * FROM datasets WHERE id = ?", (did,)).fetchone()
+            assert row is not None
+            return self._row_to_dataset(row)
+
+    def list_datasets(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM datasets ORDER BY created_at DESC").fetchall()
+            return [self._row_to_dataset(r) for r in rows]
+
+    def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+            return self._row_to_dataset(row) if row else None
+
+    def update_dataset(self, dataset_id: str, **fields: Any) -> dict[str, Any]:
+        mapping = {
+            "name": "name",
+            "status": "status",
+            "files": ("files_json", _jdump),
+            "qc_report": ("qc_report_json", _jdump),
+            "output_dir": "output_dir",
+            "total_song_sec": "total_song_sec",
+            "total_speech_sec": "total_speech_sec",
+            "speech_ratio": "speech_ratio",
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in fields.items():
+            if k not in mapping:
+                continue
+            col = mapping[k]
+            if isinstance(col, tuple):
+                sets.append(f"{col[0]} = ?")
+                vals.append(col[1](v))
+            else:
+                sets.append(f"{col} = ?")
+                vals.append(v)
+        sets.append("updated_at = ?")
+        vals.append(utc_now())
+        vals.append(dataset_id)
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE datasets SET {', '.join(sets)} WHERE id = ?", vals)
+            row = conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Dataset not found: {dataset_id}")
+            return self._row_to_dataset(row)
+
+    def delete_dataset(self, dataset_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Models
+    # ------------------------------------------------------------------
+    def _row_to_model(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "framework": row["framework"],
+            "sample_rate": int(row["sample_rate"]),
+            "checkpoint_path": row["checkpoint_path"],
+            "index_path": row["index_path"],
+            "profile": _jload(row["profile_json"], {}),
+            "dataset_id": row["dataset_id"],
+            "status": row["status"],
+            "is_default": bool(row["is_default"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_model(
+        self,
+        *,
+        name: str,
+        checkpoint_path: str = "",
+        index_path: str = "",
+        framework: str = "rvc_v2",
+        sample_rate: int = 48000,
+        profile: dict[str, Any] | None = None,
+        dataset_id: str | None = None,
+        status: str = "ready",
+        model_id: str | None = None,
+    ) -> dict[str, Any]:
+        mid = model_id or new_id("mdl")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            has_default = conn.execute("SELECT id FROM models WHERE is_default = 1 LIMIT 1").fetchone()
+            conn.execute(
+                """
+                INSERT INTO models (
+                    id, name, framework, sample_rate, checkpoint_path, index_path,
+                    profile_json, dataset_id, status, is_default, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    name.strip() or mid,
+                    framework,
+                    int(sample_rate),
+                    checkpoint_path,
+                    index_path,
+                    _jdump(profile or {}),
+                    dataset_id,
+                    status,
+                    0 if has_default else 1,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM models WHERE id = ?", (mid,)).fetchone()
+            assert row is not None
+            return self._row_to_model(row)
+
+    def list_models(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM models ORDER BY is_default DESC, created_at DESC"
+            ).fetchall()
+            return [self._row_to_model(r) for r in rows]
+
+    def get_model(self, model_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            return self._row_to_model(row) if row else None
+
+    def update_model(self, model_id: str, **fields: Any) -> dict[str, Any]:
+        mapping = {
+            "name": "name",
+            "checkpoint_path": "checkpoint_path",
+            "index_path": "index_path",
+            "sample_rate": "sample_rate",
+            "profile": ("profile_json", _jdump),
+            "status": "status",
+            "dataset_id": "dataset_id",
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in fields.items():
+            if k not in mapping:
+                continue
+            col = mapping[k]
+            if isinstance(col, tuple):
+                sets.append(f"{col[0]} = ?")
+                vals.append(col[1](v))
+            else:
+                sets.append(f"{col} = ?")
+                vals.append(v)
+        sets.append("updated_at = ?")
+        vals.append(utc_now())
+        vals.append(model_id)
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE models SET {', '.join(sets)} WHERE id = ?", vals)
+            row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Model not found: {model_id}")
+            return self._row_to_model(row)
+
+    def set_default_model(self, model_id: str) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT id FROM models WHERE id = ?", (model_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Model not found: {model_id}")
+            conn.execute("UPDATE models SET is_default = 0")
+            conn.execute(
+                "UPDATE models SET is_default = 1, updated_at = ? WHERE id = ?",
+                (utc_now(), model_id),
+            )
+            updated = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_model(updated)
+
+    def delete_model(self, model_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Projects
+    # ------------------------------------------------------------------
+    def _row_to_project(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "source_audio_path": row["source_audio_path"],
+            "model_id": row["model_id"],
+            "status": row["status"],
+            "stems": _jload(row["stems_json"], {}),
+            "score": _jload(row["score_json"], {}),
+            "mix_params": _jload(row["mix_params_json"], {}),
+            "output_path": row["output_path"],
+            "project_dir": row["project_dir"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_project(
+        self,
+        *,
+        name: str,
+        source_audio_path: str = "",
+        model_id: str | None = None,
+        project_dir: str = "",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        pid = project_id or new_id("prj")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO projects (
+                    id, name, source_audio_path, model_id, status, project_dir, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, 'created', ?, ?, ?)
+                """,
+                (pid, name.strip() or pid, source_audio_path, model_id, project_dir, now, now),
+            )
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+            assert row is not None
+            return self._row_to_project(row)
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            return [self._row_to_project(r) for r in rows]
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return self._row_to_project(row) if row else None
+
+    def update_project(self, project_id: str, **fields: Any) -> dict[str, Any]:
+        mapping = {
+            "name": "name",
+            "source_audio_path": "source_audio_path",
+            "model_id": "model_id",
+            "status": "status",
+            "stems": ("stems_json", _jdump),
+            "score": ("score_json", _jdump),
+            "mix_params": ("mix_params_json", _jdump),
+            "output_path": "output_path",
+            "project_dir": "project_dir",
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in fields.items():
+            if k not in mapping:
+                continue
+            col = mapping[k]
+            if isinstance(col, tuple):
+                sets.append(f"{col[0]} = ?")
+                vals.append(col[1](v))
+            else:
+                sets.append(f"{col} = ?")
+                vals.append(v)
+        sets.append("updated_at = ?")
+        vals.append(utc_now())
+        vals.append(project_id)
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ?", vals)
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Project not found: {project_id}")
+            return self._row_to_project(row)
+
+    def delete_project(self, project_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Jobs
+    # ------------------------------------------------------------------
+    def _row_to_job(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "dataset_id": row["dataset_id"],
+            "model_id": row["model_id"],
+            "job_type": row["job_type"],
+            "node_id": row["node_id"],
+            "status": row["status"],
+            "stage": row["stage"],
+            "progress": float(row["progress"]),
+            "payload": _jload(row["payload_json"], {}),
+            "result": _jload(row["result_json"], {}),
+            "error": row["error"],
+            "logs": _jload(row["logs_json"], []),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_job(
+        self,
+        *,
+        job_type: str,
+        payload: dict[str, Any],
+        node_id: str | None = None,
+        project_id: str | None = None,
+        dataset_id: str | None = None,
+        model_id: str | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        jid = job_id or new_id("job")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, project_id, dataset_id, model_id, job_type, node_id,
+                    status, stage, progress, payload_json, result_json, error, logs_json,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', 'queued', 0.0, ?, '{}', '', '[]', ?, ?)
+                """,
+                (jid, project_id, dataset_id, model_id, job_type, node_id, _jdump(payload), now, now),
+            )
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (jid,)).fetchone()
+            assert row is not None
+            return self._row_to_job(row)
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_job(row) if row else None
+
+    def list_jobs(self, limit: int = 50, project_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if project_id:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (project_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [self._row_to_job(r) for r in rows]
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        status: str | None = None,
+        stage: str | None = None,
+        progress: float | None = None,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+        append_log: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Job not found: {job_id}")
+            logs = _jload(row["logs_json"], [])
+            if append_log is not None:
+                entry = {
+                    "ts": append_log.get("ts") or utc_now(),
+                    "level": append_log.get("level", "info"),
+                    "message": str(append_log.get("message", "")),
+                }
+                logs.append(entry)
+                if len(logs) > 500:
+                    logs = logs[-500:]
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, stage = ?, progress = ?, result_json = ?, error = ?, logs_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status if status is not None else row["status"],
+                    stage if stage is not None else row["stage"],
+                    float(progress) if progress is not None else float(row["progress"]),
+                    _jdump(result) if result is not None else row["result_json"],
+                    error if error is not None else row["error"],
+                    _jdump(logs),
+                    utc_now(),
+                    job_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_job(updated)
+
+    # ------------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------------
+    def get_settings(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
+            return {row["key"]: _jload(row["value_json"], None) for row in rows}
+
+    def set_setting(self, key: str, value: Any) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (key, _jdump(value), utc_now()),
+            )
+        return self.get_settings()

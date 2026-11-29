@@ -1,4 +1,4 @@
-"""App metadata, paths, and runtime helpers."""
+"""VCA-Studio V2 metadata, cross-platform paths, and subprocess helpers."""
 
 from __future__ import annotations
 
@@ -8,9 +8,12 @@ import sys
 from pathlib import Path
 
 APP_NAME = "VCA-Studio"
-APP_TITLE = "VCA-Studio"
-APP_VERSION = "0.1.0"
+APP_TITLE = "VCA-Studio V2"
+APP_VERSION = "2.0.0"
 DATA_DIR_NAME = ".vca_studio"
+
+SERVER_HOST = os.environ.get("VCA_SERVER_HOST", "127.0.0.1")
+SERVER_PORT = int(os.environ.get("VCA_SERVER_PORT", "17860"))
 
 _FROZEN = bool(getattr(sys, "frozen", False))
 if _FROZEN:
@@ -21,7 +24,8 @@ else:
     BUNDLE_DIR = Path(__file__).resolve().parent
 
 ROOT_DIR = BASE_DIR
-DIST_INDEX = BUNDLE_DIR / "web" / "dist" / "index.html" if _FROZEN else ROOT_DIR / "web" / "dist" / "index.html"
+DIST_DIR = BUNDLE_DIR / "web" / "dist" if _FROZEN else ROOT_DIR / "web" / "dist"
+DIST_INDEX = DIST_DIR / "index.html"
 
 
 def _default_data_dir() -> Path:
@@ -38,17 +42,45 @@ def _default_data_dir() -> Path:
 
 
 DATA_DIR = _default_data_dir()
-SETTINGS_DB = DATA_DIR / "settings.json"
+DB_PATH = DATA_DIR / "vca_v2.sqlite3"
 MODELS_DIR = DATA_DIR / "models"
+DATASETS_DIR = DATA_DIR / "datasets"
+PROJECTS_DIR = DATA_DIR / "projects"
+JOBS_DIR = DATA_DIR / "jobs"
+MODELS_CACHE_DIR = Path(
+    os.environ.get("VCA_MODELS_CACHE") or (DATA_DIR / "models_cache")
+).expanduser().resolve()
+
+# Legacy aliases kept for backwards compatibility
+SETTINGS_DB = DATA_DIR / "settings.json"
 MODELS_DB = DATA_DIR / "models.json"
 WORKS_DIR = DATA_DIR / "works"
 WORKS_DB = DATA_DIR / "works.json"
 
 
-def ensure_data_dirs() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    WORKS_DIR.mkdir(parents=True, exist_ok=True)
+def ensure_data_dirs(data_dir: Path | None = None) -> dict[str, Path]:
+    root = (data_dir or DATA_DIR).expanduser().resolve()
+    dirs = {
+        "data": root,
+        "models": root / "models",
+        "datasets": root / "datasets",
+        "projects": root / "projects",
+        "jobs": root / "jobs",
+        "models_cache": Path(os.environ.get("VCA_MODELS_CACHE") or (root / "models_cache")).expanduser().resolve(),
+    }
+    for path in dirs.values():
+        path.mkdir(parents=True, exist_ok=True)
+    return dirs
+
+
+def utf8_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return process env with UTF-8 enforced for cross-platform Chinese/space paths."""
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    if extra:
+        env.update(extra)
+    return env
 
 
 def subprocess_no_window() -> dict:
