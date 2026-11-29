@@ -169,7 +169,16 @@ def health_info() -> dict[str, Any]:
     }
 
 
+def _ensure_venv_bin_on_path() -> None:
+    bin_dir = str(Path(sys.executable).resolve().parent)
+    cur_path = os.environ.get("PATH", "")
+    parts = cur_path.split(os.pathsep) if cur_path else []
+    if bin_dir not in parts:
+        os.environ["PATH"] = bin_dir + (os.pathsep + cur_path if cur_path else "")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_venv_bin_on_path()
     parser = argparse.ArgumentParser(prog="worker.cli", description="VCA-Studio V2 Worker CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -180,6 +189,12 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("health", help="Print worker health and GPU info as JSON")
 
+    dl_p = sub.add_parser("download-models", help="Download RVC v2 (48k) pretrained weights into models_cache")
+    dl_p.add_argument("--cache-dir", default="", help="Target models_cache directory")
+    dl_p.add_argument("--mirror", default="", help="HuggingFace mirror endpoint (default: https://hf-mirror.com)")
+    dl_p.add_argument("--keys", nargs="*", default=None, help="Subset of model keys (f0G48k f0D48k rmvpe contentvec_config contentvec_weights)")
+    dl_p.add_argument("--force", action="store_true", help="Force re-download even if files exist")
+
     serve_p = sub.add_parser("serve", help="Run remote HTTP worker server (for AutoDL)")
     serve_p.add_argument("--host", default="0.0.0.0")
     serve_p.add_argument("--port", type=int, default=18860)
@@ -189,6 +204,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "health":
         print(json.dumps(health_info(), ensure_ascii=False))
+        return 0
+
+    if args.command == "download-models":
+        from .pipelines.rvc_core.model_downloader import download_rvc_base_models
+
+        res = download_rvc_base_models(
+            args.cache_dir,
+            keys=args.keys,
+            hf_endpoint=args.mirror,
+            force=args.force,
+            log_fn=lambda msg: print(msg, flush=True),
+        )
+        print(json.dumps(res, ensure_ascii=False))
         return 0
 
     if args.command == "run":

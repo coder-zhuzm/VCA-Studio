@@ -74,10 +74,14 @@ def ensure_data_dirs(data_dir: Path | None = None) -> dict[str, Path]:
 
 
 def utf8_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Return process env with UTF-8 enforced for cross-platform Chinese/space paths."""
+    """Return process env with UTF-8 enforced and venv Scripts/bin on PATH."""
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    bin_dir = str(Path(sys.executable).resolve().parent)
+    cur_path = env.get("PATH", "")
+    if bin_dir not in cur_path.split(os.pathsep):
+        env["PATH"] = bin_dir + (os.pathsep + cur_path if cur_path else "")
     if extra:
         env.update(extra)
     return env

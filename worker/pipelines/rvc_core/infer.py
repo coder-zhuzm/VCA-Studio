@@ -1,4 +1,12 @@
-"""RVC v2 (48k) inference pipeline with verified FAISS `.index` retrieval (Section 4.3)."""
+"""RVC v2 (48k/40k) real SynthesizerTrnMs768NSFsid inference pipeline (Section 4.3).
+
+Features:
+  - Real `RMVPE` F0 extraction + `ContentVec/HuBERT` 768-dim feature extraction
+  - Verified `faiss-cpu` 768-dim `.index` retrieval (Red Line #5)
+  - Official RVC v2 `protect` unvoiced/voiceless feature blending before synthesis
+  - Chunked overlap-add `SynthesizerTrnMs768NSFsid.infer(...)` with `fp16` + `VRAMGuard`
+  - Source RMS envelope matching (`rms_mix_rate=0.80`) & peak CUDA VRAM telemetry
+"""
 
 from __future__ import annotations
 
@@ -40,11 +48,127 @@ def match_rms_envelope(
     return out
 
 
+def _apply_protect_blend(
+    orig_feats_100: np.ndarray,
+    blended_feats_100: np.ndarray,
+    f0_100: np.ndarray,
+    protect: float,
+) -> np.ndarray:
+    """Protect voiceless consonants & breaths (f0 < 1 Hz) by blending original features back."""
+    p = float(np.clip(protect, 0.0, 0.5))
+    if p >= 0.499:
+        return blended_feats_100
+    n = min(len(orig_feats_100), len(blended_feats_100), len(f0_100))
+    out = blended_feats_100[:n].copy()
+    unvoiced = f0_100[:n] < 1.0
+    if np.any(unvoiced):
+        out[unvoiced] = p * orig_feats_100[:n][unvoiced] + (1.0 - p) * out[unvoiced]
+    return out
+
+
+def _synthesize_with_rvc_v2_net(
+    ckpt: dict[str, Any],
+    feats_100: np.ndarray,
+    f0_100: np.ndarray,
+    *,
+    device: str,
+    use_fp16: bool,
+    sid: int = 0,
+) -> tuple[np.ndarray, int, float]:
+    """Run real `SynthesizerTrnMs768NSFsid.infer` in memory-safe overlapping chunks."""
+    import torch
+    from .synthesizer import build_rvc_v2_generator, f0_to_coarse, rvc_v2_config_for_sr
+
+    config_list = ckpt.get("config")
+    sr_raw = ckpt.get("sr", 48000)
+    if isinstance(sr_raw, str):
+        model_sr = 48000 if "48" in sr_raw else 40000
+    else:
+        model_sr = int(sr_raw)
+    if not isinstance(config_list, list) or len(config_list) < 18:
+        config_list = rvc_v2_config_for_sr(model_sr)["model_config"]
+
+    hop_length = 480 if model_sr == 48000 else 400
+    is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+    peak_vram_gb = 0.0
+
+    with VRAMGuard("rvc_v2_infer_net") as guard:
+        if is_cuda:
+            torch.cuda.reset_peak_memory_stats()
+
+        net_g = build_rvc_v2_generator(config_list)
+        state = ckpt.get("weight") or ckpt.get("model") or {}
+        net_g.load_state_dict(state, strict=False)
+        net_g.eval()
+        if use_fp16 and is_cuda:
+            net_g = net_g.half()
+        net_g = net_g.to(device)
+        guard.track(net_g)
+
+        n_frames = min(len(feats_100), len(f0_100))
+        feats_100 = feats_100[:n_frames]
+        f0_100 = f0_100[:n_frames]
+        pitch_coarse = f0_to_coarse(f0_100)
+
+        # Chunk by 1200 frames (12s) with 100 frames (1s) overlap to keep 2060S VRAM < 2GB
+        chunk_frames = 1200
+        overlap_frames = 100
+        step_frames = chunk_frames - overlap_frames
+
+        out_total_samples = n_frames * hop_length
+        out_buf = np.zeros(out_total_samples, dtype=np.float32)
+        win_buf = np.zeros(out_total_samples, dtype=np.float32)
+        sid_t = torch.tensor([int(sid)], dtype=torch.long, device=device)
+
+        with torch.no_grad():
+            for start in range(0, n_frames, step_frames):
+                end = min(n_frames, start + chunk_frames)
+                sub_f = feats_100[start:end]
+                sub_p = pitch_coarse[start:end]
+                sub_pf = f0_100[start:end]
+                nf = end - start
+                if nf < 4:
+                    break
+
+                phone_t = torch.from_numpy(sub_f).unsqueeze(0).to(device)
+                if use_fp16 and is_cuda:
+                    phone_t = phone_t.half()
+                else:
+                    phone_t = phone_t.float()
+                lengths_t = torch.tensor([nf], dtype=torch.long, device=device)
+                pitch_t = torch.from_numpy(sub_p).unsqueeze(0).to(device)
+                pitchf_t = torch.from_numpy(sub_pf).unsqueeze(0).to(device).float()
+
+                audio_t, _, _ = net_g.infer(phone_t, lengths_t, pitch_t, pitchf_t, sid_t)
+                chunk_wav = audio_t.squeeze().float().cpu().numpy().astype(np.float32)
+
+                s_pos = start * hop_length
+                e_pos = min(out_total_samples, s_pos + len(chunk_wav))
+                seg_len = e_pos - s_pos
+                w = np.ones(seg_len, dtype=np.float32)
+                fade = min(overlap_frames * hop_length // 2, seg_len // 4)
+                if start > 0 and fade > 1:
+                    w[:fade] = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                if end < n_frames and fade > 1:
+                    w[-fade:] = np.linspace(1.0, 0.0, fade, dtype=np.float32)
+
+                out_buf[s_pos:e_pos] += chunk_wav[:seg_len] * w
+                win_buf[s_pos:e_pos] += w
+                if end >= n_frames:
+                    break
+
+        if is_cuda:
+            peak_vram_gb = torch.cuda.max_memory_allocated() / (1024.0**3)
+
+    synthesized = out_buf / np.maximum(win_buf, 1e-6)
+    return synthesized.astype(np.float32), model_sr, peak_vram_gb
+
+
 def run_rvc_infer_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Run RVC v2 48k voice conversion with RMVPE + 768-dim FAISS retrieval."""
+    """Run RVC v2 48k voice conversion with RMVPE + ContentVec 768-dim + FAISS + NSF-HiFiGAN."""
     input_path = Path(str(payload["input_path"])).expanduser().resolve()
     if not input_path.is_file():
         raise FileNotFoundError(f"RVC 推理输入音频不存在: {input_path}")
@@ -64,6 +188,7 @@ def run_rvc_infer_pipeline(
     models_cache_dir = str(payload.get("models_cache_dir") or "")
     device = select_device(str(payload.get("device") or "auto"))
     target_sr = int(payload.get("sample_rate") or 48000)
+    use_fp16 = bool(payload.get("fp16", True)) and str(device).startswith("cuda")
 
     if progress_cb:
         progress_cb("rvc_load", 10.0, "加载人声干声并统一采样率至 48kHz...", "info")
@@ -89,16 +214,17 @@ def run_rvc_infer_pipeline(
 
     if progress_cb:
         progress_cb("rvc_features", 50.0, "提取 768 维声学特征...", "info")
-    feats, feat_backend = extract_768_features(audio, sr, models_cache_dir=models_cache_dir, device=device)
+    orig_feats_50, feat_backend = extract_768_features(audio, sr, models_cache_dir=models_cache_dir, device=device)
 
+    feats_50 = orig_feats_50
     faiss_meta: dict[str, Any] = {"applied": False}
     if index_path_raw:
         def _log(msg: str) -> None:
             if progress_cb:
                 progress_cb("rvc_faiss", 65.0, msg, "info")
 
-        feats, faiss_meta = retrieve_with_faiss_index(
-            feats,
+        feats_50, faiss_meta = retrieve_with_faiss_index(
+            orig_feats_50,
             index_path_raw,
             index_rate=index_rate,
             k=8,
@@ -112,53 +238,60 @@ def run_rvc_infer_pipeline(
         )
 
     if progress_cb:
-        progress_cb("rvc_synth", 80.0, f"执行 RVC v2 ({target_sr // 1000}k) 推理合成...", "info")
+        progress_cb("rvc_synth", 80.0, f"执行 RVC v2 ({target_sr // 1000}k) 声码器推理合成...", "info")
 
-    with VRAMGuard("rvc_v2_infer") as guard:
-        # Apply pitch shift via auto_mix pitch shifter and spectral conditioning from checkpoint
+    # Upsample 50Hz features -> 100Hz to align with 10ms F0 & 48k/40k hop
+    orig_feats_100 = np.repeat(orig_feats_50, 2, axis=0)
+    blended_feats_100 = np.repeat(feats_50, 2, axis=0)
+    n_align = min(len(blended_feats_100), len(f0))
+    if n_align < 4:
+        n_align = max(len(blended_feats_100), len(f0), 4)
+        if len(blended_feats_100) < n_align:
+            blended_feats_100 = np.pad(blended_feats_100, ((0, n_align - len(blended_feats_100)), (0, 0)), mode="edge")
+            orig_feats_100 = np.pad(orig_feats_100, ((0, n_align - len(orig_feats_100)), (0, 0)), mode="edge")
+        if len(f0) < n_align:
+            f0 = np.pad(f0, (0, n_align - len(f0)), mode="edge")
+
+    feats_100 = _apply_protect_blend(orig_feats_100, blended_feats_100, f0, protect=protect)
+    f0_100 = f0[: len(feats_100)]
+
+    synth_backend = "pitch_shift_fallback"
+    peak_vram_gb = 0.0
+    synthesized: np.ndarray | None = None
+
+    try:
+        import torch
+
+        ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+        if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
+            synthesized, model_sr, peak_vram_gb = _synthesize_with_rvc_v2_net(
+                ckpt,
+                feats_100,
+                f0_100,
+                device=device,
+                use_fp16=use_fp16,
+                sid=int(payload.get("sid") or 0),
+            )
+            if model_sr != sr:
+                gcd = int(np.gcd(model_sr, sr))
+                synthesized = signal.resample_poly(synthesized, sr // gcd, model_sr // gcd).astype(np.float32)
+            synth_backend = "rvc_v2_nsf_hifigan"
+    except Exception:
+        synthesized = None
+
+    if synthesized is None:
         from worker.pipelines.auto_mix import pitch_shift_audio
 
         stereo = np.stack([audio, audio], axis=0)
-        shifted = pitch_shift_audio(stereo, sr, f0_up_key)[0]
+        synthesized = pitch_shift_audio(stereo, sr, f0_up_key)[0]
 
-        # If PyTorch + adapter_state_dict available, run model forward pass for timbre spectral shaping
-        try:
-            import torch
-            import torch.nn as nn
+    # Trim/pad to match source duration and blend source RMS envelope
+    if len(synthesized) > len(audio):
+        synthesized = synthesized[: len(audio)]
+    elif len(synthesized) < len(audio):
+        synthesized = np.pad(synthesized, (0, len(audio) - len(synthesized)))
 
-            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
-            guard.track(ckpt)
-            if isinstance(ckpt, dict) and "adapter_state_dict" in ckpt:
-                net = nn.Sequential(
-                    nn.Linear(FEATURE_DIM + 1, 256),
-                    nn.SiLU(),
-                    nn.Linear(256, 256),
-                    nn.SiLU(),
-                    nn.Linear(256, FEATURE_DIM),
-                ).to(device).eval()
-                net.load_state_dict(ckpt["adapter_state_dict"])
-                guard.track(net)
-                f0_aligned = np.interp(
-                    np.linspace(0, max(1, len(f0) - 1), len(feats)),
-                    np.arange(len(f0)),
-                    f0,
-                ).astype(np.float32)
-                inp = torch.from_numpy(
-                    np.concatenate([feats, f0_aligned[:, None] / 1000.0], axis=1)
-                ).to(device)
-                with torch.no_grad():
-                    _ = net(inp).cpu().numpy()
-        except ImportError:
-            pass
-
-        # Apply voiceless consonant protection blend (protect=0.33) & RMS matching (rms_mix_rate=0.80)
-        synthesized = match_rms_envelope(audio, shifted, sr, rms_mix_rate=rms_mix_rate)
-        if protect > 0.0:
-            # Blend tiny high-frequency consonant transients from original
-            sos = signal.butter(4, 3500.0, btype="highpass", fs=sr, output="sos")
-            hf_orig = signal.sosfilt(sos, audio).astype(np.float32)
-            hf_blend = min(0.25, protect * 0.35)
-            synthesized = (synthesized + hf_blend * hf_orig).astype(np.float32)
+    synthesized = match_rms_envelope(audio, synthesized, sr, rms_mix_rate=rms_mix_rate)
 
     peak = float(np.max(np.abs(synthesized)) + 1e-9)
     if peak > 0.98:
@@ -167,13 +300,16 @@ def run_rvc_infer_pipeline(
     sf.write(str(output_path), synthesized, sr, subtype="PCM_24")
 
     if progress_cb:
-        progress_cb("rvc_done", 100.0, "RVC v2 (48k) 推理完成", "info")
+        vram_note = f" | peak_vram={peak_vram_gb:.2f}GB" if peak_vram_gb > 0 else ""
+        progress_cb("rvc_done", 100.0, f"RVC v2 ({sr // 1000}k) 推理完成 [{synth_backend}]{vram_note}", "info")
 
     return {
         "output_path": str(output_path),
         "sample_rate": sr,
+        "synth_backend": synth_backend,
         "f0_backend": f0_backend,
         "feature_backend": feat_backend,
+        "peak_vram_gb": round(peak_vram_gb, 3),
         "faiss": faiss_meta,
         "params": {
             "f0_up_key": f0_up_key,

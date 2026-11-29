@@ -45,7 +45,9 @@ def build_faiss_index(
         index.add(stacked)
         index_type = "FlatL2"
 
-    faiss.write_index(index, str(out_path))
+    # Use Python Unicode I/O + faiss.serialize_index to support Chinese/space paths on Windows
+    data = faiss.serialize_index(index)
+    out_path.write_bytes(data.tobytes())
     return {
         "index_path": str(out_path),
         "index_type": index_type,
@@ -75,7 +77,9 @@ def retrieve_with_faiss_index(
     if q.ndim != 2 or q.shape[1] != expected_dim:
         raise ValueError(f"推理特征维度错误：期望 {expected_dim}，实际 {q.shape}")
 
-    index = faiss.read_index(str(idx_file))
+    # Use Python Unicode I/O + faiss.deserialize_index to support Chinese/space paths on Windows
+    raw_bytes = np.frombuffer(idx_file.read_bytes(), dtype=np.uint8)
+    index = faiss.deserialize_index(raw_bytes)
     if index.d != expected_dim:
         raise ValueError(
             f"FAISS 索引维度与 RVC v2 不匹配：索引维度={index.d}，期望={expected_dim} ({idx_file})"

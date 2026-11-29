@@ -139,22 +139,34 @@ def extract_f0_rmvpe(
             import torch
 
             dev = select_device(device)
+            use_half = str(dev).startswith("cuda")
+            mono = np.mean(audio, axis=-1) if audio.ndim > 1 else audio
+            mono = mono.astype(np.float32)
+            if sr != 16000:
+                gcd = int(np.gcd(sr, 16000))
+                mono = signal.resample_poly(mono, 16000 // gcd, sr // gcd).astype(np.float32)
+
             with VRAMGuard("rmvpe_f0") as guard:
-                ckpt = torch.load(str(weight_path), map_location="cpu", weights_only=False)
-                guard.track(ckpt)
-                # If a TorchScript RMVPE module is provided, run it directly
-                if isinstance(ckpt, torch.jit.ScriptModule):
-                    model = ckpt.to(dev).eval()
-                    guard.track(model)
-                    mono = np.mean(audio, axis=-1) if audio.ndim > 1 else audio
-                    if sr != 16000:
-                        gcd = int(np.gcd(sr, 16000))
-                        mono = signal.resample_poly(mono, 16000 // gcd, sr // gcd).astype(np.float32)
-                    with torch.no_grad():
-                        wav_t = torch.from_numpy(mono).unsqueeze(0).to(dev)
-                        f0_t = model(wav_t)
-                        f0 = f0_t.squeeze().detach().cpu().numpy().astype(np.float32)
-                    backend = "rmvpe_torchscript"
+                from .rmvpe_model import RMVPEInference
+
+                try:
+                    rmvpe_runner = RMVPEInference(str(weight_path), device=dev, is_half=use_half)
+                    guard.track(rmvpe_runner.model)
+                    guard.track(rmvpe_runner.mel_extractor)
+                    f0 = rmvpe_runner.infer_from_audio(mono, thred=0.03)
+                    backend = "rmvpe_cuda" if use_half else "rmvpe_cpu"
+                except Exception:
+                    # Fallback to TorchScript module if a custom scripted rmvpe.pt was supplied
+                    ckpt = torch.load(str(weight_path), map_location="cpu", weights_only=False)
+                    guard.track(ckpt)
+                    if isinstance(ckpt, torch.jit.ScriptModule):
+                        model = ckpt.to(dev).eval()
+                        guard.track(model)
+                        with torch.no_grad():
+                            wav_t = torch.from_numpy(mono).unsqueeze(0).to(dev)
+                            f0_t = model(wav_t)
+                            f0 = f0_t.squeeze().detach().cpu().numpy().astype(np.float32)
+                        backend = "rmvpe_torchscript"
         except Exception:
             f0 = None
 

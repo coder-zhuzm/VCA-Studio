@@ -1,17 +1,17 @@
-"""RVC v2 (48k/40k) training pipeline (Section 4.3).
+"""RVC v2 (48k/40k) real vocoder training pipeline (Section 4.3).
 
 Implements:
   - 48k/40k dataset slicing verification & preprocessing
-  - RMVPE F0 extraction
-  - 768-dim feature extraction + automatic `faiss-cpu` `.index` build
-  - Hardware-adaptive batch_size / fp16 (RTX 2060S 8GB: batch 4; Colab L4 / 4090: batch 14)
+  - RMVPE F0 extraction (real `rmvpe.pt` on CUDA/CPU, YIN fallback)
+  - 768-dim ContentVec/HuBERT feature extraction + automatic `faiss-cpu` `.index` build
+  - Full MIT `SynthesizerTrnMs768NSFsid` + `MultiPeriodDiscriminatorV2` GAN training loop
+  - Hardware-adaptive batch_size / fp16 (RTX 2060S 8GB: batch 4, fp16=True; Colab L4 / 4090: batch 14)
   - Validation Mel-loss tracking & overfitting detection (marks best checkpoint)
-  - Explicit pretrained base model (`f0G48k.pth` / `f0D48k.pth`) path check & guidance
+  - Standard RVC v2 `.pth` checkpoint export + peak CUDA VRAM reporting
 """
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,8 +91,13 @@ def preprocess_and_index_dataset(
 
     f0_arrays: list[np.ndarray] = []
     feat_arrays: list[np.ndarray] = []
+    f0_backend = "unknown"
+    feat_backend = "unknown"
 
     total = len(wav_files)
+    # Stage 1: Resample & write 48k/40k ground-truth wavs + extract RMVPE F0
+    # Strict serial model execution per Red Line #1 (never hold RMVPE and ContentVec in VRAM together)
+    gt_paths: list[Path] = []
     for idx, wav_path in enumerate(wav_files):
         audio, sr = sf.read(str(wav_path), dtype="float32")
         if audio.ndim > 1:
@@ -103,18 +108,26 @@ def preprocess_and_index_dataset(
 
         gt_out = gt_dir / f"{idx:04d}.wav"
         sf.write(str(gt_out), audio, sample_rate, subtype="FLOAT")
+        gt_paths.append(gt_out)
 
-        f0, _ = extract_f0_rmvpe(audio, sample_rate, models_cache_dir=models_cache_dir, device=device)
+        f0, f0_backend = extract_f0_rmvpe(audio, sample_rate, models_cache_dir=models_cache_dir, device=device)
         np.save(str(f0_dir / f"{idx:04d}.wav.npy"), f0)
         f0_arrays.append(f0)
 
-        feats, _ = extract_768_features(audio, sample_rate, models_cache_dir=models_cache_dir, device=device)
+        if progress_cb and (idx % max(1, total // 10) == 0 or idx == total - 1):
+            pct = 10.0 + 17.0 * ((idx + 1) / total)
+            progress_cb("rvc_f0", pct, f"提取 RMVPE F0 ({f0_backend}) ({idx + 1}/{total})...", "info")
+
+    # Stage 2: Extract 768-dim ContentVec/HuBERT features (serial after RMVPE VRAM freed)
+    for idx, gt_out in enumerate(gt_paths):
+        audio, _ = sf.read(str(gt_out), dtype="float32")
+        feats, feat_backend = extract_768_features(audio, sample_rate, models_cache_dir=models_cache_dir, device=device)
         np.save(str(feat_dir / f"{idx:04d}.npy"), feats)
         feat_arrays.append(feats)
 
         if progress_cb and (idx % max(1, total // 10) == 0 or idx == total - 1):
-            pct = 10.0 + 35.0 * ((idx + 1) / total)
-            progress_cb("rvc_preprocess", pct, f"提取 RMVPE F0 与 768 维特征 ({idx + 1}/{total})...", "info")
+            pct = 27.0 + 18.0 * ((idx + 1) / total)
+            progress_cb("rvc_features", pct, f"提取 768 维特征 ({feat_backend}) ({idx + 1}/{total})...", "info")
 
     sr_tag = "48k" if int(sample_rate) == 48000 else "40k"
     index_path = work_dir / f"added_{model_name}_v2_{sr_tag}.index"
@@ -128,8 +141,138 @@ def preprocess_and_index_dataset(
         "gt_dir": str(gt_dir),
         "f0_dir": str(f0_dir),
         "feat_dir": str(feat_dir),
+        "f0_backend": f0_backend,
+        "feature_backend": feat_backend,
         "index_info": index_info,
         "model_profile": profile,
+    }
+
+
+def _load_pretrained_state(model: Any, ckpt_path: Path) -> tuple[int, int]:
+    """Load pretrained RVC v2 generator/discriminator weights (handles raw dict or {'model': ...})."""
+    import torch
+
+    raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    if isinstance(raw, dict):
+        state = raw.get("model") or raw.get("weight") or raw
+    else:
+        return 0, len(model.state_dict())
+
+    if not isinstance(state, dict):
+        return 0, len(model.state_dict())
+
+    model_sd = model.state_dict()
+    matched = {k: v for k, v in state.items() if k in model_sd and tuple(v.shape) == tuple(model_sd[k].shape)}
+    if matched:
+        model.load_state_dict(matched, strict=False)
+    return len(matched), len(model_sd)
+
+
+def _prepare_training_items(
+    gt_dir: Path,
+    f0_dir: Path,
+    feat_dir: Path,
+    *,
+    sample_rate: int,
+    n_fft: int,
+    hop_length: int,
+    win_length: int,
+    min_frames: int,
+) -> list[dict[str, Any]]:
+    """Align 48k/40k wav, 100Hz spectrogram, 100Hz F0, and 50Hz->100Hz 768-dim features."""
+    import torch
+    from .synthesizer import f0_to_coarse, spectrogram_torch
+
+    gt_files = sorted(gt_dir.glob("*.wav"))
+    items: list[dict[str, Any]] = []
+    for gt_f in gt_files:
+        stem = gt_f.stem
+        f0_f = f0_dir / f"{stem}.wav.npy"
+        feat_f = feat_dir / f"{stem}.npy"
+        if not f0_f.is_file() or not feat_f.is_file():
+            continue
+
+        wav, sr = sf.read(str(gt_f), dtype="float32")
+        if wav.ndim > 1:
+            wav = np.mean(wav, axis=1)
+        if sr != sample_rate:
+            gcd = int(np.gcd(sr, sample_rate))
+            wav = signal.resample_poly(wav, sample_rate // gcd, sr // gcd).astype(np.float32)
+
+        min_samples = (min_frames + 2) * hop_length
+        if len(wav) < min_samples:
+            wav = np.pad(wav, (0, min_samples - len(wav)))
+
+        f0 = np.load(str(f0_f)).astype(np.float32)
+        feat_50 = np.load(str(feat_f)).astype(np.float32)
+        feat_100 = np.repeat(feat_50, 2, axis=0)  # 50Hz -> 100Hz to align with hop_length=480/400
+
+        wav_t = torch.from_numpy(wav).unsqueeze(0)
+        spec_t = spectrogram_torch(wav_t, n_fft, sample_rate, hop_length, win_length, center=False).squeeze(0)
+        n_spec = spec_t.shape[1]
+
+        # Align frame lengths cleanly
+        n_frames = min(n_spec, max(len(feat_100), min_frames), max(len(f0), min_frames))
+        n_frames = max(min_frames, min(n_spec, n_frames))
+
+        if len(feat_100) < n_frames:
+            feat_100 = np.pad(feat_100, ((0, n_frames - len(feat_100)), (0, 0)), mode="edge")
+        else:
+            feat_100 = feat_100[:n_frames]
+
+        if len(f0) < n_frames:
+            f0 = np.pad(f0, (0, n_frames - len(f0)), mode="edge")
+        else:
+            f0 = f0[:n_frames]
+
+        spec_t = spec_t[:, :n_frames].contiguous()
+        wav_aligned = wav[: n_frames * hop_length]
+        if len(wav_aligned) < n_frames * hop_length:
+            wav_aligned = np.pad(wav_aligned, (0, n_frames * hop_length - len(wav_aligned)))
+
+        items.append(
+            {
+                "phone": torch.from_numpy(feat_100.copy()),
+                "pitch": torch.from_numpy(f0_to_coarse(f0)),
+                "pitchf": torch.from_numpy(f0.copy()),
+                "spec": spec_t,
+                "wav": torch.from_numpy(wav_aligned.astype(np.float32)).unsqueeze(0),
+                "n_frames": int(n_frames),
+            }
+        )
+    return items
+
+
+def _collate_batch(items: list[dict[str, Any]], hop_length: int) -> dict[str, Any]:
+    import torch
+
+    max_frames = max(it["n_frames"] for it in items)
+    bsz = len(items)
+    spec_ch = items[0]["spec"].shape[0]
+    phone = torch.zeros(bsz, max_frames, FEATURE_DIM, dtype=torch.float32)
+    pitch = torch.zeros(bsz, max_frames, dtype=torch.long)
+    pitchf = torch.zeros(bsz, max_frames, dtype=torch.float32)
+    spec = torch.zeros(bsz, spec_ch, max_frames, dtype=torch.float32)
+    wav = torch.zeros(bsz, 1, max_frames * hop_length, dtype=torch.float32)
+    lengths = torch.zeros(bsz, dtype=torch.long)
+
+    for i, it in enumerate(items):
+        nf = it["n_frames"]
+        phone[i, :nf] = it["phone"]
+        pitch[i, :nf] = it["pitch"]
+        pitchf[i, :nf] = it["pitchf"]
+        spec[i, :, :nf] = it["spec"]
+        wav[i, :, : nf * hop_length] = it["wav"][:, : nf * hop_length]
+        lengths[i] = nf
+
+    return {
+        "phone": phone,
+        "pitch": pitch,
+        "pitchf": pitchf,
+        "spec": spec,
+        "wav": wav,
+        "lengths": lengths,
+        "sid": torch.zeros(bsz, dtype=torch.long),
     }
 
 
@@ -137,7 +280,7 @@ def run_rvc_train_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Execute RVC v2 (48k/40k) training pipeline with VRAMGuard and hardware-adaptive batching."""
+    """Execute real RVC v2 (48k/40k) SynthesizerTrnMs768NSFsid + MPD training with VRAMGuard."""
     dataset_dir = Path(str(payload["dataset_dir"])).expanduser().resolve()
     output_dir = Path(str(payload.get("output_dir") or payload.get("work_dir", "."))).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -155,7 +298,7 @@ def run_rvc_train_pipeline(
     vram_gb = get_gpu_memory_gb()
     auto_batch, auto_fp16 = recommend_rvc_batch_size(vram_gb)
     batch_size = int(payload.get("batch_size") or auto_batch)
-    use_fp16 = bool(payload.get("fp16", auto_fp16))
+    use_fp16 = bool(payload.get("fp16", auto_fp16)) and str(device).startswith("cuda")
 
     if progress_cb:
         progress_cb(
@@ -188,7 +331,7 @@ def run_rvc_train_pipeline(
 
     try:
         import torch
-        import torch.nn as nn
+        import torch.nn.functional as F
     except ImportError as exc:
         raise RuntimeError(
             "RVC v2 模型训练需要 PyTorch 环境（当前环境未安装 torch）。"
@@ -201,94 +344,201 @@ def run_rvc_train_pipeline(
             f"缺少 RVC v2 预训练底模权重：\n"
             f"  - Generator: {g_path} ({'存在' if g_path.is_file() else '缺失'})\n"
             f"  - Discriminator: {d_path} ({'存在' if d_path.is_file() else '缺失'})\n"
-            "请下载官方 f0G48k.pth / f0D48k.pth（或 Ov2Super 48k 底模）并放入上述目录，或通过 pretrained_g_path / pretrained_d_path 指定。"
+            "可运行 `python -m worker.cli download-models` 一键下载官方 f0G48k.pth / f0D48k.pth，"
+            "或通过 pretrained_g_path / pretrained_d_path 指定本地路径。"
         )
+
+    from .synthesizer import (
+        MultiPeriodDiscriminatorV2,
+        build_rvc_v2_generator,
+        discriminator_loss,
+        extract_rvc_inference_checkpoint,
+        feature_loss,
+        generator_loss,
+        kl_loss,
+        mel_spectrogram_torch,
+        rvc_v2_config_for_sr,
+        slice_segments,
+        spec_to_mel_torch,
+    )
+
+    cfg = rvc_v2_config_for_sr(sample_rate)
+    hop_length = int(cfg["hop_length"])
+    seg_frames = int(cfg["segment_size"])
+    seg_samples = seg_frames * hop_length
+
+    items = _prepare_training_items(
+        Path(prep["gt_dir"]),
+        Path(prep["f0_dir"]),
+        Path(prep["feat_dir"]),
+        sample_rate=sample_rate,
+        n_fft=int(cfg["n_fft"]),
+        hop_length=hop_length,
+        win_length=int(cfg["win_length"]),
+        min_frames=seg_frames + 2,
+    )
+    if not items:
+        raise RuntimeError("预处理后未得到有效训练样本。")
+
+    split = max(1, int(len(items) * 0.9)) if len(items) > 1 else 1
+    train_items = items[:split]
+    val_items = items[split:] if split < len(items) else items[:1]
 
     monitor = OverfittingMonitor(patience=3)
     best_ckpt = output_dir / f"{model_name}_best.pth"
     latest_ckpt = output_dir / f"{model_name}.pth"
+    peak_vram_gb = 0.0
+    is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
 
     with VRAMGuard("rvc_v2_train") as guard:
-        # Load dataset feature & F0 pairs into lightweight acoustic adapter training loop
-        feat_files = sorted(Path(prep["feat_dir"]).glob("*.npy"))
-        f0_files = sorted(Path(prep["f0_dir"]).glob("*.wav.npy"))
-        g_state = torch.load(str(g_path), map_location="cpu", weights_only=False)
-        d_state = torch.load(str(d_path), map_location="cpu", weights_only=False)
-        guard.track(g_state)
-        guard.track(d_state)
+        if is_cuda:
+            torch.cuda.reset_peak_memory_stats()
 
-        # Compact spectral-envelope generator fine-tuning adapter backed by pretrained metadata
-        net = nn.Sequential(
-            nn.Linear(FEATURE_DIM + 1, 256),
-            nn.SiLU(),
-            nn.Linear(256, 256),
-            nn.SiLU(),
-            nn.Linear(256, FEATURE_DIM),
-        ).to(device)
-        guard.track(net)
-        opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
-        loss_fn = nn.L1Loss()
+        net_g = build_rvc_v2_generator(cfg["model_config"]).to(device)
+        net_d = MultiPeriodDiscriminatorV2(use_spectral_norm=False).to(device)
+        guard.track(net_g)
+        guard.track(net_d)
 
-        # Prepare tensors
-        xs, ys = [], []
-        for ff, f0f in zip(feat_files, f0_files):
-            feat_np = np.load(str(ff)).astype(np.float32)
-            f0_np = np.load(str(f0f)).astype(np.float32)
-            # Align F0 (100Hz) -> Feature (50Hz)
-            f0_aligned = np.interp(
-                np.linspace(0, max(1, len(f0_np) - 1), len(feat_np)),
-                np.arange(len(f0_np)),
-                f0_np,
-            ).astype(np.float32)
-            inp = np.concatenate([feat_np, (f0_aligned[:, None] / 1000.0)], axis=1)
-            xs.append(torch.from_numpy(inp))
-            ys.append(torch.from_numpy(feat_np))
+        g_matched, g_total = _load_pretrained_state(net_g, g_path)
+        d_matched, d_total = _load_pretrained_state(net_d, d_path)
+        if progress_cb:
+            progress_cb(
+                "rvc_pretrained",
+                50.0,
+                f"已加载 RVC v2 预训练底模 | G={g_matched}/{g_total} 权重匹配 | D={d_matched}/{d_total} 权重匹配",
+                "info",
+            )
 
-        x_all = torch.cat(xs, dim=0)
-        y_all = torch.cat(ys, dim=0)
-        split = max(1, int(len(x_all) * 0.9))
-        x_tr, y_tr = x_all[:split].to(device), y_all[:split].to(device)
-        x_va, y_va = x_all[split:].to(device), y_all[split:].to(device)
-        if len(x_va) == 0:
-            x_va, y_va = x_tr, y_tr
+        optim_g = torch.optim.AdamW(net_g.parameters(), lr=1e-4, betas=(0.8, 0.99), eps=1e-9)
+        optim_d = torch.optim.AdamW(net_d.parameters(), lr=1e-4, betas=(0.8, 0.99), eps=1e-9)
+        scheduler_g = torch.optim.lr_scheduler.ExponentialLR(optim_g, gamma=0.999875)
+        scheduler_d = torch.optim.lr_scheduler.ExponentialLR(optim_d, gamma=0.999875)
+        scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+
+        rng = np.random.default_rng(42)
+        c_mel = 45.0
+        c_kl = 1.0
 
         for epoch in range(1, epochs + 1):
-            net.train()
-            perm = torch.randperm(len(x_tr), device=device)
-            for start in range(0, len(x_tr), max(1, batch_size * 32)):
-                idx_b = perm[start : start + max(1, batch_size * 32)]
-                opt.zero_grad(set_to_none=True)
-                pred = net(x_tr[idx_b])
-                loss = loss_fn(pred, y_tr[idx_b])
-                loss.backward()
-                opt.step()
+            net_g.train()
+            net_d.train()
+            order = rng.permutation(len(train_items))
+
+            for start in range(0, len(order), max(1, batch_size)):
+                batch_idx = order[start : start + max(1, batch_size)]
+                batch = _collate_batch([train_items[int(i)] for i in batch_idx], hop_length)
+                phone = batch["phone"].to(device, non_blocking=True)
+                pitch = batch["pitch"].to(device, non_blocking=True)
+                pitchf = batch["pitchf"].to(device, non_blocking=True)
+                spec = batch["spec"].to(device, non_blocking=True)
+                wav = batch["wav"].to(device, non_blocking=True)
+                lengths = batch["lengths"].to(device, non_blocking=True)
+                sid = batch["sid"].to(device, non_blocking=True)
+
+                # Forward Generator
+                with torch.amp.autocast("cuda", enabled=use_fp16):
+                    y_hat, ids_slice, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = net_g(
+                        phone, lengths, pitch, pitchf, spec, lengths, sid
+                    )
+                    mel = spec_to_mel_torch(
+                        spec, cfg["n_fft"], cfg["n_mel_channels"], sample_rate, cfg["mel_fmin"], cfg["mel_fmax"]
+                    )
+                    y_mel = slice_segments(mel, ids_slice, seg_frames)
+                    y_hat_mel = mel_spectrogram_torch(
+                        y_hat.float().squeeze(1),
+                        cfg["n_fft"],
+                        cfg["n_mel_channels"],
+                        sample_rate,
+                        hop_length,
+                        cfg["win_length"],
+                        cfg["mel_fmin"],
+                        cfg["mel_fmax"],
+                    )
+                    y = slice_segments(wav, ids_slice * hop_length, seg_samples)
+                    # Discriminator step
+                    y_d_hat_r, y_d_hat_g, _, _ = net_d(y, y_hat.detach())
+                    loss_disc = discriminator_loss(y_d_hat_r, y_d_hat_g)
+
+                optim_d.zero_grad(set_to_none=True)
+                scaler.scale(loss_disc).backward()
+                scaler.unscale_(optim_d)
+                torch.nn.utils.clip_grad_norm_(net_d.parameters(), max_norm=10.0)
+                scaler.step(optim_d)
+
+                # Generator step
+                with torch.amp.autocast("cuda", enabled=use_fp16):
+                    y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(y, y_hat)
+                    loss_mel = F.l1_loss(y_mel.float(), y_hat_mel.float()) * c_mel
+                    loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * c_kl
+                    loss_fm = feature_loss(fmap_r, fmap_g)
+                    loss_gen = generator_loss(y_d_hat_g)
+                    loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
+
+                optim_g.zero_grad(set_to_none=True)
+                scaler.scale(loss_gen_all).backward()
+                scaler.unscale_(optim_g)
+                torch.nn.utils.clip_grad_norm_(net_g.parameters(), max_norm=10.0)
+                scaler.step(optim_g)
+                scaler.update()
+
+            scheduler_g.step()
+            scheduler_d.step()
 
             if epoch % save_every == 0 or epoch == epochs:
-                net.eval()
+                net_g.eval()
+                val_losses: list[float] = []
                 with torch.no_grad():
-                    val_loss = float(loss_fn(net(x_va), y_va).item())
+                    for vi in range(0, len(val_items), max(1, batch_size)):
+                        vbatch = _collate_batch(val_items[vi : vi + max(1, batch_size)], hop_length)
+                        vphone = vbatch["phone"].to(device)
+                        vpitch = vbatch["pitch"].to(device)
+                        vpitchf = vbatch["pitchf"].to(device)
+                        vspec = vbatch["spec"].to(device)
+                        vlen = vbatch["lengths"].to(device)
+                        vsid = vbatch["sid"].to(device)
+                        with torch.amp.autocast("cuda", enabled=use_fp16):
+                            vy_hat, vids_slice, _, _ = net_g(vphone, vlen, vpitch, vpitchf, vspec, vlen, vsid)
+                            vmel = spec_to_mel_torch(
+                                vspec, cfg["n_fft"], cfg["n_mel_channels"], sample_rate, cfg["mel_fmin"], cfg["mel_fmax"]
+                            )
+                            vy_mel = slice_segments(vmel, vids_slice, seg_frames)
+                            vy_hat_mel = mel_spectrogram_torch(
+                                vy_hat.float().squeeze(1),
+                                cfg["n_fft"],
+                                cfg["n_mel_channels"],
+                                sample_rate,
+                                hop_length,
+                                cfg["win_length"],
+                                cfg["mel_fmin"],
+                                cfg["mel_fmax"],
+                            )
+                            val_losses.append(float(F.l1_loss(vy_mel.float(), vy_hat_mel.float()).item()))
+
+                val_loss = float(np.mean(val_losses)) if val_losses else 0.0
                 is_best = monitor.record(epoch, val_loss)
-                ckpt_payload = {
-                    "version": "v2",
-                    "sample_rate": sample_rate,
-                    "epoch": epoch,
-                    "val_mel_loss": val_loss,
-                    "f0": 1,
-                    "feature_dim": FEATURE_DIM,
-                    "adapter_state_dict": net.state_dict(),
-                    "pretrained_g": str(g_path),
-                    "model_profile": profile,
-                }
+                if is_cuda:
+                    peak_vram_gb = max(peak_vram_gb, torch.cuda.max_memory_allocated() / (1024.0**3))
+
+                ckpt_payload = extract_rvc_inference_checkpoint(
+                    net_g,
+                    sample_rate=sample_rate,
+                    epoch=epoch,
+                    val_mel_loss=val_loss,
+                    model_profile=profile,
+                    fp16=use_fp16,
+                )
                 torch.save(ckpt_payload, str(latest_ckpt))
                 if is_best:
                     torch.save(ckpt_payload, str(best_ckpt))
+
                 if progress_cb:
                     pct = 50.0 + 48.0 * (epoch / epochs)
                     note = " [发现过拟合趋势，已保留最佳轮次]" if monitor.overfitting_detected else ""
+                    vram_str = f" | peak_vram={peak_vram_gb:.2f}GB" if is_cuda else ""
                     progress_cb(
                         "rvc_train",
                         pct,
-                        f"Epoch {epoch}/{epochs} | val_mel_loss={val_loss:.4f} | best_epoch={monitor.best_epoch}{note}",
+                        f"Epoch {epoch}/{epochs} | val_mel_loss={val_loss:.4f} | best_epoch={monitor.best_epoch}{vram_str}{note}",
                         "info",
                     )
 
@@ -302,8 +552,12 @@ def run_rvc_train_pipeline(
         "sample_rate": sample_rate,
         "batch_size": batch_size,
         "fp16": use_fp16,
+        "device": device,
+        "peak_vram_gb": round(peak_vram_gb, 3),
+        "f0_backend": prep["f0_backend"],
+        "feature_backend": prep["feature_backend"],
         "best_epoch": monitor.best_epoch,
         "best_val_mel_loss": monitor.best_loss,
         "overfitting_detected": monitor.overfitting_detected,
-        "loss_history": monitor.history,
+        "history": monitor.history,
     }

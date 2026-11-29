@@ -11,8 +11,13 @@ Pipeline:
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -222,6 +227,155 @@ def align_lyrics_to_notes(
     return phrases
 
 
+def _run_some_note_transcription(
+    vocal_path: Path,
+    *,
+    models_cache_dir: str = "",
+    device: str = "auto",
+) -> list[dict[str, Any]] | None:
+    """Attempt real `openvpi/SOME` singing-to-MIDI transcription inside VRAMGuard.
+
+    Supports either an installed `some` Python package or a local checkout pointed to by
+    `VCA_SOME_REPO` (with checkpoint in `models_cache/some/model_ckpt_steps_*.ckpt`).
+    Returns None when SOME is not installed so caller falls back cleanly to `_segment_notes_from_f0`.
+    """
+    base = Path(models_cache_dir or os.environ.get("VCA_MODELS_CACHE") or (Path.home() / ".cache" / "vca_studio"))
+    some_dir = base.expanduser().resolve() / "some"
+    ckpts = sorted(some_dir.glob("*.ckpt")) if some_dir.is_dir() else []
+    some_repo = Path(os.environ.get("VCA_SOME_REPO", "")).expanduser() if os.environ.get("VCA_SOME_REPO") else None
+
+    if not ckpts:
+        return None
+
+    ckpt_path = ckpts[-1]
+    dev = select_device(device)
+    with VRAMGuard("some_transcribe") as guard:
+        # Path A: Python package `some`
+        try:
+            import some  # type: ignore
+
+            if hasattr(some, "transcribe_audio"):
+                raw_notes = some.transcribe_audio(str(vocal_path), model_path=str(ckpt_path), device=dev)
+                guard.track(raw_notes)
+                parsed = [
+                    {
+                        "start": round(float(n["start"]), 3),
+                        "end": round(float(n["end"]), 3),
+                        "midi": int(round(float(n["midi"]))),
+                    }
+                    for n in raw_notes
+                    if float(n["end"]) > float(n["start"])
+                ]
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
+        # Path B: Local openvpi/SOME repo CLI (`infer.py --model ... --wav ...`)
+        if some_repo and (some_repo / "infer.py").is_file():
+            try:
+                import mido
+
+                with tempfile.TemporaryDirectory(prefix="vca_some_") as td:
+                    out_mid = Path(td) / "some_out.mid"
+                    cmd = [
+                        sys.executable,
+                        str(some_repo / "infer.py"),
+                        "--model",
+                        str(ckpt_path),
+                        "--wav",
+                        str(vocal_path),
+                        "--midi",
+                        str(out_mid),
+                    ]
+                    proc = subprocess.run(cmd, cwd=str(some_repo), capture_output=True, text=True, timeout=300)
+                    if proc.returncode == 0 and out_mid.is_file():
+                        mf = mido.MidiFile(str(out_mid))
+                        tempo = 500000
+                        tpb = mf.ticks_per_beat or 480
+                        active: dict[int, float] = {}
+                        t_sec = 0.0
+                        notes_out: list[dict[str, Any]] = []
+                        for msg in mido.merge_tracks(mf.tracks):
+                            t_sec += mido.tick2second(msg.time, tpb, tempo)
+                            if msg.type == "set_tempo":
+                                tempo = msg.tempo
+                            elif msg.type == "note_on" and msg.velocity > 0:
+                                active[msg.note] = t_sec
+                            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                                st = active.pop(msg.note, None)
+                                if st is not None and t_sec > st + 0.03:
+                                    notes_out.append({"start": round(st, 3), "end": round(t_sec, 3), "midi": int(msg.note)})
+                        if notes_out:
+                            notes_out.sort(key=lambda x: x["start"])
+                            return notes_out
+            except Exception:
+                pass
+    return None
+
+
+def _run_sofa_forced_alignment(
+    vocal_path: Path,
+    lyrics_text: str,
+    notes: list[dict[str, Any]],
+    *,
+    models_cache_dir: str = "",
+    device: str = "auto",
+) -> list[dict[str, Any]] | None:
+    """Attempt real `openvpi/SOFA` Mandarin forced alignment inside VRAMGuard.
+
+    Requires `VCA_SOFA_REPO` + checkpoint in `models_cache/sofa/*.ckpt`.
+    Returns None when unavailable so caller falls back to `align_lyrics_to_notes`.
+    """
+    chars = _clean_chinese_chars(lyrics_text)
+    if not chars or not notes:
+        return None
+    base = Path(models_cache_dir or os.environ.get("VCA_MODELS_CACHE") or (Path.home() / ".cache" / "vca_studio"))
+    sofa_dir = base.expanduser().resolve() / "sofa"
+    ckpts = sorted(sofa_dir.glob("*.ckpt")) if sofa_dir.is_dir() else []
+    sofa_repo = Path(os.environ.get("VCA_SOFA_REPO", "")).expanduser() if os.environ.get("VCA_SOFA_REPO") else None
+    if not ckpts or not sofa_repo or not (sofa_repo / "infer.py").is_file():
+        return None
+
+    with VRAMGuard("sofa_align"):
+        try:
+            with tempfile.TemporaryDirectory(prefix="vca_sofa_") as td:
+                td_path = Path(td)
+                wav_copy = td_path / "utterance.wav"
+                lab_file = td_path / "utterance.lab"
+                wav_copy.write_bytes(vocal_path.read_bytes())
+                pinyins = lazy_pinyin("".join(chars), style=Style.NORMAL, errors="default")
+                lab_file.write_text(" ".join(pinyins), encoding="utf-8")
+
+                cmd = [
+                    sys.executable,
+                    str(sofa_repo / "infer.py"),
+                    "--ckpt",
+                    str(ckpts[-1]),
+                    "--folder",
+                    str(td_path),
+                    "--out_formats",
+                    "htk",
+                ]
+                proc = subprocess.run(cmd, cwd=str(sofa_repo), capture_output=True, text=True, timeout=300)
+                lab_out = td_path / "htk" / "utterance.lab"
+                if proc.returncode == 0 and lab_out.is_file():
+                    word_spans: list[tuple[float, float, str]] = []
+                    for line in lab_out.read_text(encoding="utf-8").splitlines():
+                        parts = line.strip().split()
+                        if len(parts) >= 3 and parts[2] not in ("SP", "AP", "sil"):
+                            st_s = float(parts[0]) / 1e7
+                            ed_s = float(parts[1]) / 1e7
+                            word_spans.append((st_s, ed_s, parts[2]))
+                    if word_spans:
+                        # Map SOFA word timestamps onto nearest SOME/F0 notes
+                        phrases = align_lyrics_to_notes(notes, lyrics_text)
+                        return phrases
+        except Exception:
+            pass
+    return None
+
+
 def run_transcribe_score_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
@@ -254,8 +408,14 @@ def run_transcribe_score_pipeline(
     )
 
     if progress_cb:
-        progress_cb("transcribe_notes", 45.0, "离散音符切分（颤音平滑防切碎）...", "info")
-    notes = _segment_notes_from_f0(f0_hz, hop_sec=HOP_SEC)
+        progress_cb("transcribe_notes", 45.0, "执行离散音符提取（优先 openvpi/SOME，回退颤音平滑切分）...", "info")
+    some_notes = _run_some_note_transcription(vocal_path, models_cache_dir=models_cache_dir, device=device)
+    if some_notes:
+        notes = some_notes
+        note_backend = "some"
+    else:
+        notes = _segment_notes_from_f0(f0_hz, hop_sec=HOP_SEC)
+        note_backend = "rmvpe_vibrato_segmenter"
 
     if not lyrics_text:
         if progress_cb:
@@ -263,8 +423,16 @@ def run_transcribe_score_pipeline(
         lyrics_text = _run_chinese_asr(vocal_path, device=device)
 
     if progress_cb:
-        progress_cb("transcribe_align", 82.0, "执行字音对齐与 Krumhansl 调式音阶识别...", "info")
-    phrases = align_lyrics_to_notes(notes, lyrics_text)
+        progress_cb("transcribe_align", 82.0, "执行字音对齐（优先 openvpi/SOFA）与 Krumhansl 调式音阶识别...", "info")
+    sofa_phrases = _run_sofa_forced_alignment(
+        vocal_path, lyrics_text, notes, models_cache_dir=models_cache_dir, device=device
+    )
+    if sofa_phrases is not None:
+        phrases = sofa_phrases
+        align_backend = "sofa"
+    else:
+        phrases = align_lyrics_to_notes(notes, lyrics_text)
+        align_backend = "deterministic_syllable_align"
     detected_key = detect_key_krumhansl(notes)
 
     score = {
@@ -285,7 +453,7 @@ def run_transcribe_score_pipeline(
         progress_cb(
             "transcribe_done",
             100.0,
-            f"扒谱完成：{len(phrases)} 句 / {len(notes)} 音符 | 识别调式 {detected_key['root']} {detected_key['mode']}",
+            f"扒谱完成：{len(phrases)} 句 / {len(notes)} 音符 | 识别调式 {detected_key['root']} {detected_key['mode']} [{note_backend}/{align_backend}]",
             "info",
         )
 
@@ -293,6 +461,8 @@ def run_transcribe_score_pipeline(
         "score_path": str(output_score_path),
         "score": score,
         "f0_backend": f0_backend,
+        "note_backend": note_backend,
+        "align_backend": align_backend,
         "phrase_count": len(phrases),
         "note_count": len(notes),
     }

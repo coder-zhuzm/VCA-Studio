@@ -12,6 +12,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -72,6 +76,7 @@ def _synthesize_phrase_guide_vocal(
     dur = max(0.1, p_end - p_start)
 
     # Attempt real SoulX-Singer Score-conditioned MIDI synthesis when installed
+    # Path A: Python package `soulx_singer`
     try:
         import soulx_singer  # type: ignore
 
@@ -94,6 +99,59 @@ def _synthesize_phrase_guide_vocal(
             return arr, "soulx_singer"
     except Exception:
         pass
+
+    # Path B: Local/Colab Soul-AILab/SoulX-Singer checkout via `VCA_SOULX_REPO`
+    soulx_repo_env = os.environ.get("VCA_SOULX_REPO", "").strip()
+    soulx_repo = Path(soulx_repo_env).expanduser().resolve() if soulx_repo_env else None
+    if soulx_repo and (soulx_repo / "cli" / "inference.py").is_file():
+        with VRAMGuard("soulx_singer_cli"):
+            try:
+                with tempfile.TemporaryDirectory(prefix="vca_soulx_") as td:
+                    td_path = Path(td)
+                    meta_json = td_path / "phrase_score.json"
+                    out_wav = td_path / "soulx_out.wav"
+                    shifted_notes = []
+                    for n in notes:
+                        if n.get("type") == "rest":
+                            continue
+                        shifted_notes.append(
+                            {
+                                "start": round(max(0.0, float(n["start"]) - p_start), 4),
+                                "end": round(max(0.0, float(n["end"]) - p_start), 4),
+                                "midi": int(round(float(n.get("midi") or 60) + float(transpose_semitones))),
+                                "char": str(n.get("char") or "-"),
+                                "pinyin": str(n.get("pinyin") or "-"),
+                            }
+                        )
+                    meta_json.write_text(
+                        json.dumps({"notes": shifted_notes, "duration": dur}, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    cmd = [
+                        sys.executable,
+                        str(soulx_repo / "cli" / "inference.py"),
+                        "--mode",
+                        "score",
+                        "--score_json",
+                        str(meta_json),
+                        "--output",
+                        str(out_wav),
+                        "--device",
+                        select_device(device),
+                    ]
+                    if models_cache_dir:
+                        cmd.extend(["--model_dir", str(Path(models_cache_dir) / "soulx_singer")])
+                    proc = subprocess.run(cmd, cwd=str(soulx_repo), capture_output=True, text=True, timeout=300)
+                    if proc.returncode == 0 and out_wav.is_file():
+                        arr, w_sr = sf.read(str(out_wav), dtype="float32")
+                        if arr.ndim > 1:
+                            arr = np.mean(arr, axis=1)
+                        if w_sr != sr:
+                            gcd = int(np.gcd(w_sr, sr))
+                            arr = signal.resample_poly(arr, sr // gcd, w_sr // gcd).astype(np.float32)
+                        return arr.astype(np.float32), "soulx_singer_cli"
+            except Exception:
+                pass
 
     # Deterministic formant-filtered harmonic guide synthesizer (produces clean pitched vocal guide)
     n_samples = int(round(dur * sr))
