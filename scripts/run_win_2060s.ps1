@@ -12,5 +12,9 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
   exit 1
 }
 
-Write-Host "[VCA-Studio V2] Starting VCA-Studio V2 at http://127.0.0.1:17860 ..."
-& .venv\Scripts\python.exe -m app.main --browser @args
+Write-Host "[VCA-Studio V2] Starting VCA-Studio V2 Desktop App (http://127.0.0.1:17860) ..."
+if ($args.Count -gt 0) {
+  & .venv\Scripts\python.exe -m app.main @args
+} else {
+  & .venv\Scripts\python.exe -m app.main --desktop
+}

@@ -18,12 +18,14 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from fastapi import (
+    Body,
     FastAPI,
     File,
     Form,
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -235,6 +237,26 @@ class AutoMixRequest(BaseModel):
     reverb_wet: float = 0.18
     vocal_gain_db: float = 0.0
     inst_gain_db: float = 0.0
+    transpose_inst_semitones: int | None = None
+    node_id: str | None = None
+
+
+class DirectRvcRequest(BaseModel):
+    model_id: str | None = None
+    f0_up_key: float = 0.0
+    index_rate: float = 0.70
+    protect: float = 0.33
+    filter_radius: int = 3
+    rms_mix_rate: float = 0.80
+    node_id: str | None = None
+
+
+class SettingsUpdateRequest(BaseModel):
+    yaohud_api_key: str | None = None
+
+
+class TranscribeRequest(BaseModel):
+    lyrics_text: str = ""
     node_id: str | None = None
 
 
@@ -378,6 +400,59 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             "db_journal_mode": repo.get_journal_mode(),
             "active_node": repo.get_active_compute_node(),
         }
+
+    @app.get("/api/settings")
+    def api_get_settings() -> dict[str, Any]:
+        raw = repo.get_settings()
+        key = str(raw.get("yaohud_api_key") or "")
+        preview = f"{key[:4]}***{key[-3:]}" if len(key) >= 8 else ("已配置" if key else "")
+        return {
+            "ok": True,
+            "settings": {
+                "has_yaohud_key": bool(key),
+                "yaohud_key_preview": preview,
+            },
+        }
+
+    @app.put("/api/settings")
+    def api_update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
+        if req.yaohud_api_key is not None:
+            repo.set_setting("yaohud_api_key", req.yaohud_api_key.strip())
+        return api_get_settings()
+
+    @app.get("/api/lyrics/search")
+    def api_search_lyrics(
+        q: str = Query(...),
+        source: str = Query("auto"),
+        api_key: str = Query(""),
+    ) -> dict[str, Any]:
+        from app.services.lyric_lookup import search_songs
+
+        key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
+        try:
+            songs = search_songs(q, key, source=source)
+            return {"ok": True, "songs": songs}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"歌词搜索接口异常: {exc}")
+
+    @app.get("/api/lyrics/fetch")
+    def api_fetch_lyrics(
+        mid: str = Query(...),
+        source: str = Query("qq"),
+        api_key: str = Query(""),
+    ) -> dict[str, Any]:
+        from app.services.lyric_lookup import fetch_lrc
+
+        key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
+        try:
+            res = fetch_lrc(mid, key, source=source)
+            return {"ok": True, **res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"歌词拉取失败: {exc}")
 
     # ------------------------------------------------------------------
     # Compute Nodes
@@ -592,6 +667,34 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         )
         return {"ok": True, "model": model}
 
+    @app.post("/api/models/import_files")
+    async def api_import_model_files(
+        name: str = Form(...),
+        sample_rate: int = Form(48000),
+        checkpoint: UploadFile = File(...),
+        index_file: UploadFile | None = File(None),
+    ) -> dict[str, Any]:
+        safe_name = re.sub(r'[\\/:*?"<>|]+', "_", name.strip()) or "imported_model"
+        target_dir = dirs["models"] / f"{safe_name}_{int(asyncio.get_event_loop().time())}"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_dest = target_dir / (Path(checkpoint.filename or f"{safe_name}.pth").name)
+        with ckpt_dest.open("wb") as fh:
+            shutil.copyfileobj(checkpoint.file, fh)
+        idx_dest_str = ""
+        if index_file is not None and index_file.filename:
+            idx_dest = target_dir / Path(index_file.filename).name
+            with idx_dest.open("wb") as fh:
+                shutil.copyfileobj(index_file.file, fh)
+            idx_dest_str = str(idx_dest)
+        model = repo.create_model(
+            name=name.strip(),
+            checkpoint_path=str(ckpt_dest),
+            index_path=idx_dest_str,
+            sample_rate=int(sample_rate),
+            status="ready",
+        )
+        return {"ok": True, "model": model}
+
     @app.post("/api/models/{model_id}/default")
     def api_set_default_model(model_id: str) -> dict[str, Any]:
         try:
@@ -652,6 +755,29 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         updated = repo.update_project(project_id, source_audio_path=str(target), status="source_ready")
         return {"ok": True, "project": updated}
 
+    @app.post("/api/projects/{project_id}/upload_stem")
+    async def api_upload_project_stem(
+        project_id: str,
+        kind: str = Form(...),
+        file: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        allowed = {"lead_dry", "instrumental", "backing_harmonies", "ace_guide_vocal"}
+        if kind not in allowed:
+            raise HTTPException(status_code=400, detail=f"不支持的分轨类型: {kind}")
+        proj = repo.get_project(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        stems_dir = Path(proj["project_dir"] or (dirs["projects"] / project_id)) / "stems"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        ext = Path(file.filename or "stem.wav").suffix.lower() or ".wav"
+        target = stems_dir / f"{kind}{ext}"
+        with target.open("wb") as fh:
+            shutil.copyfileobj(file.file, fh)
+        stems = dict(proj.get("stems") or {})
+        stems[kind] = str(target)
+        updated = repo.update_project(project_id, stems=stems, status="separated")
+        return {"ok": True, "project": updated, "path": str(target)}
+
     @app.post("/api/projects/{project_id}/separate")
     def api_separate_project(project_id: str, node_id: str | None = Query(None)) -> dict[str, Any]:
         proj = repo.get_project(project_id)
@@ -682,6 +808,7 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         project_id: str,
         lyrics_text: str = Query(""),
         node_id: str | None = Query(None),
+        body: TranscribeRequest | None = Body(default=None),
     ) -> dict[str, Any]:
         proj = repo.get_project(project_id)
         if proj is None:
@@ -690,10 +817,12 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         vocal_path = stems.get("lead_dry") or stems.get("vocals_all") or proj["source_audio_path"]
         if not vocal_path:
             raise HTTPException(status_code=400, detail="缺少人声干声，请先上传原曲或执行三段分离")
+        effective_lyrics = (body.lyrics_text if body and body.lyrics_text else lyrics_text) or ""
+        effective_node = (body.node_id if body and body.node_id else node_id)
         score_path = Path(proj["project_dir"]) / "score.json"
         payload = {
             "vocal_path": vocal_path,
-            "lyrics_text": lyrics_text,
+            "lyrics_text": effective_lyrics,
             "output_score_path": str(score_path),
         }
 
@@ -704,7 +833,7 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         job = _run_job_async(
             job_type="transcribe_score",
             payload=payload,
-            node_id=node_id,
+            node_id=effective_node,
             project_id=project_id,
             on_success=_on_done,
         )
@@ -854,6 +983,52 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         )
         return {"ok": True, "job": job}
 
+    @app.post("/api/projects/{project_id}/rvc_convert")
+    def api_direct_rvc_convert(project_id: str, req: DirectRvcRequest) -> dict[str, Any]:
+        proj = repo.get_project(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        stems = proj.get("stems") or {}
+        vocal_in = stems.get("ace_guide_vocal") or stems.get("lead_dry") or stems.get("vocals_all") or ""
+        if not vocal_in:
+            raise HTTPException(status_code=400, detail="请先执行三段分离或导入干声后再进行 RVC 换声")
+        mid = req.model_id or proj.get("model_id")
+        model = repo.get_model(mid) if mid else None
+        if model is None:
+            models = repo.list_models()
+            model = next((m for m in models if m.get("is_default")), models[0] if models else None)
+        if model is None or not model.get("checkpoint_path"):
+            raise HTTPException(status_code=400, detail="请先选择或导入一个可用的 RVC 48k 歌手模型")
+        out_vocal = Path(proj["project_dir"]) / "rendered_lead_vocal.wav"
+        payload = {
+            "input_path": vocal_in,
+            "output_path": str(out_vocal),
+            "checkpoint_path": model["checkpoint_path"],
+            "index_path": model.get("index_path") or "",
+            "f0_up_key": float(req.f0_up_key),
+            "index_rate": float(req.index_rate),
+            "protect": float(req.protect),
+            "filter_radius": int(req.filter_radius),
+            "rms_mix_rate": float(req.rms_mix_rate),
+            "sample_rate": int(model.get("sample_rate") or 48000),
+        }
+
+        def _on_done(output: dict[str, Any]) -> None:
+            new_stems = dict(proj.get("stems") or {})
+            if output.get("output_path"):
+                new_stems["rendered_lead_vocal"] = output["output_path"]
+            repo.update_project(project_id, stems=new_stems, model_id=model["id"], status="rendered")
+
+        job = _run_job_async(
+            job_type="rvc_infer",
+            payload=payload,
+            node_id=req.node_id,
+            project_id=project_id,
+            model_id=model["id"],
+            on_success=_on_done,
+        )
+        return {"ok": True, "job": job}
+
     @app.post("/api/projects/{project_id}/auto_mix")
     def api_auto_mix(project_id: str, req: AutoMixRequest) -> dict[str, Any]:
         proj = repo.get_project(project_id)
@@ -868,8 +1043,13 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             or ""
         )
         inst_path = stems.get("instrumental") or ""
-        if not vocal_path or not inst_path:
-            raise HTTPException(status_code=400, detail="缺少人声或伴奏轨，无法自动混音")
+        if not vocal_path:
+            raise HTTPException(status_code=400, detail="缺少人声轨，请先在 Step 1 上传干声或 Step 2 完成换声")
+        inst_shift = (
+            int(req.transpose_inst_semitones)
+            if req.transpose_inst_semitones is not None
+            else int(score.get("transpose_inst_semitones") or 0)
+        )
         out_path = Path(proj["project_dir"]) / "final_master.wav"
         payload = {
             "vocal_path": vocal_path,
@@ -877,7 +1057,7 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             "backing_harmonies_path": stems.get("backing_harmonies") or "",
             "output_path": str(out_path),
             "transpose_vocal_semitones": int(score.get("transpose_vocal_semitones") or 0),
-            "transpose_inst_semitones": int(score.get("transpose_inst_semitones") or 0),
+            "transpose_inst_semitones": inst_shift,
             "loudness_preset": req.loudness_preset,
             "harmony_mode": req.harmony_mode,
             "reverb_wet": req.reverb_wet,
@@ -972,6 +1152,38 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         if target.suffix.lower() not in _ALLOWED_AUDIO_EXTS:
             raise HTTPException(status_code=400, detail=f"Unsupported audio format: {target.suffix}")
         return build_range_response(target, request.headers.get("range"))
+
+    @app.get("/api/projects/{project_id}/audio/phrase_orig")
+    def api_stream_phrase_orig_audio(
+        project_id: str,
+        start: float = Query(..., ge=0.0),
+        end: float = Query(..., gt=0.0),
+    ) -> Response:
+        proj = repo.get_project(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        stems = proj.get("stems") or {}
+        src_p = stems.get("lead_dry") or stems.get("vocals_all") or proj.get("source_audio_path") or ""
+        if not src_p or not Path(src_p).expanduser().is_file():
+            raise HTTPException(status_code=404, detail="没有可试听的原唱干声轨")
+
+        import io
+        import soundfile as sf
+
+        info = sf.info(src_p)
+        sr = int(info.samplerate)
+        s0 = max(0, int(round(max(0.0, start - 0.15) * sr)))
+        s1 = min(int(info.frames), int(round((end + 0.15) * sr)))
+        if s1 <= s0:
+            raise HTTPException(status_code=400, detail="无效的时间区间")
+        data, _ = sf.read(src_p, start=s0, stop=s1, dtype="float32")
+        buf = io.BytesIO()
+        sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
+        return Response(
+            content=buf.getvalue(),
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-cache", "Accept-Ranges": "bytes"},
+        )
 
     @app.get("/api/projects/{project_id}/audio/{kind}")
     def api_stream_project_audio(project_id: str, kind: str, request: Request) -> Response:

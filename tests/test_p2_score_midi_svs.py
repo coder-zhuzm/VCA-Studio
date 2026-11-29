@@ -174,8 +174,9 @@ def test_transcribe_score_and_krumhansl_key_detection(tmp_path: Path) -> None:
     assert key_am["root"] == "A" and key_am["mode"] == "minor"
 
 
-def test_svs_phrase_sha1_incremental_cache_and_stitch(tmp_path: Path) -> None:
+def test_svs_phrase_sha1_incremental_cache_and_stitch(tmp_path: Path, monkeypatch) -> None:
     """Red Line #9: modifying phrase 2 only re-renders phrase 2 and hits cache on phrase 1."""
+    monkeypatch.setenv("VCA_DISABLE_SOULX", "1")
     score = {
         "version": 1,
         "bpm": 120.0,
@@ -257,3 +258,153 @@ def test_svs_phrase_sha1_incremental_cache_and_stitch(tmp_path: Path) -> None:
     stitched, sr = sf.read(str(out_wav), dtype="float32")
     assert sr == 48000
     assert len(stitched) > 48000 * 2
+
+
+def test_svs_partial_phrase_ids_skips_uncached_unselected(tmp_path: Path, monkeypatch) -> None:
+    """Single-phrase audition (phrase_ids=['phr_001']) must NOT render uncached unselected phrases."""
+    monkeypatch.setenv("VCA_DISABLE_SOULX", "1")
+    score = {
+        "version": 1,
+        "bpm": 120.0,
+        "transpose_vocal_semitones": 0,
+        "phrases": [
+            {
+                "id": "phr_001",
+                "index": 0,
+                "start": 0.2,
+                "end": 1.2,
+                "orig_lyrics": "你好",
+                "new_lyrics": "你好",
+                "dirty": True,
+                "rendered_wav": "",
+                "notes": [
+                    {"id": "p1_n1", "start": 0.2, "end": 0.7, "midi": 60, "char": "你", "pinyin": "ni", "type": "lyric"},
+                    {"id": "p1_n2", "start": 0.7, "end": 1.2, "midi": 64, "char": "好", "pinyin": "hao", "type": "lyric"},
+                ],
+            },
+            {
+                "id": "phr_002",
+                "index": 1,
+                "start": 1.6,
+                "end": 2.6,
+                "orig_lyrics": "世界",
+                "new_lyrics": "世界",
+                "dirty": False,
+                "rendered_wav": "",
+                "notes": [
+                    {"id": "p2_n1", "start": 1.6, "end": 2.1, "midi": 67, "char": "世", "pinyin": "shi", "type": "lyric"},
+                    {"id": "p2_n2", "start": 2.1, "end": 2.6, "midi": 72, "char": "界", "pinyin": "jie", "type": "lyric"},
+                ],
+            },
+        ],
+    }
+
+    cache_dir = tmp_path / "phrase_caches"
+    out_wav = tmp_path / "rendered_lead.wav"
+    stages: list[str] = []
+
+    r1 = run_svs_render_pipeline(
+        {
+            "score": score,
+            "phrase_ids": ["phr_001"],
+            "cache_dir": str(cache_dir),
+            "output_vocal_path": str(out_wav),
+            "model_id": "mdl_test",
+        },
+        progress_cb=lambda stage, pct, msg, lvl: stages.append(stage),
+    )
+    assert r1["rendered_phrases"] == 1
+    assert r1["cache_hits"] == 0
+    assert "svs_guide" in stages
+    assert Path(r1["score"]["phrases"][0]["rendered_wav"]).is_file()
+    assert r1["score"]["phrases"][1]["rendered_wav"] == ""
+
+
+def test_soulx_segment_meta_conversion_and_phoneme_safety() -> None:
+    """Verify SoulX-Singer metadata conversion handles lyrics, slurs, rests, gaps, and umlauts."""
+    from worker.pipelines.soulx_bridge import build_soulx_segment_meta, mandarin_chars_to_soulx_phones
+
+    valid_phones = {
+        "<SP>",
+        "<UNK>",
+        "zh_wo3",
+        "zh_ai4",
+        "zh_lu:4",
+        "zh_nv3",
+        "zh_nu:3",
+        "zh_ce4",
+    }
+    phones = mandarin_chars_to_soulx_phones(["我", "爱", "绿", "女"], valid_phones)
+    assert phones == ["zh_wo3", "zh_ai4", "zh_lu:4", "zh_nu:3"]
+
+    phrase = {
+        "id": "phr_test",
+        "start": 10.0,
+        "end": 12.2,
+        "notes": [
+            {"start": 10.1, "end": 10.5, "midi": 60, "char": "我", "type": "lyric"},
+            {"start": 10.5, "end": 10.9, "midi": 62, "char": "-", "type": "slur"},
+            {"start": 11.05, "end": 11.4, "midi": 64, "char": "爱", "type": "lyric"},
+            {"start": 11.85, "end": 12.1, "midi": 65, "char": "绿", "type": "lyric"},
+        ],
+    }
+    built = build_soulx_segment_meta(phrase, valid_phones, transpose_semitones=-2, tail_pad_sec=0.25, head_pad_sec=0.15)
+    assert built is not None
+    meta, dur = built
+    assert abs(dur - 2.2) < 1e-6
+    ph_list = meta["phoneme"].split()
+    type_list = meta["note_type"].split()
+    pitch_list = meta["note_pitch"].split()
+    # Short 0.15s gap between slur and 爱 is merged (no mid <SP>); long 0.45s gap before 绿 inserts <SP>
+    assert ph_list[0] == "<SP>" and type_list[0] == "1"
+    assert ph_list.count("zh_wo3") == 2
+    assert ph_list[ph_list.index("zh_wo3") + 2] == "zh_ai4"
+    assert ph_list[ph_list.index("zh_ai4") + 1] == "<SP>"
+    assert ph_list[ph_list.index("zh_ai4") + 2] == "zh_lu:4"
+    assert pitch_list[ph_list.index("zh_wo3")] == "58"
+    assert pitch_list[ph_list.index("zh_wo3") + 1] == "60"
+
+
+def test_lrc_timestamp_parsing_and_phrase_alignment(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.server import create_app
+    from app.services.lyric_lookup import parse_lrc_lines
+    from worker.pipelines.transcribe_score import align_lrc_timestamps_to_notes, parse_timestamped_lrc
+
+    lrc = """[ti:晴天]
+[00:00.00]晴天 - 周杰伦 (Jay Chou)
+[00:00.51]词：方文山
+[00:01.00]曲：周杰伦
+[00:01.40]录音工程师黎偌天Rzali
+[00:01.70]混音工程师Cortelyou
+[00:02.00]故事的小黄花
+[00:04.20]从出生那年就飘着
+"""
+    lines = parse_lrc_lines(lrc)
+    assert [ln["text"] for ln in lines] == ["故事的小黄花", "从出生那年就飘着"]
+    assert lines[0]["start"] == 2.0
+
+    parsed_w = parse_timestamped_lrc(lrc)
+    assert len(parsed_w) == 2
+
+    notes = [
+        {"start": 2.0, "end": 2.3, "midi": 60},
+        {"start": 2.3, "end": 2.6, "midi": 62},
+        {"start": 2.6, "end": 3.0, "midi": 64},
+        {"start": 4.2, "end": 4.5, "midi": 65},
+        {"start": 4.5, "end": 5.0, "midi": 67},
+    ]
+    phrases = align_lrc_timestamps_to_notes(notes, parsed_w)
+    assert len(phrases) == 2
+    assert phrases[0]["orig_lyrics"] == "故事的小黄花"
+    assert phrases[1]["orig_lyrics"] == "从出生那年就飘着"
+    assert len(phrases[0]["notes"]) >= 6
+
+    # Settings API masks secret key
+    app = create_app(data_dir=tmp_path / "data")
+    client = TestClient(app)
+    r1 = client.put("/api/settings", json={"yaohud_api_key": "ABCD12345678XYZ"}).json()
+    assert r1["settings"]["has_yaohud_key"] is True
+    assert r1["settings"]["yaohud_key_preview"] == "ABCD***XYZ"
+

@@ -168,6 +168,20 @@ export function getProjectAudioUrl(projectId: string, kind: string, cacheBust?: 
   return `${API_BASE}/api/projects/${encodeURIComponent(projectId)}/audio/${encodeURIComponent(kind)}${q}`
 }
 
+export function getPhraseOrigAudioUrl(
+  projectId: string,
+  start: number,
+  end: number,
+  cacheBust?: string | number,
+): string {
+  const params = new URLSearchParams({
+    start: String(start),
+    end: String(end),
+  })
+  if (cacheBust !== undefined) params.set('v', String(cacheBust))
+  return `${API_BASE}/api/projects/${encodeURIComponent(projectId)}/audio/phrase_orig?${params.toString()}`
+}
+
 export function subscribeJobs(onUpdate: (job: JobRecord) => void, jobId?: string): () => void {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const host = API_BASE ? API_BASE.replace(/^https?:/, proto) : `${proto}//${window.location.host}`
@@ -192,8 +206,37 @@ export function subscribeJobs(onUpdate: (job: JobRecord) => void, jobId?: string
   }
 }
 
+export interface AppSettingsInfo {
+  has_yaohud_key: boolean
+  yaohud_key_preview: string
+}
+
+export interface LyricSongCandidate {
+  n: number
+  mid: string
+  title: string
+  singer: string
+  album: string
+  source: 'qq' | 'wy'
+}
+
 export const v2Api = {
   health: () => request<{ ok: boolean; version: string; db_journal_mode: string; active_node: ComputeNode }>('/api/health'),
+  getSettings: () => request<{ ok: boolean; settings: AppSettingsInfo }>('/api/settings'),
+  updateSettings: (payload: { yaohud_api_key?: string }) =>
+    request<{ ok: boolean; settings: AppSettingsInfo }>('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  searchLyrics: (q: string, source: 'auto' | 'qq' | 'wy' = 'auto') =>
+    request<{ ok: boolean; songs: LyricSongCandidate[] }>(
+      `/api/lyrics/search?q=${encodeURIComponent(q)}&source=${encodeURIComponent(source)}`,
+    ),
+  fetchLyrics: (mid: string, source: 'qq' | 'wy' = 'qq') =>
+    request<{ ok: boolean; mid: string; source: string; lrc_text: string; line_count: number }>(
+      `/api/lyrics/fetch?mid=${encodeURIComponent(mid)}&source=${encodeURIComponent(source)}`,
+    ),
 
   // Compute Nodes
   listNodes: () => request<{ ok: boolean; nodes: ComputeNode[] }>('/api/nodes'),
@@ -255,6 +298,19 @@ export const v2Api = {
 
   // Models
   listModels: () => request<{ ok: boolean; models: ModelRecord[] }>('/api/models'),
+  importModelFiles: (name: string, sampleRate: number, checkpoint: File, indexFile?: File | null) => {
+    const fd = new FormData()
+    fd.append('name', name)
+    fd.append('sample_rate', String(sampleRate))
+    fd.append('checkpoint', checkpoint)
+    if (indexFile) fd.append('index_file', indexFile)
+    return request<{ ok: boolean; model: ModelRecord }>('/api/models/import_files', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  deleteModel: (modelId: string) =>
+    request<{ ok: boolean }>(`/api/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' }),
   setDefaultModel: (modelId: string) =>
     request<{ ok: boolean; model: ModelRecord }>(`/api/models/${encodeURIComponent(modelId)}/default`, {
       method: 'POST',
@@ -268,6 +324,23 @@ export const v2Api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, model_id: modelId || null }),
     }),
+  deleteProject: (projectId: string) =>
+    request<{ ok: boolean }>(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' }),
+  directRvcConvert: (
+    projectId: string,
+    payload: {
+      model_id?: string
+      f0_up_key: number
+      index_rate?: number
+      protect?: number
+      rms_mix_rate?: number
+    },
+  ) =>
+    request<{ ok: boolean; job: JobRecord }>(`/api/projects/${encodeURIComponent(projectId)}/rvc_convert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   getProject: (projectId: string) =>
     request<{ ok: boolean; project: ProjectRecord }>(`/api/projects/${encodeURIComponent(projectId)}`),
   uploadProjectSource: (projectId: string, file: File) => {
@@ -278,15 +351,29 @@ export const v2Api = {
       { method: 'POST', body: fd },
     )
   },
+  uploadProjectStem: (
+    projectId: string,
+    kind: 'lead_dry' | 'instrumental' | 'backing_harmonies' | 'ace_guide_vocal',
+    file: File,
+  ) => {
+    const fd = new FormData()
+    fd.append('kind', kind)
+    fd.append('file', file)
+    return request<{ ok: boolean; project: ProjectRecord; path: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/upload_stem`,
+      { method: 'POST', body: fd },
+    )
+  },
   separateProject: (projectId: string) =>
     request<{ ok: boolean; job: JobRecord }>(`/api/projects/${encodeURIComponent(projectId)}/separate`, {
       method: 'POST',
     }),
   transcribeProject: (projectId: string, lyricsText = '') =>
-    request<{ ok: boolean; job: JobRecord }>(
-      `/api/projects/${encodeURIComponent(projectId)}/transcribe?lyrics_text=${encodeURIComponent(lyricsText)}`,
-      { method: 'POST' },
-    ),
+    request<{ ok: boolean; job: JobRecord }>(`/api/projects/${encodeURIComponent(projectId)}/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lyrics_text: lyricsText }),
+    }),
   getPitchAdvice: (projectId: string, modelId?: string) =>
     request<{ ok: boolean; advice: PitchAdvice }>(
       `/api/projects/${encodeURIComponent(projectId)}/pitch_advice${modelId ? `?model_id=${encodeURIComponent(modelId)}` : ''}`,
@@ -329,11 +416,21 @@ export const v2Api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phrase_ids: phraseIds ?? null, model_id: modelId ?? null }),
     }),
-  autoMix: (projectId: string, loudnessPreset: 'hot' | 'streaming' = 'streaming', harmonyMode = 'auto') =>
+  autoMix: (
+    projectId: string,
+    payload: {
+      loudness_preset?: 'hot' | 'streaming'
+      harmony_mode?: 'auto' | 'keep' | 'mute'
+      reverb_wet?: number
+      vocal_gain_db?: number
+      inst_gain_db?: number
+      transpose_inst_semitones?: number
+    },
+  ) =>
     request<{ ok: boolean; job: JobRecord }>(`/api/projects/${encodeURIComponent(projectId)}/auto_mix`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ loudness_preset: loudnessPreset, harmony_mode: harmonyMode }),
+      body: JSON.stringify(payload),
     }),
 
   // Jobs

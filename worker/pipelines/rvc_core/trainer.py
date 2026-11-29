@@ -23,9 +23,9 @@ from scipy import signal
 
 from worker.protocol import write_json_atomic
 from worker.vram_guard import VRAMGuard, get_gpu_memory_gb, recommend_rvc_batch_size, select_device
-from .f0_rmvpe import compute_vocal_range_profile, extract_f0_rmvpe
+from .f0_rmvpe import compute_vocal_range_profile, extract_f0_rmvpe_batch
 from .faiss_index import build_faiss_index
-from .features import FEATURE_DIM, extract_768_features
+from .features import FEATURE_DIM, extract_768_features_batch
 
 ProgressCallback = Callable[[str, float, str, str], None]
 
@@ -95,9 +95,8 @@ def preprocess_and_index_dataset(
     feat_backend = "unknown"
 
     total = len(wav_files)
-    # Stage 1: Resample & write 48k/40k ground-truth wavs + extract RMVPE F0
-    # Strict serial model execution per Red Line #1 (never hold RMVPE and ContentVec in VRAM together)
-    gt_paths: list[Path] = []
+    # Prepare 48k/40k ground-truth wavs once
+    audios_sr: list[np.ndarray] = []
     for idx, wav_path in enumerate(wav_files):
         audio, sr = sf.read(str(wav_path), dtype="float32")
         if audio.ndim > 1:
@@ -105,29 +104,41 @@ def preprocess_and_index_dataset(
         if sr != sample_rate:
             gcd = int(np.gcd(sr, sample_rate))
             audio = signal.resample_poly(audio, sample_rate // gcd, sr // gcd).astype(np.float32)
-
         gt_out = gt_dir / f"{idx:04d}.wav"
         sf.write(str(gt_out), audio, sample_rate, subtype="FLOAT")
-        gt_paths.append(gt_out)
+        audios_sr.append(audio)
 
-        f0, f0_backend = extract_f0_rmvpe(audio, sample_rate, models_cache_dir=models_cache_dir, device=device)
+    # Stage 1: Load RMVPE ONCE inside VRAMGuard and batch-extract F0 for all slices
+    def _on_f0(idx: int, tot: int, backend: str) -> None:
+        if progress_cb and (idx % max(1, tot // 10) == 0 or idx == tot - 1):
+            pct = 10.0 + 17.0 * ((idx + 1) / tot)
+            progress_cb("rvc_f0", pct, f"提取 RMVPE F0 ({backend}) ({idx + 1}/{tot})...", "info")
+
+    f0_arrays, f0_backend = extract_f0_rmvpe_batch(
+        audios_sr,
+        sample_rate,
+        models_cache_dir=models_cache_dir,
+        device=device,
+        on_item=_on_f0,
+    )
+    for idx, f0 in enumerate(f0_arrays):
         np.save(str(f0_dir / f"{idx:04d}.wav.npy"), f0)
-        f0_arrays.append(f0)
 
-        if progress_cb and (idx % max(1, total // 10) == 0 or idx == total - 1):
-            pct = 10.0 + 17.0 * ((idx + 1) / total)
-            progress_cb("rvc_f0", pct, f"提取 RMVPE F0 ({f0_backend}) ({idx + 1}/{total})...", "info")
+    # Stage 2: Load ContentVec ONCE inside VRAMGuard (after RMVPE freed) and batch-extract 768-dim features
+    def _on_feat(idx: int, tot: int, backend: str) -> None:
+        if progress_cb and (idx % max(1, tot // 10) == 0 or idx == tot - 1):
+            pct = 27.0 + 18.0 * ((idx + 1) / tot)
+            progress_cb("rvc_features", pct, f"提取 768 维特征 ({backend}) ({idx + 1}/{tot})...", "info")
 
-    # Stage 2: Extract 768-dim ContentVec/HuBERT features (serial after RMVPE VRAM freed)
-    for idx, gt_out in enumerate(gt_paths):
-        audio, _ = sf.read(str(gt_out), dtype="float32")
-        feats, feat_backend = extract_768_features(audio, sample_rate, models_cache_dir=models_cache_dir, device=device)
+    feat_arrays, feat_backend = extract_768_features_batch(
+        audios_sr,
+        sample_rate,
+        models_cache_dir=models_cache_dir,
+        device=device,
+        on_item=_on_feat,
+    )
+    for idx, feats in enumerate(feat_arrays):
         np.save(str(feat_dir / f"{idx:04d}.npy"), feats)
-        feat_arrays.append(feats)
-
-        if progress_cb and (idx % max(1, total // 10) == 0 or idx == total - 1):
-            pct = 27.0 + 18.0 * ((idx + 1) / total)
-            progress_cb("rvc_features", pct, f"提取 768 维特征 ({feat_backend}) ({idx + 1}/{total})...", "info")
 
     sr_tag = "48k" if int(sample_rate) == 48000 else "40k"
     index_path = work_dir / f"added_{model_name}_v2_{sr_tag}.index"
@@ -243,26 +254,41 @@ def _prepare_training_items(
     return items
 
 
-def _collate_batch(items: list[dict[str, Any]], hop_length: int) -> dict[str, Any]:
+def _collate_batch(
+    items: list[dict[str, Any]],
+    hop_length: int,
+    *,
+    max_frames: int = 300,
+    rng: np.random.Generator | None = None,
+) -> dict[str, Any]:
     import torch
 
-    max_frames = max(it["n_frames"] for it in items)
     bsz = len(items)
     spec_ch = items[0]["spec"].shape[0]
-    phone = torch.zeros(bsz, max_frames, FEATURE_DIM, dtype=torch.float32)
-    pitch = torch.zeros(bsz, max_frames, dtype=torch.long)
-    pitchf = torch.zeros(bsz, max_frames, dtype=torch.float32)
-    spec = torch.zeros(bsz, spec_ch, max_frames, dtype=torch.float32)
-    wav = torch.zeros(bsz, 1, max_frames * hop_length, dtype=torch.float32)
+    sliced: list[tuple[int, int, dict[str, Any]]] = []
+    for it in items:
+        nf = it["n_frames"]
+        if max_frames > 0 and nf > max_frames:
+            st = int(rng.integers(0, nf - max_frames + 1)) if rng is not None else 0
+            sliced.append((st, max_frames, it))
+        else:
+            sliced.append((0, nf, it))
+
+    batch_max = max(length for _, length, _ in sliced)
+    phone = torch.zeros(bsz, batch_max, FEATURE_DIM, dtype=torch.float32)
+    pitch = torch.zeros(bsz, batch_max, dtype=torch.long)
+    pitchf = torch.zeros(bsz, batch_max, dtype=torch.float32)
+    spec = torch.zeros(bsz, spec_ch, batch_max, dtype=torch.float32)
+    wav = torch.zeros(bsz, 1, batch_max * hop_length, dtype=torch.float32)
     lengths = torch.zeros(bsz, dtype=torch.long)
 
-    for i, it in enumerate(items):
-        nf = it["n_frames"]
-        phone[i, :nf] = it["phone"]
-        pitch[i, :nf] = it["pitch"]
-        pitchf[i, :nf] = it["pitchf"]
-        spec[i, :, :nf] = it["spec"]
-        wav[i, :, : nf * hop_length] = it["wav"][:, : nf * hop_length]
+    for i, (st, nf, it) in enumerate(sliced):
+        ed = st + nf
+        phone[i, :nf] = it["phone"][st:ed]
+        pitch[i, :nf] = it["pitch"][st:ed]
+        pitchf[i, :nf] = it["pitchf"][st:ed]
+        spec[i, :, :nf] = it["spec"][:, st:ed]
+        wav[i, :, : nf * hop_length] = it["wav"][:, st * hop_length : ed * hop_length]
         lengths[i] = nf
 
     return {
@@ -392,6 +418,7 @@ def run_rvc_train_pipeline(
 
     with VRAMGuard("rvc_v2_train") as guard:
         if is_cuda:
+            torch.set_num_threads(min(4, os.cpu_count() or 4))
             torch.cuda.reset_peak_memory_stats()
 
         net_g = build_rvc_v2_generator(cfg["model_config"]).to(device)
@@ -426,7 +453,7 @@ def run_rvc_train_pipeline(
 
             for start in range(0, len(order), max(1, batch_size)):
                 batch_idx = order[start : start + max(1, batch_size)]
-                batch = _collate_batch([train_items[int(i)] for i in batch_idx], hop_length)
+                batch = _collate_batch([train_items[int(i)] for i in batch_idx], hop_length, max_frames=300, rng=rng)
                 phone = batch["phone"].to(device, non_blocking=True)
                 pitch = batch["pitch"].to(device, non_blocking=True)
                 pitchf = batch["pitchf"].to(device, non_blocking=True)

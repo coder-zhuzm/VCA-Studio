@@ -61,8 +61,8 @@ def _run_audio_separator_stage(
             from audio_separator.separator import Separator as _Separator
         except ImportError as exc:
             raise RuntimeError(
-                "未安装 `audio-separator`（三段分离依赖）。"
-                "请在 Worker 环境中安装：`pip install 'audio-separator[gpu]'`（或 CPU 版 `audio-separator`），"
+                f"加载 `audio-separator` 失败（原始错误: {exc}）。"
+                "请在 Worker 环境中安装：`pip install 'audio-separator[gpu]' audioread`，"
                 f"并确保模型缓存目录可写：{model_dir}"
             ) from exc
         separator_factory = _Separator
@@ -70,11 +70,26 @@ def _run_audio_separator_stage(
     sep = None
     with VRAMGuard(f"separate:{model_filename}") as guard:
         try:
-            sep = separator_factory(
-                output_dir=str(stage_dir),
-                output_format="WAV",
-                model_file_dir=str(model_dir),
-            )
+            import torch
+
+            use_autocast = bool(torch.cuda.is_available())
+        except Exception:
+            use_autocast = False
+
+        try:
+            try:
+                sep = separator_factory(
+                    output_dir=str(stage_dir),
+                    output_format="WAV",
+                    model_file_dir=str(model_dir),
+                    use_autocast=use_autocast,
+                )
+            except TypeError:
+                sep = separator_factory(
+                    output_dir=str(stage_dir),
+                    output_format="WAV",
+                    model_file_dir=str(model_dir),
+                )
             guard.track(sep)
             try:
                 sep.load_model(model_filename=model_filename)

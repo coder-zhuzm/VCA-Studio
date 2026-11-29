@@ -54,7 +54,9 @@ def _apply_protect_blend(
     f0_100: np.ndarray,
     protect: float,
 ) -> np.ndarray:
-    """Protect voiceless consonants & breaths (f0 < 1 Hz) by blending original features back."""
+    """Protect voiceless consonants & breaths (f0 < 1 Hz) matching official RVC v2 formula:
+    unvoiced = protect * blended + (1 - protect) * orig (protect=0.33 preserves 67% original breaths).
+    """
     p = float(np.clip(protect, 0.0, 0.5))
     if p >= 0.499:
         return blended_feats_100
@@ -62,7 +64,7 @@ def _apply_protect_blend(
     out = blended_feats_100[:n].copy()
     unvoiced = f0_100[:n] < 1.0
     if np.any(unvoiced):
-        out[unvoiced] = p * orig_feats_100[:n][unvoiced] + (1.0 - p) * out[unvoiced]
+        out[unvoiced] = p * out[unvoiced] + (1.0 - p) * orig_feats_100[:n][unvoiced]
     return out
 
 
@@ -201,6 +203,11 @@ def run_rvc_infer_pipeline(
         audio = signal.resample_poly(audio, target_sr // gcd, sr // gcd).astype(np.float32)
         sr = target_sr
 
+    # Official RVC 5th-order 48Hz high-pass filter to remove sub-bass rumble/DC offset
+    if len(audio) > 64:
+        sos_hp = signal.butter(5, 48.0, btype="highpass", fs=sr, output="sos")
+        audio = signal.sosfilt(sos_hp, audio).astype(np.float32)
+
     if progress_cb:
         progress_cb("rvc_f0", 30.0, f"RMVPE 提取音高 (升降调={f0_up_key:+.1f}, filter_radius={filter_radius})...", "info")
     f0, f0_backend = extract_f0_rmvpe(
@@ -297,7 +304,7 @@ def run_rvc_infer_pipeline(
     if peak > 0.98:
         synthesized = (synthesized / peak * 0.98).astype(np.float32)
 
-    sf.write(str(output_path), synthesized, sr, subtype="PCM_24")
+    sf.write(str(output_path), synthesized, sr, subtype="PCM_16")
 
     if progress_cb:
         vram_note = f" | peak_vram={peak_vram_gb:.2f}GB" if peak_vram_gb > 0 else ""

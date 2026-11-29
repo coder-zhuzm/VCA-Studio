@@ -1,0 +1,106 @@
+/* VCA-Studio V2 — Dark Studio DAW Theme */
+
+:root {
+  --studio-bg: #0b0f17;
+  --studio-surface: #111827;
+  --studio-surface-2: #161f30;
+  --studio-border: #1f2a3d;
+  --studio-accent: #10b981;
+  --studio-accent-cyan: #22d3ee;
+  --studio-text-muted: #94a3b8;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--studio-bg);
+  color: #e2e8f0;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom sleek studio scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0f17;
+}
+::-webkit-scrollbar-thumb {
+  background: #273449;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4f6e;
+}
+
+/* Studio card polish */
+.studio-panel {
+  background: var(--studio-surface) !important;
+  border: 1px solid var(--studio-border) !important;
+  border-radius: 12px !important;
+}
+
+.studio-track-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: #0e1525;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  transition: border-color 0.2s ease;
+}
+
+.studio-track-strip:hover {
+  border-color: #334155;
+}
+
+.studio-audio {
+  height: 32px;
+  flex: 1;
+  min-width: 180px;
+  filter: invert(0.92) hue-rotate(180deg) saturate(1.1);
+  border-radius: 6px;
+}
+
+.studio-log-box {
+  background: #070b12;
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 360px;
+  overflow-y: auto;
+  color: #cbd5e1;
+}
+
+.phrase-card {
+  cursor: pointer;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #1f2a3d;
+  background: #0e1525;
+  transition: all 0.15s ease;
+}
+
+.phrase-card:hover {
+  border-color: #334155;
+  background: #131d31;
+}
+
+.phrase-card-active {
+  border-color: #10b981 !important;
+  background: rgba(16, 185, 129, 0.08) !important;
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.25);
+}
+
+.step-pill-bar .ant-steps-item-title {
+  font-size: 13px !important;
+  font-weight: 500;
+}

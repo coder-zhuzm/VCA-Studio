@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
@@ -54,8 +55,89 @@ def _load_stereo_48k(path: Path, target_sr: int = TARGET_SR) -> np.ndarray:
     return data.T.copy()  # (2, N)
 
 
+def _find_ffmpeg() -> str | None:
+    """Locate ffmpeg executable from PATH or current Python environment Scripts/bin."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    exe_dir = Path(sys.executable).resolve().parent
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        cand = exe_dir / name
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def time_stretch_and_pitch_shift_audio(
+    audio_2xn: np.ndarray,
+    sr: int,
+    tempo_ratio: float,
+    semitones: float,
+) -> np.ndarray:
+    """Formant-preserving time-stretch + pitch-shift via pyrubberband, ffmpeg rubberband, or librosa.
+
+    `tempo_ratio > 1.0` speeds up (shortens) the audio; `tempo_ratio < 1.0` slows down (lengthens).
+    """
+    tempo_ratio = float(np.clip(tempo_ratio, 0.25, 4.0))
+    semitones = float(np.clip(semitones, -16.0, 16.0))
+    if abs(tempo_ratio - 1.0) < 0.02 and abs(semitones) < 0.1:
+        return audio_2xn
+
+    # 1. Preferred: pyrubberband (when rubberband-cli is on PATH)
+    try:
+        import pyrubberband as pyrb
+
+        work = audio_2xn.T
+        if abs(tempo_ratio - 1.0) >= 0.02:
+            work = pyrb.time_stretch(work, sr, tempo_ratio)
+        if abs(semitones) >= 0.1:
+            work = pyrb.pitch_shift(work, sr, semitones)
+        if work.ndim == 1:
+            work = np.stack([work, work], axis=1)
+        return work.T.astype(np.float32)
+    except Exception:
+        pass
+
+    # 2. ffmpeg with librubberband (preserves vocal formants and crisp consonant transients)
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        pitch_ratio = 2.0 ** (semitones / 12.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            in_p = Path(tmp) / "in.wav"
+            out_p = Path(tmp) / "out.wav"
+            sf.write(str(in_p), audio_2xn.T, sr, subtype="FLOAT")
+            af = (
+                f"rubberband=tempo={tempo_ratio:.6f}:pitch={pitch_ratio:.6f}"
+                ":formant=preserved:transients=crisp"
+            )
+            proc = subprocess.run(
+                [ffmpeg, "-y", "-i", str(in_p), "-af", af, "-ar", str(sr), "-c:a", "pcm_f32le", str(out_p)],
+                capture_output=True,
+                timeout=120,
+            )
+            if proc.returncode == 0 and out_p.is_file():
+                return _load_stereo_48k(out_p, sr)
+
+    # 3. librosa phase-vocoder fallback (never use raw np.interp which shifts formants)
+    try:
+        import librosa
+
+        out_ch: list[np.ndarray] = []
+        for ch in range(audio_2xn.shape[0]):
+            y = audio_2xn[ch].astype(np.float32)
+            if abs(tempo_ratio - 1.0) >= 0.02 and len(y) >= 256:
+                y = librosa.effects.time_stretch(y, rate=tempo_ratio)
+            if abs(semitones) >= 0.1 and len(y) >= 256:
+                y = librosa.effects.pitch_shift(y, sr=sr, n_steps=semitones)
+            out_ch.append(y.astype(np.float32))
+        min_len = min(len(c) for c in out_ch)
+        return np.stack([c[:min_len] for c in out_ch], axis=0).astype(np.float32)
+    except Exception:
+        return audio_2xn
+
+
 def pitch_shift_audio(audio_2xn: np.ndarray, sr: int, semitones: float) -> np.ndarray:
-    """Lossless pitch shift using pyrubberband (R3), falling back to ffmpeg rubberband or scipy."""
+    """Lossless pitch shift using pyrubberband (R3), falling back to ffmpeg rubberband or librosa."""
     if abs(semitones) < 1e-4:
         return audio_2xn
 
@@ -70,8 +152,8 @@ def pitch_shift_audio(audio_2xn: np.ndarray, sr: int, semitones: float) -> np.nd
     except Exception:
         pass
 
-    # 2. Fallback: ffmpeg asetrate/atempo or rubberband filter
-    ffmpeg = shutil.which("ffmpeg")
+    # 2. Fallback: ffmpeg rubberband filter or asetrate+atempo
+    ffmpeg = _find_ffmpeg()
     if ffmpeg:
         pitch_ratio = 2.0 ** (semitones / 12.0)
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,12 +173,20 @@ def pitch_shift_audio(audio_2xn: np.ndarray, sr: int, semitones: float) -> np.nd
                 if proc.returncode == 0 and out_p.is_file():
                     return _load_stereo_48k(out_p, sr)
 
-    # 3. Pure-DSP fallback: resample + linear duration match (preserves shape)
+    # 3. librosa fallback
+    try:
+        import librosa
+
+        out_ch = [librosa.effects.pitch_shift(audio_2xn[ch].astype(np.float32), sr=sr, n_steps=semitones) for ch in range(audio_2xn.shape[0])]
+        return np.stack(out_ch, axis=0).astype(np.float32)
+    except Exception:
+        pass
+
+    # 4. Last-resort pure-DSP fallback
     ratio = 2.0 ** (semitones / 12.0)
     n_orig = audio_2xn.shape[1]
     n_resampled = max(1, int(round(n_orig / ratio)))
     shifted = signal.resample(audio_2xn, n_resampled, axis=1)
-    # Time-stretch back to original length via overlap-add
     out = signal.resample(shifted, n_orig, axis=1).astype(np.float32)
     return out
 
@@ -221,10 +311,11 @@ def run_auto_mix_pipeline(
 ) -> dict[str, Any]:
     """Run full automated mixing and mastering pipeline."""
     vocal_path = Path(str(payload["vocal_path"])).expanduser().resolve()
-    inst_path = Path(str(payload["instrumental_path"])).expanduser().resolve()
     if not vocal_path.is_file():
         raise FileNotFoundError(f"人声干声文件不存在: {vocal_path}")
-    if not inst_path.is_file():
+    inst_raw = str(payload.get("instrumental_path") or "").strip()
+    inst_path = Path(inst_raw).expanduser().resolve() if inst_raw else None
+    if inst_path is not None and not inst_path.is_file():
         raise FileNotFoundError(f"伴奏文件不存在: {inst_path}")
 
     output_path = Path(
@@ -243,20 +334,22 @@ def run_auto_mix_pipeline(
     ir_path = str(payload.get("ir_path") or "")
 
     if progress_cb:
-        progress_cb("mix_load", 15.0, "加载 48kHz 人声与伴奏轨...", "info")
+        progress_cb("mix_load", 15.0, "加载 48kHz 人声" + ("与伴奏轨..." if inst_path else "（纯人声棚级精修模式）..."), "info")
     vocal = _load_stereo_48k(vocal_path, TARGET_SR)
-    inst = _load_stereo_48k(inst_path, TARGET_SR)
-
-    if abs(t_inst) > 1e-4:
-        if progress_cb:
-            progress_cb("mix_pitch_shift", 30.0, f"伴奏无损移调 ({t_inst:+.1f} 半音)...", "info")
-        inst = pitch_shift_audio(inst, TARGET_SR, t_inst)
+    inst: np.ndarray | None = None
+    if inst_path is not None:
+        inst = _load_stereo_48k(inst_path, TARGET_SR)
+        if abs(t_inst) > 1e-4:
+            if progress_cb:
+                progress_cb("mix_pitch_shift", 30.0, f"伴奏无损移调 ({t_inst:+.1f} 半音)...", "info")
+            inst = pitch_shift_audio(inst, TARGET_SR, t_inst)
 
     if progress_cb:
         progress_cb("mix_vocal_fx", 55.0, "应用棚级人声效果器链（高通/去齿音/EQ/双级压缩/板式混响）...", "info")
     vocal_fx = apply_vocal_chain(vocal, TARGET_SR, reverb_wet=reverb_wet, ir_path=ir_path)
     vocal_fx = vocal_fx * _db_to_gain(vocal_gain_db)
-    inst = inst * _db_to_gain(inst_gain_db)
+    if inst is not None:
+        inst = inst * _db_to_gain(inst_gain_db)
 
     # Smart backing harmony mix-in
     harm_path_raw = str(payload.get("backing_harmonies_path") or "").strip()
@@ -275,7 +368,7 @@ def run_auto_mix_pipeline(
             harmony_applied = True
 
     # Align lengths and sum stems
-    tracks = [inst, vocal_fx] + ([harm_audio] if harm_audio is not None else [])
+    tracks = ([inst] if inst is not None else []) + [vocal_fx] + ([harm_audio] if harm_audio is not None else [])
     max_len = max(t.shape[1] for t in tracks)
     mix = np.zeros((2, max_len), dtype=np.float32)
     for t in tracks:
@@ -285,7 +378,7 @@ def run_auto_mix_pipeline(
         progress_cb("mix_master", 88.0, f"母带响度标准化 ({target_lufs:.1f} LUFS) 与真峰值限制...", "info")
     master, measured_lufs = master_bus_normalize(mix, TARGET_SR, target_lufs=target_lufs, limiter_threshold_db=-1.0)
 
-    sf.write(str(output_path), master.T, TARGET_SR, subtype="PCM_24")
+    sf.write(str(output_path), master.T, TARGET_SR, subtype="PCM_16")
     peak_dbfs = round(20.0 * float(np.log10(float(np.max(np.abs(master))) + 1e-12)), 2)
 
     if progress_cb:

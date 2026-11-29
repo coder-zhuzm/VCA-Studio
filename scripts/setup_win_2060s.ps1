@@ -38,9 +38,11 @@ Install-Pkgs @(
 )
 
 Write-Host "[VCA-Studio V2] Installing Audio-Separator[gpu] + Faster-Whisper..."
-Install-Pkgs @("audio-separator[gpu]", "faster-whisper")
+Install-Pkgs @("audio-separator[gpu]", "audioread", "faster-whisper")
 
-Write-Host "[VCA-Studio V2] Locking CUDA 12.1 PyTorch / TorchAudio / TorchVision (RTX 2060S 8GB)..."
+Write-Host "[VCA-Studio V2] Locking CUDA 12.1 PyTorch / TorchAudio / TorchVision + ONNXRuntime-GPU (RTX 2060S 8GB)..."
+& .venv\Scripts\python.exe -m pip uninstall -y onnxruntime
+& .venv\Scripts\python.exe -m pip install --force-reinstall --no-deps onnxruntime-gpu
 & .venv\Scripts\python.exe -m pip install --force-reinstall --no-deps `
   --index-url https://download.pytorch.org/whl/cu121 `
   "torch==2.5.1+cu121" "torchaudio==2.5.1+cu121" "torchvision==0.20.1+cu121"

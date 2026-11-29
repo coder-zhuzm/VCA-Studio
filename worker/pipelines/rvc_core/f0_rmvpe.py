@@ -187,6 +187,72 @@ def extract_f0_rmvpe(
     return f0, backend
 
 
+def _postprocess_f0(f0: np.ndarray, *, f0_up_key: float = 0.0, filter_radius: int = 3) -> np.ndarray:
+    if filter_radius >= 3:
+        k = int(filter_radius) if int(filter_radius) % 2 == 1 else int(filter_radius) + 1
+        voiced = f0 > 0
+        if np.any(voiced):
+            med = signal.medfilt(f0, kernel_size=min(k, len(f0) if len(f0) % 2 == 1 else max(1, len(f0) - 1)))
+            f0 = np.where(voiced, med, 0.0).astype(np.float32)
+
+    if abs(f0_up_key) > 1e-4:
+        factor = 2.0 ** (float(f0_up_key) / 12.0)
+        f0 = np.where(f0 > 0, f0 * factor, 0.0).astype(np.float32)
+    return f0
+
+
+def extract_f0_rmvpe_batch(
+    audios: list[np.ndarray],
+    sr: int,
+    *,
+    models_cache_dir: str = "",
+    device: str = "auto",
+    f0_up_key: float = 0.0,
+    filter_radius: int = 3,
+    hop_sec: float = HOP_SEC,
+    on_item: Any = None,
+) -> tuple[list[np.ndarray], str]:
+    """Load RMVPE ONCE inside VRAMGuard and extract F0 for a whole batch of slices."""
+    if not audios:
+        return [], "none"
+
+    weight_path = resolve_rmvpe_weight(models_cache_dir)
+    results: list[np.ndarray] = []
+    total = len(audios)
+
+    if weight_path.is_file():
+        try:
+            dev = select_device(device)
+            use_half = str(dev).startswith("cuda")
+            backend = "rmvpe_cuda" if use_half else "rmvpe_cpu"
+            with VRAMGuard("rmvpe_f0_batch") as guard:
+                from .rmvpe_model import RMVPEInference
+
+                runner = RMVPEInference(str(weight_path), device=dev, is_half=use_half)
+                guard.track(runner.model)
+                guard.track(runner.mel_extractor)
+                gcd = int(np.gcd(sr, 16000)) if sr != 16000 else 1
+                for idx, audio in enumerate(audios):
+                    mono = np.mean(audio, axis=-1) if audio.ndim > 1 else audio
+                    mono = mono.astype(np.float32)
+                    if sr != 16000:
+                        mono = signal.resample_poly(mono, 16000 // gcd, sr // gcd).astype(np.float32)
+                    f0 = runner.infer_from_audio(mono, thred=0.03)
+                    results.append(_postprocess_f0(f0, f0_up_key=f0_up_key, filter_radius=filter_radius))
+                    if on_item:
+                        on_item(idx, total, backend)
+            return results, backend
+        except Exception:
+            results = []
+
+    for idx, audio in enumerate(audios):
+        f0 = _yin_f0(audio, sr, hop_sec=hop_sec)
+        results.append(_postprocess_f0(f0, f0_up_key=f0_up_key, filter_radius=filter_radius))
+        if on_item:
+            on_item(idx, total, "yin_fallback")
+    return results, "yin_fallback"
+
+
 def compute_vocal_range_profile(f0_arrays: list[np.ndarray]) -> dict[str, Any]:
     """Aggregate voiced F0 frames across singing slices into p05..p95 Hz and MIDI percentiles."""
     voiced_chunks = [arr[arr > 45.0] for arr in f0_arrays if len(arr) > 0]

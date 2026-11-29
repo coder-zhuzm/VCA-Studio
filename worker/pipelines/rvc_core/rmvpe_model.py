@@ -368,16 +368,13 @@ class RMVPEInference:
     def _decode(self, hidden: np.ndarray, thred: float = 0.03) -> np.ndarray:
         center = np.argmax(hidden, axis=1)
         salience = np.pad(hidden, ((0, 0), (4, 4)))
-        starts = center
-        ends = center + 9
-        product_sum = np.zeros(len(center), dtype=np.float32)
-        weight_sum = np.zeros(len(center), dtype=np.float32)
-        for i in range(len(center)):
-            s, e = int(starts[i]), int(ends[i])
-            w = salience[i, s:e]
-            c = self.cents_mapping[s:e]
-            product_sum[i] = float(np.sum(w * c))
-            weight_sum[i] = float(np.sum(w))
+        offsets = np.arange(9, dtype=np.int64)[None, :]
+        idx = center[:, None] + offsets
+        rows = np.arange(len(center), dtype=np.int64)[:, None]
+        w = salience[rows, idx]
+        c = self.cents_mapping[idx]
+        product_sum = np.sum(w * c, axis=1, dtype=np.float32)
+        weight_sum = np.sum(w, axis=1, dtype=np.float32)
         cents = product_sum / np.maximum(weight_sum, 1e-8)
         f0 = 10.0 * (2.0 ** (cents / 1200.0))
         max_sal = np.max(hidden, axis=1)

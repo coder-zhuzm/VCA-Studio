@@ -126,25 +126,206 @@ def _segment_notes_from_f0(
     ]
 
 
-def _run_chinese_asr(vocal_path: Path, device: str = "auto") -> str:
-    """Transcribe Chinese lyrics via faster-whisper if installed, else return empty string."""
+def _run_chinese_asr(
+    vocal_path: Path,
+    device: str = "auto",
+    models_cache_dir: str = "",
+    progress_cb: ProgressCallback | None = None,
+) -> str:
+    """Transcribe Chinese lyrics via faster-whisper (with hf-mirror fallback) if installed."""
     try:
         from faster_whisper import WhisperModel
+
+        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+        cache_root = Path(
+            models_cache_dir or os.environ.get("VCA_MODELS_CACHE") or (Path.home() / ".cache" / "vca_studio")
+        ).expanduser().resolve() / "whisper"
+        cache_root.mkdir(parents=True, exist_ok=True)
 
         dev = "cuda" if select_device(device) == "cuda" else "cpu"
         compute = "float16" if dev == "cuda" else "int8"
         with VRAMGuard("asr_faster_whisper") as guard:
-            model = WhisperModel("small", device=dev, compute_type=compute)
+            model = WhisperModel("small", device=dev, compute_type=compute, download_root=str(cache_root))
             guard.track(model)
             segments, _ = model.transcribe(str(vocal_path), language="zh")
             lines = [seg.text.strip() for seg in segments if seg.text.strip()]
             return "\n".join(lines)
-    except Exception:
+    except Exception as exc:
+        if progress_cb:
+            progress_cb("transcribe_asr", 68.0, f"中文 ASR 自动识词失败（将使用占位词，建议手动粘贴原歌词）: {exc}", "warning")
         return ""
 
 
 def _clean_chinese_chars(text: str) -> list[str]:
     return list(re.sub(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()【】\[\]《》<>—…·~～\-]+", "", text or ""))
+
+
+_LRC_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LRC_META_RE = re.compile(r"^\[[a-zA-Z]+:.*\]$")
+_LRC_CREDIT_RE = re.compile(
+    r"^(作词|作曲|编曲|制作人|录音工程师|混音工程师|母带工程师|电吉他|木吉他|吉他|贝斯|鼓手|架子鼓|键盘|钢琴|合成器|弦乐|和声编写|合声编写|伴唱|配唱|录音室|混音室|录音工程|混音工程|录音助理|监制|监棚|出品人|出品方|统筹|企划|文案|鸣谢|版权|OP|SP)|"
+    r"^(制作|词|曲|录音|混音|母带|鼓|和声|合声|出品)\s*[:：]|"
+    r"^\s*.*?\s-\s.*?\(.*?\)\s*$"
+)
+
+
+def parse_timestamped_lrc(lrc_text: str) -> list[dict[str, Any]]:
+    """Parse `[mm:ss.xx]` LRC lines into `[{start, end, text}]`, skipping metadata/credits."""
+    entries: list[tuple[float, str]] = []
+    for raw in (lrc_text or "").splitlines():
+        line_s = raw.strip()
+        if not line_s or _LRC_META_RE.match(line_s):
+            continue
+        tags = list(_LRC_TS_RE.finditer(line_s))
+        if not tags:
+            continue
+        txt = _LRC_TS_RE.sub("", line_s).strip()
+        if not txt or _LRC_CREDIT_RE.match(txt):
+            continue
+        for m in tags:
+            mins = int(m.group(1))
+            secs = int(m.group(2))
+            frac_raw = m.group(3) or "0"
+            frac = int(frac_raw) / (1000.0 if len(frac_raw) == 3 else 100.0 if len(frac_raw) == 2 else 10.0)
+            entries.append((round(mins * 60.0 + secs + frac, 3), txt))
+
+    if not entries:
+        return []
+    entries.sort(key=lambda x: x[0])
+    if len(entries) > 1 and entries[0][0] <= 2.5 and " - " in entries[0][1]:
+        entries = entries[1:]
+
+    out: list[dict[str, Any]] = []
+    for i, (st, txt) in enumerate(entries):
+        if i + 1 < len(entries):
+            ed = round(min(entries[i + 1][0] - 0.05, st + 12.0), 3)
+        else:
+            ed = round(st + 4.0, 3)
+        ed = max(round(st + 0.4, 3), ed)
+        out.append({"start": st, "end": ed, "text": txt})
+    return out
+
+
+def align_lrc_timestamps_to_notes(
+    notes: list[dict[str, Any]],
+    lrc_lines: list[dict[str, Any]],
+    *,
+    f0_hz: np.ndarray | None = None,
+    hop_sec: float = HOP_SEC,
+) -> list[dict[str, Any]]:
+    """Group & align notes strictly by official `[mm:ss.xx]` LRC phrase boundaries."""
+    phrases: list[dict[str, Any]] = []
+    for p_idx, line in enumerate(lrc_lines):
+        st = float(line["start"])
+        ed = float(line["end"])
+        chars = _clean_chinese_chars(str(line["text"]))
+        if not chars:
+            continue
+
+        # Collect discrete notes whose midpoint falls inside this LRC phrase window
+        grp = [
+            dict(n)
+            for n in notes
+            if (st - 0.12) <= 0.5 * (float(n["start"]) + float(n["end"])) <= (ed + 0.12)
+        ]
+
+        # Skip pure intro/outro credit lines that have no singing voice in F0 or notes
+        if not grp and f0_hz is not None and len(f0_hz) > 0:
+            i0 = max(0, int(st / hop_sec))
+            i1 = min(len(f0_hz), int(ed / hop_sec))
+            seg_f0 = f0_hz[i0:i1]
+            voiced_ratio = float(np.mean(seg_f0 > 45.0)) if len(seg_f0) > 0 else 0.0
+            if voiced_ratio < 0.08:
+                continue
+
+        # If no discrete notes matched, derive pitch from continuous RMVPE F0 inside [st, ed]
+        if not grp:
+            med_midi = 60
+            if f0_hz is not None and len(f0_hz) > 0:
+                i0 = max(0, int(st / hop_sec))
+                i1 = min(len(f0_hz), int(ed / hop_sec))
+                voiced = f0_hz[i0:i1]
+                voiced = voiced[voiced > 45.0]
+                if len(voiced) > 0:
+                    med_hz = float(np.median(voiced))
+                    med_midi = int(round(69.0 + 12.0 * math.log2(med_hz / 440.0)))
+            step = max(0.14, (ed - st) / max(1, len(chars)))
+            grp = [
+                {
+                    "start": round(st + ci * step, 3),
+                    "end": round(st + (ci + 1) * step, 3),
+                    "midi": med_midi,
+                }
+                for ci in range(len(chars))
+            ]
+        elif len(grp) < len(chars):
+            # Split longest notes if LRC phrase has more characters than detected notes
+            while len(grp) < len(chars):
+                best_i = max(range(len(grp)), key=lambda i: float(grp[i]["end"]) - float(grp[i]["start"]))
+                dur = float(grp[best_i]["end"]) - float(grp[best_i]["start"])
+                if dur < 0.14:
+                    break
+                mid_t = round(0.5 * (float(grp[best_i]["start"]) + float(grp[best_i]["end"])), 3)
+                first = {"start": grp[best_i]["start"], "end": mid_t, "midi": grp[best_i]["midi"]}
+                second = {"start": mid_t, "end": grp[best_i]["end"], "midi": grp[best_i]["midi"]}
+                grp = grp[:best_i] + [first, second] + grp[best_i + 1 :]
+
+            # Guarantee every character gets a note (never drop lyrics on rapid syllables)
+            if len(grp) < len(chars):
+                g_start = float(grp[0]["start"])
+                g_end = max(g_start + 0.08 * len(chars), float(grp[-1]["end"]))
+                step = (g_end - g_start) / len(chars)
+                rebuilt = []
+                for ci in range(len(chars)):
+                    c_t = g_start + (ci + 0.5) * step
+                    nearest = min(grp, key=lambda n: abs(0.5 * (float(n["start"]) + float(n["end"])) - c_t))
+                    rebuilt.append(
+                        {
+                            "start": round(g_start + ci * step, 3),
+                            "end": round(g_start + (ci + 1) * step, 3),
+                            "midi": int(nearest["midi"]),
+                        }
+                    )
+                grp = rebuilt
+
+        pid = f"phr_{len(phrases) + 1:03d}"
+        pinyins = lazy_pinyin("".join(chars), style=Style.NORMAL, errors="default")
+        formatted_notes: list[dict[str, Any]] = []
+        for n_idx, note in enumerate(grp):
+            if n_idx < len(chars):
+                ch = chars[n_idx]
+                py = pinyins[n_idx] if n_idx < len(pinyins) else ch
+                ntype = "lyric"
+            else:
+                ch = "-"
+                py = "-"
+                ntype = "slur"
+            formatted_notes.append(
+                {
+                    "id": f"{pid}_n{n_idx + 1:03d}",
+                    "start": float(note["start"]),
+                    "end": float(note["end"]),
+                    "midi": int(note["midi"]),
+                    "char": ch,
+                    "pinyin": py,
+                    "type": ntype,
+                }
+            )
+        text = "".join(n["char"] for n in formatted_notes if n["type"] == "lyric")
+        phrases.append(
+            {
+                "id": pid,
+                "index": len(phrases),
+                "start": formatted_notes[0]["start"],
+                "end": formatted_notes[-1]["end"],
+                "orig_lyrics": text,
+                "new_lyrics": text,
+                "dirty": False,
+                "rendered_wav": "",
+                "notes": formatted_notes,
+            }
+        )
+    return phrases
 
 
 def align_lyrics_to_notes(
@@ -420,19 +601,29 @@ def run_transcribe_score_pipeline(
     if not lyrics_text:
         if progress_cb:
             progress_cb("transcribe_asr", 65.0, "未提供原歌词，尝试中文 ASR 识别原词...", "info")
-        lyrics_text = _run_chinese_asr(vocal_path, device=device)
+        lyrics_text = _run_chinese_asr(
+            vocal_path,
+            device=device,
+            models_cache_dir=models_cache_dir,
+            progress_cb=progress_cb,
+        )
 
     if progress_cb:
-        progress_cb("transcribe_align", 82.0, "执行字音对齐（优先 openvpi/SOFA）与 Krumhansl 调式音阶识别...", "info")
-    sofa_phrases = _run_sofa_forced_alignment(
-        vocal_path, lyrics_text, notes, models_cache_dir=models_cache_dir, device=device
-    )
-    if sofa_phrases is not None:
-        phrases = sofa_phrases
-        align_backend = "sofa"
+        progress_cb("transcribe_align", 82.0, "执行字音对齐（优先 LRC 时间轴 / openvpi SOFA）与 Krumhansl 调式音阶识别...", "info")
+    lrc_lines = parse_timestamped_lrc(lyrics_text)
+    if lrc_lines:
+        phrases = align_lrc_timestamps_to_notes(notes, lrc_lines, f0_hz=f0_hz, hop_sec=HOP_SEC)
+        align_backend = "lrc_timestamp_align"
     else:
-        phrases = align_lyrics_to_notes(notes, lyrics_text)
-        align_backend = "deterministic_syllable_align"
+        sofa_phrases = _run_sofa_forced_alignment(
+            vocal_path, lyrics_text, notes, models_cache_dir=models_cache_dir, device=device
+        )
+        if sofa_phrases is not None:
+            phrases = sofa_phrases
+            align_backend = "sofa"
+        else:
+            phrases = align_lyrics_to_notes(notes, lyrics_text)
+            align_backend = "deterministic_syllable_align"
     detected_key = detect_key_krumhansl(notes)
 
     score = {

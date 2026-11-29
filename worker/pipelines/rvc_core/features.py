@@ -144,3 +144,82 @@ def extract_768_features(
     feats = _acoustic_768_fallback(audio, sr)
     assert feats.ndim == 2 and feats.shape[1] == FEATURE_DIM
     return feats, "acoustic_768_fallback"
+
+
+def extract_768_features_batch(
+    audios: list[np.ndarray],
+    sr: int,
+    *,
+    models_cache_dir: str = "",
+    device: str = "auto",
+    on_item: Any = None,
+) -> tuple[list[np.ndarray], str]:
+    """Load ContentVec ONCE inside VRAMGuard and extract 768-dim features for all slices."""
+    if not audios:
+        return [], "none"
+
+    contentvec_dir = resolve_contentvec_dir(models_cache_dir)
+    total = len(audios)
+    if (contentvec_dir / "config.json").is_file() and (
+        (contentvec_dir / "pytorch_model.bin").is_file() or (contentvec_dir / "model.safetensors").is_file()
+    ):
+        try:
+            import torch
+            from transformers import HubertConfig, HubertModel
+
+            dev = select_device(device)
+            use_half = str(dev).startswith("cuda")
+            backend = "contentvec_cuda" if use_half else "contentvec_cpu"
+            results: list[np.ndarray] = []
+
+            with VRAMGuard("contentvec_768_batch") as guard:
+                st_file = contentvec_dir / "model.safetensors"
+                if st_file.is_file():
+                    model = HubertModel.from_pretrained(str(contentvec_dir), local_files_only=True)
+                else:
+                    cfg = HubertConfig.from_pretrained(str(contentvec_dir), local_files_only=True)
+                    model = HubertModel(cfg)
+                    sd = torch.load(str(contentvec_dir / "pytorch_model.bin"), map_location="cpu", weights_only=False)
+                    if isinstance(sd, dict) and "state_dict" in sd:
+                        sd = sd["state_dict"]
+                    model.load_state_dict(sd, strict=False)
+                    del sd
+                model.eval()
+                if use_half:
+                    model = model.half()
+                model = model.to(dev)
+                guard.track(model)
+
+                chunk_samples = 16000 * 30
+                gcd = int(np.gcd(sr, 16000)) if sr != 16000 else 1
+                with torch.no_grad():
+                    for idx, audio in enumerate(audios):
+                        mono = np.mean(audio, axis=-1) if audio.ndim > 1 else audio
+                        mono = mono.astype(np.float32)
+                        if sr != 16000:
+                            mono = signal.resample_poly(mono, 16000 // gcd, sr // gcd).astype(np.float32)
+                        chunks_out: list[np.ndarray] = []
+                        for start in range(0, max(1, len(mono)), chunk_samples):
+                            seg = mono[start : start + chunk_samples]
+                            if len(seg) < 400:
+                                seg = np.pad(seg, (0, 400 - len(seg)))
+                            wav_t = torch.from_numpy(seg).unsqueeze(0).to(dev)
+                            if use_half:
+                                wav_t = wav_t.half()
+                            out = model(wav_t, output_hidden_states=False).last_hidden_state
+                            chunks_out.append(out.squeeze(0).float().cpu().numpy().astype(np.float32))
+                        feats = np.concatenate(chunks_out, axis=0) if chunks_out else np.zeros((1, FEATURE_DIM), dtype=np.float32)
+                        results.append(feats)
+                        if on_item:
+                            on_item(idx, total, backend)
+            return results, backend
+        except Exception:
+            pass
+
+    results = []
+    for idx, audio in enumerate(audios):
+        feats = _acoustic_768_fallback(audio, sr)
+        results.append(feats)
+        if on_item:
+            on_item(idx, total, "acoustic_768_fallback")
+    return results, "acoustic_768_fallback"
