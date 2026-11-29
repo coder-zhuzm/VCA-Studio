@@ -102,9 +102,8 @@ VCA-Studio/
 └─ docs/          # 架构设计、当前进度与后续规划文档
 ```
 
-- **进度盘点与后续规划**：[docs/VCA_V2_STATUS_AND_ROADMAP.md](docs/VCA_V2_STATUS_AND_ROADMAP.md)
+- **最终定稿架构、现状台账与演进规划**：[docs/VCA_V2_PLAN.md](docs/VCA_V2_PLAN.md)
 - **SoulX-Singer 外置部署与对接指南**：[docs/SOULX_SINGER_INTEGRATION.md](docs/SOULX_SINGER_INTEGRATION.md)
-- **V2 架构规格蓝图**：[docs/VCA_V2_IMPLEMENTATION_PLAN.md](docs/VCA_V2_IMPLEMENTATION_PLAN.md)
 
 ### 自动化验证
 ```bash

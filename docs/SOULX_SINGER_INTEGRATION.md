@@ -10,7 +10,7 @@
 
 1. **避免污染 Git 仓库与 C 盘空间**：`Soul-AILab/SoulX-Singer` 上游仓库及权重（`model.pt` 约 `2.68 GB`）统一外置存放（Windows 默认 `D:\VCA_External\`），既不塞进 Git，也不占用通常紧张的 C 盘系统分区。
 2. **隔离老版本 `transformers` 冲突**：`SoulX-Singer` 的 `LlamaNARDecoderLayer` 依赖 `transformers==4.41.2`（`LlamaAttention.forward` 三元组返回值与参数签名），而 VCA-Studio 主环境（RVC ContentVec / faster-whisper 等）需要 `transformers>=4.44,<5.0`。通过独立的旁路包目录 `soulx_pkgs`（推理子进程置顶 `PYTHONPATH`），与主 `.venv` 零冲突共存，且**无需重复安装 2.5GB+ 的 PyTorch CUDA**。
-3. **环境变量灵活重定向与优雅回退**：换机或部署至 Google Colab / AutoDL 云端时，通过环境变量 `VCA_SOULX_REPO`、`VCA_SOULX_MODEL_DIR`、`VCA_SOULX_PKGS` 指向任意持久化磁盘目录即可；未部署时系统自动回退至离线中文单字合成 + `ffmpeg rubberband` 导唱链。
+3. **环境变量灵活重定向与明确报错定位**：换机或自定义外置盘符时，通过环境变量 `VCA_SOULX_REPO`、`VCA_SOULX_MODEL_DIR`、`VCA_SOULX_PKGS` 指向任意持久化磁盘目录即可；遵循 [VCA_V2_PLAN.md](./VCA_V2_PLAN.md)「宁缺毋滥」原则，未部署或推理报错时直接终止任务并透出真实错误堆栈，不再静默降级为低质机械 TTS。
 4. **子进程显存彻底隔离（红线 #1）**：每次渲染任务仅启动一次隔离推理子进程加载 `model.pt`（FP16 实测峰值显存 **`2.82 GB`**），全部目标句合成完毕退出子进程，由操作系统 100% 回收 VRAM 后再加载 `RVC v2 (48k)`。
 
 ---
