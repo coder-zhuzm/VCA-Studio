@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import threading
 import time
 import urllib.request
@@ -11,6 +12,31 @@ import webbrowser
 import uvicorn
 
 from app import config
+
+
+def _ensure_stdio_for_windowless() -> None:
+    """When launched via pythonw.exe on Windows, sys.stdout/stderr are None,
+    which crashes uvicorn's DefaultFormatter (calls stream.isatty()).
+    Redirect them to a persistent UTF-8 log file under DATA_DIR.
+    """
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = config.DATA_DIR / "launcher.log"
+        log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_fh
+        if sys.stderr is None:
+            sys.stderr = log_fh
+    except Exception:
+        import os
+
+        devnull = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = devnull
+        if sys.stderr is None:
+            sys.stderr = devnull
 
 
 def _wait_server_ready(url: str, timeout_sec: float = 15.0) -> bool:
@@ -27,6 +53,7 @@ def _wait_server_ready(url: str, timeout_sec: float = 15.0) -> bool:
 
 
 def main(argv: list[str] | None = None) -> None:
+    _ensure_stdio_for_windowless()
     parser = argparse.ArgumentParser(description="Launch VCA-Studio V2 control plane")
     parser.add_argument("--host", default=config.SERVER_HOST)
     parser.add_argument("--port", type=int, default=config.SERVER_PORT)
@@ -36,12 +63,19 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     url = f"http://{args.host}:{args.port}"
+    use_colors = bool(sys.stdout and hasattr(sys.stdout, "isatty") and sys.stdout.isatty())
 
     if args.desktop:
         server_thread = threading.Thread(
             target=uvicorn.run,
             args=("app.server:create_app",),
-            kwargs={"host": args.host, "port": args.port, "log_level": "info", "factory": True},
+            kwargs={
+                "host": args.host,
+                "port": args.port,
+                "log_level": "info",
+                "factory": True,
+                "use_colors": use_colors,
+            },
             daemon=True,
         )
         server_thread.start()
@@ -61,7 +95,14 @@ def main(argv: list[str] | None = None) -> None:
     if not args.no_open and (args.browser or not args.desktop):
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
 
-    uvicorn.run("app.server:create_app", host=args.host, port=args.port, log_level="info", factory=True)
+    uvicorn.run(
+        "app.server:create_app",
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        factory=True,
+        use_colors=use_colors,
+    )
 
 
 if __name__ == "__main__":

@@ -87,3 +87,4 @@ desktop.ini
 # ===== Claude worktrees =====
 .claude/worktrees/
 web/package-lock.json
+/VCA-Studio.exe
