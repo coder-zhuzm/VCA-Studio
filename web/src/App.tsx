@@ -73,8 +73,10 @@ export function App() {
     return unsub
   }, [])
 
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
   const runningJob = recentJobs.find((j) => j.status === 'running' || j.status === 'pending') ?? null
-  const latestJob = runningJob ?? recentJobs[0] ?? null
+  const latestJob =
+    (selectedJobId ? recentJobs.find((j) => j.id === selectedJobId) : null) ?? runningJob ?? recentJobs[0] ?? null
   const latestLogCount = latestJob?.logs?.length ?? 0
   const meta = PAGE_TITLES[location.pathname] ?? PAGE_TITLES['/workbench']
 
@@ -298,44 +300,52 @@ export function App() {
           )}
 
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            最近任务记录
+            最近任务记录（点击可查看该任务日志）
           </Typography.Text>
-          {recentJobs.map((j) => (
-            <div
-              key={j.id}
-              style={{
-                padding: '8px 12px',
-                borderRadius: 8,
-                border: '1px solid #1f2a3d',
-                background: '#0e1525',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-              }}
-            >
-              <div>
-                <Typography.Text style={{ fontSize: 13 }}>
-                  {JOB_LABELS[j.job_type] ?? j.job_type}
-                </Typography.Text>
-                <Typography.Text style={{ fontSize: 11, color: '#64748b', display: 'block' }}>
-                  {j.stage} · {Math.round(j.progress)}%
-                </Typography.Text>
-              </div>
-              <Tag
-                color={
-                  j.status === 'succeeded'
-                    ? 'green'
-                    : j.status === 'failed'
-                      ? 'red'
-                      : j.status === 'cancelled'
-                        ? 'default'
-                        : 'processing'
-                }
+          {recentJobs.map((j) => {
+            const isSelected = latestJob?.id === j.id
+            return (
+              <div
+                key={j.id}
+                onClick={() => {
+                  setSelectedJobId(j.id)
+                  autoScrollRef.current = true
+                }}
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  border: isSelected ? '1px solid #10b981' : '1px solid #1f2a3d',
+                  background: isSelected ? '#102032' : '#0e1525',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  cursor: 'pointer',
+                }}
               >
-                {j.status}
-              </Tag>
-            </div>
-          ))}
+                <div>
+                  <Typography.Text style={{ fontSize: 13 }}>
+                    {JOB_LABELS[j.job_type] ?? j.job_type}
+                  </Typography.Text>
+                  <Typography.Text style={{ fontSize: 11, color: '#64748b', display: 'block' }}>
+                    {j.stage} · {Math.round(j.progress)}%
+                  </Typography.Text>
+                </div>
+                <Tag
+                  color={
+                    j.status === 'succeeded'
+                      ? 'green'
+                      : j.status === 'failed'
+                        ? 'red'
+                        : j.status === 'cancelled'
+                          ? 'default'
+                          : 'processing'
+                  }
+                >
+                  {j.status}
+                </Tag>
+              </div>
+            )
+          })}
         </Space>
       </Drawer>
     </Layout>

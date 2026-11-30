@@ -10,9 +10,12 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import copy
 import mimetypes
+import queue
 import re
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Iterator
@@ -269,7 +272,63 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
     repo = SQLiteRepo(resolved_db)
     hub = JobBroadcaster()
     active_dispatchers: dict[str, ComputeDispatcher] = {}
+    cancelled_job_ids: set[str] = set()
+    node_queues: dict[str, queue.Queue[Any]] = {}
     dispatch_lock = threading.Lock()
+
+    def _safe_rmtree_under(target_raw: str | Path | None, allowed_root: Path) -> bool:
+        if not target_raw:
+            return False
+        try:
+            target = Path(target_raw).expanduser().resolve()
+            root = allowed_root.expanduser().resolve()
+            if target == root or not target.is_relative_to(root):
+                return False
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                return True
+            if target.is_file():
+                target.unlink(missing_ok=True)
+                return True
+        except Exception:
+            return False
+        return False
+
+    def _slim_job_result(output: dict[str, Any]) -> dict[str, Any]:
+        """Strip bulky high-frequency f0_reference arrays from jobs.result_json (already saved in score.json)."""
+        if not isinstance(output, dict):
+            return {}
+        if "score" not in output or not isinstance(output.get("score"), dict):
+            return output
+        slim = copy.deepcopy(output)
+        sc = slim.get("score")
+        if isinstance(sc, dict) and isinstance(sc.get("f0_reference"), dict):
+            hz = sc["f0_reference"].get("hz")
+            if isinstance(hz, list) and len(hz) > 200:
+                sc["f0_reference"] = {
+                    "hop_sec": sc["f0_reference"].get("hop_sec", 0.01),
+                    "frames": len(hz),
+                }
+        return slim
+
+    def _ensure_node_queue(node_id: str) -> queue.Queue[Any]:
+        with dispatch_lock:
+            q = node_queues.get(node_id)
+            if q is None:
+                q = queue.Queue()
+                node_queues[node_id] = q
+
+                def _fifo_consumer() -> None:
+                    while True:
+                        task_fn = q.get()
+                        try:
+                            task_fn()
+                        finally:
+                            q.task_done()
+
+                t = threading.Thread(target=_fifo_consumer, daemon=True, name=f"vca-fifo-{node_id}")
+                t.start()
+            return q
 
     app = FastAPI(title=config.APP_TITLE, version=config.APP_VERSION)
     app.add_middleware(
@@ -313,6 +372,9 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         dispatcher = create_dispatcher(node)
 
         def _progress(stage: str, progress: float, message: str, level: str = "info") -> None:
+            with dispatch_lock:
+                if job_id in cancelled_job_ids:
+                    return
             updated = repo.update_job(
                 job_id,
                 status="running",
@@ -322,8 +384,10 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             )
             hub.publish_threadsafe(job_id, {"type": "job_update", "job": updated})
 
-        def _worker_thread() -> None:
+        def _execute_job() -> None:
             with dispatch_lock:
+                if job_id in cancelled_job_ids:
+                    return
                 active_dispatchers[job_id] = dispatcher
             try:
                 started = repo.update_job(
@@ -344,6 +408,11 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
                     "device": str(node.get("config", {}).get("device") or "auto"),
                 }
                 result = dispatcher.submit(spec, progress_cb=_progress)
+
+                with dispatch_lock:
+                    if job_id in cancelled_job_ids:
+                        return
+
                 ok = bool(result.get("ok"))
                 status = str(result.get("status") or ("succeeded" if ok else "failed"))
                 output = dict(result.get("output") or {})
@@ -357,12 +426,16 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
                         status = "failed"
                         err = f"Post-processing callback error: {cb_exc}"
 
+                with dispatch_lock:
+                    if job_id in cancelled_job_ids:
+                        return
+
                 final_job = repo.update_job(
                     job_id,
                     status=status,
                     stage="done" if ok else status,
                     progress=100.0 if ok else (repo.get_job(job_id) or {}).get("progress", 0.0),
-                    result=output,
+                    result=_slim_job_result(output),
                     error=err,
                     append_log={
                         "level": "info" if ok else "error",
@@ -371,6 +444,9 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
                 )
                 hub.publish_threadsafe(job_id, {"type": "job_update", "job": final_job})
             except Exception as exc:
+                with dispatch_lock:
+                    if job_id in cancelled_job_ids:
+                        return
                 failed = repo.update_job(
                     job_id,
                     status="failed",
@@ -383,8 +459,21 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
                 with dispatch_lock:
                     active_dispatchers.pop(job_id, None)
 
-        thread = threading.Thread(target=_worker_thread, daemon=True, name=f"vca-job-{job_id}")
-        thread.start()
+        # Red Line #1: Strictly serialize local GPU jobs via single-concurrency FIFO queue
+        if str(node.get("node_type") or "local") == "local":
+            q = _ensure_node_queue(str(node["id"]))
+            if not q.empty() or bool(active_dispatchers):
+                queued = repo.update_job(
+                    job_id,
+                    status="pending",
+                    stage="queued",
+                    append_log={"level": "info", "message": "本地显卡单并发保护：任务已进入 FIFO 队列等待前序任务完成..."},
+                )
+                hub.publish_threadsafe(job_id, {"type": "job_update", "job": queued})
+            q.put(_execute_job)
+        else:
+            thread = threading.Thread(target=_execute_job, daemon=True, name=f"vca-job-{job_id}")
+            thread.start()
         return job
 
     # ------------------------------------------------------------------
@@ -525,8 +614,10 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
 
     @app.delete("/api/datasets/{dataset_id}")
     def api_delete_dataset(dataset_id: str) -> dict[str, Any]:
-        if not repo.delete_dataset(dataset_id):
+        ds = repo.get_dataset(dataset_id)
+        if ds is None or not repo.delete_dataset(dataset_id):
             raise HTTPException(status_code=404, detail="Dataset not found")
+        _safe_rmtree_under(ds.get("output_dir") or (dirs["datasets"] / dataset_id), dirs["datasets"])
         return {"ok": True}
 
     @app.post("/api/datasets/{dataset_id}/upload")
@@ -667,6 +758,63 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         )
         return {"ok": True, "model": model}
 
+    def _inspect_rvc_v2_checkpoint(ckpt_path: Path) -> dict[str, Any]:
+        """Validate uploaded .pth is a real RVC v2 (768-dim) checkpoint and extract its true sample rate."""
+        import torch
+
+        try:
+            ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        except Exception as exc:
+            raise ValueError(f"无法读取 .pth 权重文件（文件损坏或非 PyTorch 格式）: {exc}") from exc
+
+        if not isinstance(ckpt, dict):
+            raise ValueError("无效的 RVC 模型文件：顶层对象不是字典。")
+        state = ckpt.get("weight") or ckpt.get("model")
+        if not isinstance(state, dict) or not state:
+            raise ValueError("无效的 RVC 模型文件：缺少 'weight' 或 'model' 权重字典。")
+
+        ver = str(ckpt.get("version") or "").strip().lower()
+        if ver == "v1":
+            raise ValueError("不支持 RVC v1 (256 维) 模型，请导入 RVC v2 (768 维) 歌手权重。")
+
+        emb = state.get("enc_p.emb_phone.weight")
+        if emb is not None and hasattr(emb, "shape") and len(emb.shape) == 2:
+            dim = int(emb.shape[1])
+            if dim != 768:
+                raise ValueError(f"检测到声学特征维度为 {dim}（疑为 RVC v1），仅支持 RVC v2 (768 维) 模型。")
+
+        if "f0" in ckpt and int(ckpt["f0"]) == 0:
+            raise ValueError("不支持无音高 (f0=0) 的 RVC 模型，请导入带音高预测 (f0=1) 的歌唱模型。")
+
+        detected_sr: int | None = None
+        cfg = ckpt.get("config")
+        if isinstance(cfg, list) and len(cfg) >= 18:
+            try:
+                cand = int(cfg[-1])
+                if cand in {32000, 40000, 48000}:
+                    detected_sr = cand
+            except (TypeError, ValueError):
+                pass
+        if detected_sr is None:
+            sr_raw = ckpt.get("sr")
+            if isinstance(sr_raw, str):
+                s = sr_raw.strip().lower()
+                if "48" in s:
+                    detected_sr = 48000
+                elif "40" in s:
+                    detected_sr = 40000
+                elif "32" in s:
+                    detected_sr = 32000
+                elif s.isdigit() and int(s) in {32000, 40000, 48000}:
+                    detected_sr = int(s)
+            elif isinstance(sr_raw, (int, float)) and int(sr_raw) in {32000, 40000, 48000}:
+                detected_sr = int(sr_raw)
+        if detected_sr is None:
+            raise ValueError(f"无法从 .pth 识别合法采样率（仅支持 32k/40k/48k），检测到 sr={ckpt.get('sr')!r}")
+
+        profile = ckpt.get("model_profile") if isinstance(ckpt.get("model_profile"), dict) else {}
+        return {"sample_rate": detected_sr, "profile": profile}
+
     @app.post("/api/models/import_files")
     async def api_import_model_files(
         name: str = Form(...),
@@ -680,6 +828,12 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         ckpt_dest = target_dir / (Path(checkpoint.filename or f"{safe_name}.pth").name)
         with ckpt_dest.open("wb") as fh:
             shutil.copyfileobj(checkpoint.file, fh)
+        try:
+            meta = _inspect_rvc_v2_checkpoint(ckpt_dest)
+        except ValueError as exc:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc))
+
         idx_dest_str = ""
         if index_file is not None and index_file.filename:
             idx_dest = target_dir / Path(index_file.filename).name
@@ -690,7 +844,8 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             name=name.strip(),
             checkpoint_path=str(ckpt_dest),
             index_path=idx_dest_str,
-            sample_rate=int(sample_rate),
+            sample_rate=int(meta["sample_rate"]),
+            profile=meta.get("profile") or {},
             status="ready",
         )
         return {"ok": True, "model": model}
@@ -705,8 +860,14 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
 
     @app.delete("/api/models/{model_id}")
     def api_delete_model(model_id: str) -> dict[str, Any]:
-        if not repo.delete_model(model_id):
+        model = repo.get_model(model_id)
+        if model is None or not repo.delete_model(model_id):
             raise HTTPException(status_code=404, detail="Model not found")
+        ckpt = str(model.get("checkpoint_path") or "").strip()
+        if ckpt:
+            ckpt_parent = Path(ckpt).expanduser().resolve().parent
+            _safe_rmtree_under(ckpt_parent, dirs["models"])
+        _safe_rmtree_under(dirs["models"] / model_id, dirs["models"])
         return {"ok": True}
 
     # ------------------------------------------------------------------
@@ -737,8 +898,10 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
 
     @app.delete("/api/projects/{project_id}")
     def api_delete_project(project_id: str) -> dict[str, Any]:
-        if not repo.delete_project(project_id):
+        proj = repo.get_project(project_id)
+        if proj is None or not repo.delete_project(project_id):
             raise HTTPException(status_code=404, detail="Project not found")
+        _safe_rmtree_under(proj.get("project_dir") or (dirs["projects"] / project_id), dirs["projects"])
         return {"ok": True}
 
     @app.post("/api/projects/{project_id}/upload_source")
@@ -884,7 +1047,7 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
 
     @app.post("/api/projects/{project_id}/export_midi")
     def api_export_midi(project_id: str) -> dict[str, Any]:
-        from app.services.midi_io import export_score_to_midi
+        from app.services.midi_io import export_ace_bridge_bundle
 
         proj = repo.get_project(project_id)
         if proj is None:
@@ -892,24 +1055,48 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         score = proj.get("score") or {}
         if not score.get("phrases"):
             raise HTTPException(status_code=400, detail="当前项目尚未生成乐谱")
+        stems = proj.get("stems") or {}
         ace_dir = Path(proj["project_dir"]) / "ace_bridge"
-        ace_dir.mkdir(parents=True, exist_ok=True)
-        midi_path = ace_dir / f"{proj['id']}_ace.mid"
-        export_score_to_midi(score, midi_path)
-        return {"ok": True, "midi_path": str(midi_path), "ace_dir": str(ace_dir)}
+        res = export_ace_bridge_bundle(
+            score,
+            ace_dir=ace_dir,
+            project_id=proj["id"],
+            instrumental_path=stems.get("instrumental") or None,
+        )
+        return {"ok": True, **res}
 
     @app.get("/api/projects/{project_id}/download_midi")
     def api_download_midi(project_id: str) -> FileResponse:
+        from app.services.midi_io import export_score_to_midi
+
         proj = repo.get_project(project_id)
         if proj is None:
             raise HTTPException(status_code=404, detail="Project not found")
         midi_path = Path(proj["project_dir"]) / "ace_bridge" / f"{proj['id']}_ace.mid"
-        if not midi_path.is_file():
-            from app.services.midi_io import export_score_to_midi
-
-            midi_path.parent.mkdir(parents=True, exist_ok=True)
-            export_score_to_midi(proj.get("score") or {}, midi_path)
+        midi_path.parent.mkdir(parents=True, exist_ok=True)
+        export_score_to_midi(proj.get("score") or {}, midi_path)
         return FileResponse(str(midi_path), media_type="audio/midi", filename=midi_path.name)
+
+    @app.get("/api/projects/{project_id}/download_ace_bundle")
+    def api_download_ace_bundle(project_id: str) -> FileResponse:
+        from app.services.midi_io import export_ace_bridge_bundle
+
+        proj = repo.get_project(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        score = proj.get("score") or {}
+        if not score.get("phrases"):
+            raise HTTPException(status_code=400, detail="当前项目尚未生成乐谱")
+        stems = proj.get("stems") or {}
+        ace_dir = Path(proj["project_dir"]) / "ace_bridge"
+        res = export_ace_bridge_bundle(
+            score,
+            ace_dir=ace_dir,
+            project_id=proj["id"],
+            instrumental_path=stems.get("instrumental") or None,
+        )
+        zip_path = Path(res["bundle_zip_path"])
+        return FileResponse(str(zip_path), media_type="application/zip", filename=zip_path.name)
 
     @app.post("/api/projects/{project_id}/import_midi")
     async def api_import_midi(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
@@ -967,11 +1154,15 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         }
 
         def _on_done(output: dict[str, Any]) -> None:
-            new_stems = dict(proj.get("stems") or {})
-            if output.get("output_vocal_path"):
+            cur_proj = repo.get_project(project_id) or proj
+            new_stems = dict(cur_proj.get("stems") or {})
+            updated_score = output.get("score") or cur_proj.get("score") or {}
+            is_partial = bool(output.get("is_partial_preview"))
+            if output.get("output_vocal_path") and not is_partial:
                 new_stems["rendered_lead_vocal"] = output["output_vocal_path"]
-            updated_score = output.get("score") or proj.get("score") or {}
-            repo.update_project(project_id, stems=new_stems, score=updated_score, status="rendered")
+                repo.update_project(project_id, stems=new_stems, score=updated_score, status="rendered")
+            else:
+                repo.update_project(project_id, score=updated_score)
 
         job = _run_job_async(
             job_type="svs_render",
@@ -1110,6 +1301,7 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
     @app.post("/api/jobs/{job_id}/cancel")
     def api_cancel_job(job_id: str) -> dict[str, Any]:
         with dispatch_lock:
+            cancelled_job_ids.add(job_id)
             disp = active_dispatchers.get(job_id)
         if disp is not None:
             disp.cancel(job_id)
@@ -1151,11 +1343,19 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         target = Path(path).expanduser().resolve()
         if target.suffix.lower() not in _ALLOWED_AUDIO_EXTS:
             raise HTTPException(status_code=400, detail=f"Unsupported audio format: {target.suffix}")
+        allowed_roots = [
+            dirs["data"].resolve(),
+            dirs["models_cache"].resolve(),
+            Path(tempfile.gettempdir()).resolve(),
+        ]
+        if not any(target.is_relative_to(root) for root in allowed_roots):
+            raise HTTPException(status_code=403, detail="Access denied: audio path outside allowed data directories")
         return build_range_response(target, request.headers.get("range"))
 
     @app.get("/api/projects/{project_id}/audio/phrase_orig")
     def api_stream_phrase_orig_audio(
         project_id: str,
+        request: Request,
         start: float = Query(..., ge=0.0),
         end: float = Query(..., gt=0.0),
     ) -> Response:
@@ -1167,7 +1367,6 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         if not src_p or not Path(src_p).expanduser().is_file():
             raise HTTPException(status_code=404, detail="没有可试听的原唱干声轨")
 
-        import io
         import soundfile as sf
 
         info = sf.info(src_p)
@@ -1176,14 +1375,14 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         s1 = min(int(info.frames), int(round((end + 0.15) * sr)))
         if s1 <= s0:
             raise HTTPException(status_code=400, detail="无效的时间区间")
-        data, _ = sf.read(src_p, start=s0, stop=s1, dtype="float32")
-        buf = io.BytesIO()
-        sf.write(buf, data, sr, format="WAV", subtype="PCM_16")
-        return Response(
-            content=buf.getvalue(),
-            media_type="audio/wav",
-            headers={"Cache-Control": "no-cache", "Accept-Ranges": "bytes"},
-        )
+
+        cache_dir = Path(proj["project_dir"] or (dirs["projects"] / project_id)) / "phrase_caches"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        slice_path = cache_dir / f"_orig_{s0}_{s1}.wav"
+        if not slice_path.is_file():
+            data, _ = sf.read(src_p, start=s0, stop=s1, dtype="float32")
+            sf.write(str(slice_path), data, sr, format="WAV", subtype="PCM_16")
+        return build_range_response(slice_path, request.headers.get("range"))
 
     @app.get("/api/projects/{project_id}/audio/{kind}")
     def api_stream_project_audio(project_id: str, kind: str, request: Request) -> Response:

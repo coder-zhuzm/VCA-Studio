@@ -113,6 +113,14 @@ npm --prefix web run build
 
 ---
 
-## 开源协议
+## 开源协议与第三方依赖声明
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目自身代码基于 [MIT License](LICENSE) 开源。以下第三方组件与外置预训练权重遵循各自上游协议（不随本仓库分发权重文件）：
+
+- **pedalboard**（Spotify）：`GPL-3.0`（用于棚级人声效果链）
+- **SoulX-Singer**（Soul-AILab）：`Apache-2.0`（外置歌声合成引擎）
+- **openvpi/SOME**：`CC BY-NC-SA 4.0`（外置歌声转 MIDI 扒谱模型）
+- **qiuqiao/SOFA**：`MIT`（外置歌声强制对齐引擎）
+- **faster-whisper / Silero-VAD / RVC v2 / audio-separator**：`MIT`
+
+> **注**：Google Colab 与 AutoDL 云端算力节点目前为远期实验性预留能力，当前开发重心与完整验证均面向本机 Windows `RTX 2060 SUPER 8GB` 本地闭环。

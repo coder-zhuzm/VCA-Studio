@@ -82,6 +82,7 @@ export function Workbench() {
   const loadedProjectIdRef = useRef<string>('')
   const phraseRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const selectedPhraseIdRef = useRef<string | null>(null)
+  const pitchSaveTimerRef = useRef<number | null>(null)
   selectedPhraseIdRef.current = selectedPhraseId
 
   const loadList = async () => {
@@ -109,9 +110,11 @@ export function Workbench() {
     const res = await v2Api.getProject(pid)
     setProject(res.project)
     const sc = res.project.score as VocalScore
+    const savedMixInst = Number((res.project.mix_params as Record<string, unknown> | undefined)?.transpose_inst_semitones ?? 0)
     if (sc && Array.isArray(sc.phrases)) {
       setScore(sc)
       setDirectPitch(sc.transpose_vocal_semitones ?? 0)
+      setInstTranspose(sc.transpose_inst_semitones ?? savedMixInst)
       setLyricDrafts((prev) => {
         const drafts: Record<string, string> = {}
         for (const phr of sc.phrases) {
@@ -129,6 +132,7 @@ export function Workbench() {
     } else {
       setScore(null)
       setSelectedPhraseId(null)
+      setInstTranspose(savedMixInst)
     }
   }
 
@@ -197,6 +201,7 @@ export function Workbench() {
       const res = await v2Api.getPitchAdvice(project.id, selectedModelId || undefined)
       setPitchAdvice(res.advice)
       setDirectPitch(res.advice.transpose_vocal_semitones)
+      setInstTranspose(res.advice.transpose_inst_semitones)
       if (score) {
         const next: VocalScore = {
           ...score,
@@ -214,6 +219,7 @@ export function Workbench() {
 
   const handleTransposeChange = async (field: 'transpose_vocal_semitones' | 'transpose_inst_semitones', val: number) => {
     if (field === 'transpose_vocal_semitones') setDirectPitch(val)
+    if (field === 'transpose_inst_semitones') setInstTranspose(val)
     if (!project || !score) return
     const next: VocalScore = { ...score, [field]: val }
     setScore(next)
@@ -259,11 +265,21 @@ export function Workbench() {
           : {
               ...p,
               dirty: true,
+              pitch_modified: true,
               notes: p.notes.map((n) => (n.id === noteId ? { ...n, midi: newMidi } : n)),
             },
       ),
     }
     setScore(next)
+    if (project) {
+      if (pitchSaveTimerRef.current !== null) {
+        window.clearTimeout(pitchSaveTimerRef.current)
+      }
+      const pid = project.id
+      pitchSaveTimerRef.current = window.setTimeout(() => {
+        void v2Api.saveScore(pid, next).catch(() => {})
+      }, 600)
+    }
   }
 
   const handleRenderPhrase = async (phraseIds?: string[]) => {
@@ -337,7 +353,14 @@ export function Workbench() {
                 新建工程
               </Button>
               {project && (
-                <Popconfirm title="确认删除当前工程？" onConfirm={() => void handleDeleteProject()}>
+                <Popconfirm
+                  title="永久删除当前工程及磁盘分轨文件？"
+                  description="将同步物理清理该工程目录（分轨、缓存与成品母带），此操作不可撤销。"
+                  okText="确认永久删除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={() => void handleDeleteProject()}
+                >
                   <Button danger type="text" size="small">
                     删除
                   </Button>
@@ -898,6 +921,13 @@ export function Workbench() {
                             >
                               导出 UTF-8 中文歌词 .mid
                             </Button>
+                            <Button
+                              href={v2Api.exportAceBundleUrl(project.id)}
+                              target="_blank"
+                              disabled={!hasScore}
+                            >
+                              打包导出 ACE (.mid + 变调伴奏)
+                            </Button>
                             <Upload
                               showUploadList={false}
                               accept=".mid,.midi"
@@ -1164,9 +1194,23 @@ export function Workbench() {
                       </Col>
                       <Col span={12}>
                         <Typography.Text style={{ fontSize: 12, color: '#cbd5e1' }}>
-                          伴奏移调：<strong>{instTranspose > 0 ? `+${instTranspose}` : instTranspose} 半音</strong>
+                          伴奏移调：
+                          <strong>
+                            {(score ? (score.transpose_inst_semitones ?? instTranspose) : instTranspose) > 0
+                              ? `+${score ? (score.transpose_inst_semitones ?? instTranspose) : instTranspose}`
+                              : score
+                                ? (score.transpose_inst_semitones ?? instTranspose)
+                                : instTranspose}{' '}
+                            半音
+                          </strong>
                         </Typography.Text>
-                        <Slider min={-5} max={5} step={1} value={instTranspose} onChange={setInstTranspose} />
+                        <Slider
+                          min={-5}
+                          max={5}
+                          step={1}
+                          value={score ? (score.transpose_inst_semitones ?? instTranspose) : instTranspose}
+                          onChange={(v) => void handleTransposeChange('transpose_inst_semitones', v)}
+                        />
                       </Col>
                     </Row>
 
@@ -1249,7 +1293,9 @@ export function Workbench() {
                             reverb_wet: reverbWet,
                             vocal_gain_db: vocalGainDb,
                             inst_gain_db: instGainDb,
-                            transpose_inst_semitones: instTranspose,
+                            transpose_inst_semitones: score
+                              ? (score.transpose_inst_semitones ?? instTranspose)
+                              : instTranspose,
                           })
                           setActiveJob(res.job)
                           message.info(

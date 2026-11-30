@@ -20,6 +20,10 @@ from worker.vram_guard import VRAMGuard, select_device
 HOP_SEC = 0.01  # 10ms standard hop
 
 
+def _allow_test_fallback() -> bool:
+    return os.environ.get("VCA_ALLOW_TEST_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+
+
 def hz_to_midi(hz: float) -> float:
     if hz <= 0.0:
         return 0.0
@@ -155,7 +159,7 @@ def extract_f0_rmvpe(
                     guard.track(rmvpe_runner.mel_extractor)
                     f0 = rmvpe_runner.infer_from_audio(mono, thred=0.03)
                     backend = "rmvpe_cuda" if use_half else "rmvpe_cpu"
-                except Exception:
+                except Exception as inner_exc:
                     # Fallback to TorchScript module if a custom scripted rmvpe.pt was supplied
                     ckpt = torch.load(str(weight_path), map_location="cpu", weights_only=False)
                     guard.track(ckpt)
@@ -167,10 +171,18 @@ def extract_f0_rmvpe(
                             f0_t = model(wav_t)
                             f0 = f0_t.squeeze().detach().cpu().numpy().astype(np.float32)
                         backend = "rmvpe_torchscript"
-        except Exception:
+                    else:
+                        raise inner_exc
+        except Exception as exc:
+            if not _allow_test_fallback():
+                raise RuntimeError(f"RMVPE 音高提取失败 ({weight_path}): {exc}") from exc
             f0 = None
+    elif not _allow_test_fallback():
+        raise FileNotFoundError(f"缺少 RMVPE 预训练权重，请先下载至: {weight_path}")
 
     if f0 is None:
+        if not _allow_test_fallback():
+            raise RuntimeError(f"RMVPE 音高提取未返回有效结果 ({weight_path})")
         f0 = _yin_f0(audio, sr, hop_sec=hop_sec)
 
     if filter_radius >= 3:
@@ -242,8 +254,12 @@ def extract_f0_rmvpe_batch(
                     if on_item:
                         on_item(idx, total, backend)
             return results, backend
-        except Exception:
+        except Exception as exc:
+            if not _allow_test_fallback():
+                raise RuntimeError(f"批量 RMVPE 音高提取失败 ({weight_path}): {exc}") from exc
             results = []
+    elif not _allow_test_fallback():
+        raise FileNotFoundError(f"缺少 RMVPE 预训练权重，请先下载至: {weight_path}")
 
     for idx, audio in enumerate(audios):
         f0 = _yin_f0(audio, sr, hop_sec=hop_sec)

@@ -34,6 +34,7 @@ Install-Pkgs @(
   "mido", "pypinyin", "paramiko", "numpy", "scipy", "soundfile",
   "pyloudnorm", "pedalboard", "faiss-cpu", "pyrubberband",
   "huggingface_hub", "librosa", "safetensors", "transformers>=4.44,<5.0",
+  "pywebview", "silero-vad",
   "pytest", "pytest-asyncio"
 )
 

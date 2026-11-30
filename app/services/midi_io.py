@@ -10,6 +10,10 @@ Enforces Red Line #4:
 from __future__ import annotations
 
 import copy
+import re
+import shutil
+import subprocess
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +22,7 @@ import mido
 from app.services.score_reflow import lyrics_to_pinyins
 
 TICKS_PER_BEAT = 480
+_BAKED_TRANSPOSE_RE = re.compile(r"VCA_BAKED_TRANSPOSE=([+-]?\d+)")
 
 
 def encode_midi_utf8_text(text: str) -> str:
@@ -70,6 +75,7 @@ def export_score_to_midi(
     # Track 1: Vocal notes + UTF-8 Chinese lyrics
     vocal_track = mido.MidiTrack()
     vocal_track.append(mido.MetaMessage("track_name", name="Lead Vocal", time=0))
+    vocal_track.append(mido.MetaMessage("text", text=f"VCA_BAKED_TRANSPOSE={transpose}", time=0))
 
     # Collect absolute-tick events: (tick, priority, message)
     # priority: 0 = note_off, 1 = lyric meta, 2 = note_on
@@ -122,13 +128,17 @@ def import_midi_to_score(
     mid = mido.MidiFile(str(Path(midi_path).expanduser().resolve()))
     tpb = mid.ticks_per_beat or TICKS_PER_BEAT
 
-    # Detect BPM from first set_tempo meta event
+    # Detect BPM and optional VCA_BAKED_TRANSPOSE marker from meta events
     bpm = 120.0
+    baked_transpose: int | None = None
     for track in mid.tracks:
         for msg in track:
             if msg.is_meta and msg.type == "set_tempo":
                 bpm = round(float(mido.tempo2bpm(msg.tempo)), 2)
-                break
+            elif msg.is_meta and msg.type == "text":
+                m = _BAKED_TRANSPOSE_RE.search(str(msg.text or ""))
+                if m:
+                    baked_transpose = int(m.group(1))
 
     # Extract notes and lyrics keyed by absolute tick
     lyrics_at_tick: dict[int, list[str]] = {}
@@ -165,6 +175,16 @@ def import_midi_to_score(
                     )
 
     raw_notes.sort(key=lambda n: (n["start"], n["midi"]))
+
+    # Prevent double transposition on roundtrip:
+    # - When re-importing into an existing project (base_score provided) and MIDI carries
+    #   VCA_BAKED_TRANSPOSE=k, subtract k so notes stay aligned with f0_reference and
+    #   transpose_vocal_semitones remains k.
+    # - Otherwise (external MIDI, standalone import, or ACE Studio stripped text meta),
+    #   keep raw MIDI pitches and reset transpose_vocal_semitones to 0 (never double-shift).
+    if base_score is not None and baked_transpose is not None and baked_transpose != 0:
+        for n in raw_notes:
+            n["midi"] = max(0, min(127, int(n["midi"]) - baked_transpose))
 
     # Group notes into phrases separated by gaps >= phrase_gap_sec
     phrases: list[dict[str, Any]] = []
@@ -217,8 +237,125 @@ def import_midi_to_score(
         "detected_key",
         {"root": "C", "mode": "major", "scale_pitch_classes": [0, 2, 4, 5, 7, 9, 11]},
     )
-    score.setdefault("transpose_vocal_semitones", 0)
+    if base_score is not None and baked_transpose is not None:
+        score["transpose_vocal_semitones"] = baked_transpose
+    else:
+        score["transpose_vocal_semitones"] = 0
     score.setdefault("transpose_inst_semitones", 0)
     score.setdefault("f0_reference", {"hop_sec": 0.01, "hz": []})
     score["phrases"] = phrases
     return score
+
+
+def export_transposed_instrumental(
+    inst_path: Path | str,
+    output_wav_path: Path | str,
+    semitones: int = 0,
+) -> Path:
+    """Export an ACE-ready instrumental WAV shifted by `semitones` without importing worker."""
+    src = Path(inst_path).expanduser().resolve()
+    dst = Path(output_wav_path).expanduser().resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not src.is_file():
+        raise FileNotFoundError(f"伴奏文件不存在: {src}")
+
+    if int(semitones) == 0:
+        if src.suffix.lower() == ".wav":
+            shutil.copy2(str(src), str(dst))
+            return dst
+        import soundfile as sf
+
+        data, sr = sf.read(str(src), dtype="float32")
+        sf.write(str(dst), data, sr, subtype="PCM_16")
+        return dst
+
+    # Prefer pyrubberband if available, else ffmpeg librubberband / asetrate+atempo
+    try:
+        import pyrubberband as pyrb
+        import soundfile as sf
+
+        data, sr = sf.read(str(src), dtype="float32")
+        shifted = pyrb.pitch_shift(data, sr, float(semitones))
+        sf.write(str(dst), shifted, sr, subtype="PCM_16")
+        return dst
+    except Exception:
+        pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        pitch_ratio = 2.0 ** (float(semitones) / 12.0)
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(src),
+            "-af",
+            f"rubberband=pitch={pitch_ratio:.6f}:formant=preserved",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            str(dst),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0 and dst.is_file():
+            return dst
+
+        # Fallback to standard ffmpeg asetrate+atempo if librubberband isn't compiled into ffmpeg
+        import soundfile as sf
+
+        info = sf.info(str(src))
+        sr = int(info.samplerate or 48000)
+        tempo = 1.0 / pitch_ratio
+        cmd_fb = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(src),
+            "-af",
+            f"asetrate={sr * pitch_ratio:.3f},aresample={sr},atempo={tempo:.6f}",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            str(dst),
+        ]
+        res_fb = subprocess.run(cmd_fb, capture_output=True, text=True)
+        if res_fb.returncode == 0 and dst.is_file():
+            return dst
+
+    raise RuntimeError("导出变调伴奏失败：请确认已安装 pyrubberband 或系统 PATH 中存在 ffmpeg。")
+
+
+def export_ace_bridge_bundle(
+    score: dict[str, Any],
+    ace_dir: Path | str,
+    project_id: str,
+    instrumental_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Export `.mid`, transposed instrumental `.wav` (if present), and a combined `.zip` for ACE Studio."""
+    out_dir = Path(ace_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    midi_path = out_dir / f"{project_id}_ace.mid"
+    export_score_to_midi(score, midi_path)
+
+    inst_semitones = int(score.get("transpose_inst_semitones") or 0)
+    inst_out: Path | None = None
+    if instrumental_path and Path(instrumental_path).is_file():
+        tag = f"{inst_semitones:+d}st" if inst_semitones != 0 else "0st"
+        inst_out = out_dir / f"{project_id}_inst_{tag}.wav"
+        export_transposed_instrumental(instrumental_path, inst_out, semitones=inst_semitones)
+
+    bundle_zip = out_dir / f"{project_id}_ace_bundle.zip"
+    with zipfile.ZipFile(str(bundle_zip), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(str(midi_path), arcname=midi_path.name)
+        if inst_out and inst_out.is_file():
+            zf.write(str(inst_out), arcname=inst_out.name)
+
+    return {
+        "midi_path": str(midi_path),
+        "inst_path": str(inst_out) if inst_out else "",
+        "bundle_zip_path": str(bundle_zip),
+        "ace_dir": str(out_dir),
+        "transpose_inst_semitones": inst_semitones,
+    }

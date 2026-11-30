@@ -28,10 +28,19 @@ DIST_DIR = BUNDLE_DIR / "web" / "dist" if _FROZEN else ROOT_DIR / "web" / "dist"
 DIST_INDEX = DIST_DIR / "index.html"
 
 
+def _default_external_root() -> Path | None:
+    if sys.platform == "win32" and Path("D:/").exists():
+        return Path("D:/VCA_External")
+    return None
+
+
 def _default_data_dir() -> Path:
     env = os.environ.get("VCA_DATA_DIR")
     if env:
         return Path(env).expanduser().resolve()
+    ext = _default_external_root()
+    if ext is not None:
+        return (ext / "vca_data").resolve()
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / APP_NAME / DATA_DIR_NAME
     if sys.platform == "win32":
@@ -41,15 +50,26 @@ def _default_data_dir() -> Path:
     return root / APP_NAME / DATA_DIR_NAME
 
 
+def _default_models_cache_dir(data_dir: Path | None = None) -> Path:
+    env = os.environ.get("VCA_MODELS_CACHE")
+    if env:
+        return Path(env).expanduser().resolve()
+    if data_dir is not None or os.environ.get("VCA_DATA_DIR"):
+        base = (data_dir or DATA_DIR).expanduser().resolve()
+        return (base / "models_cache").resolve()
+    ext = _default_external_root()
+    if ext is not None:
+        return (ext / "models_cache").resolve()
+    return (DATA_DIR / "models_cache").resolve()
+
+
 DATA_DIR = _default_data_dir()
 DB_PATH = DATA_DIR / "vca_v2.sqlite3"
 MODELS_DIR = DATA_DIR / "models"
 DATASETS_DIR = DATA_DIR / "datasets"
 PROJECTS_DIR = DATA_DIR / "projects"
 JOBS_DIR = DATA_DIR / "jobs"
-MODELS_CACHE_DIR = Path(
-    os.environ.get("VCA_MODELS_CACHE") or (DATA_DIR / "models_cache")
-).expanduser().resolve()
+MODELS_CACHE_DIR = _default_models_cache_dir()
 
 # Legacy aliases kept for backwards compatibility
 SETTINGS_DB = DATA_DIR / "settings.json"
@@ -66,7 +86,7 @@ def ensure_data_dirs(data_dir: Path | None = None) -> dict[str, Path]:
         "datasets": root / "datasets",
         "projects": root / "projects",
         "jobs": root / "jobs",
-        "models_cache": Path(os.environ.get("VCA_MODELS_CACHE") or (root / "models_cache")).expanduser().resolve(),
+        "models_cache": _default_models_cache_dir(data_dir),
     }
     for path in dirs.values():
         path.mkdir(parents=True, exist_ok=True)

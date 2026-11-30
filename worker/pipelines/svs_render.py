@@ -32,6 +32,46 @@ TARGET_SR = 48000
 BREATH_CONTEXT_SEC = 0.30
 
 
+def _allow_test_fallback() -> bool:
+    return os.environ.get("VCA_ALLOW_TEST_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _normalize_lyric_cmp(text: str) -> str:
+    import re
+
+    return re.sub(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()【】\[\]《》<>—…·~～\-]+", "", text or "")
+
+
+def _is_phrase_modified(phrase: dict[str, Any]) -> bool:
+    """Return True if phrase lyrics or pitch were edited (needs SoulX-Singer), else False (can slice lead_dry)."""
+    if bool(phrase.get("lyric_modified")) or bool(phrase.get("pitch_modified")):
+        return True
+    orig = _normalize_lyric_cmp(str(phrase.get("orig_lyrics") or ""))
+    new = _normalize_lyric_cmp(str(phrase.get("new_lyrics") or ""))
+    if orig and new and orig != new:
+        return True
+    return False
+
+
+def _slice_reference_vocal(ref_audio: np.ndarray, sr: int, start_sec: float, end_sec: float) -> np.ndarray:
+    """Slice `[start_sec, end_sec]` from original dry vocal with smooth 15ms raised-cosine edge fades."""
+    dur = max(0.10, float(end_sec) - float(start_sec))
+    target_n = max(1, int(round(dur * sr)))
+    s_idx = max(0, int(round(float(start_sec) * sr)))
+    e_idx = min(len(ref_audio), s_idx + target_n)
+    seg = np.zeros(target_n, dtype=np.float32)
+    if e_idx > s_idx:
+        copy_n = min(target_n, e_idx - s_idx)
+        seg[:copy_n] = ref_audio[s_idx : s_idx + copy_n]
+    fade = min(int(round(0.015 * sr)), target_n // 6)
+    if fade > 1:
+        t = np.linspace(0.0, np.pi, fade, dtype=np.float32)
+        ramp = 0.5 * (1.0 - np.cos(t))
+        seg[:fade] *= ramp
+        seg[-fade:] *= ramp[::-1]
+    return seg
+
+
 def compute_phrase_cache_key(
     phrase: dict[str, Any],
     *,
@@ -39,11 +79,13 @@ def compute_phrase_cache_key(
     transpose_vocal_semitones: int,
     params: dict[str, Any],
     guide_ver: str | None = None,
+    source_mode: str = "svs",
 ) -> str:
     """Compute deterministic SHA1 key for a phrase's rendered audio cache."""
     ver = guide_ver or ("v4_soulx_legato" if _has_soulx_backend() else "v2_char_rb")
     canonical = {
         "guide_ver": ver,
+        "source_mode": source_mode,
         "phrase_id": phrase.get("id"),
         "notes": phrase.get("notes") or [],
         "model_id": model_id,
@@ -691,17 +733,31 @@ def run_svs_render_pipeline(
     backends_used: set[str] = set()
     clips_for_stitch: list[tuple[float, float, Path]] = []
 
+    reference_vocal_raw = str(payload.get("reference_vocal_path") or "").strip()
+    ref_audio: np.ndarray | None = None
+    if reference_vocal_raw and Path(reference_vocal_raw).is_file():
+        r_wav, r_sr = sf.read(reference_vocal_raw, dtype="float32")
+        if r_wav.ndim > 1:
+            r_wav = np.mean(r_wav, axis=1)
+        if r_sr != TARGET_SR:
+            gcd = int(np.gcd(r_sr, TARGET_SR))
+            r_wav = signal.resample_poly(r_wav, TARGET_SR // gcd, r_sr // gcd).astype(np.float32)
+        ref_audio = r_wav.astype(np.float32)
+
     guide_ver = "v4_soulx_legato" if _has_soulx_backend(models_cache_dir) else "v2_char_rb"
     # Stage 1: Check SHA1 cache & respect phrase_ids selection; only render target phrases
-    to_render: list[tuple[int, dict[str, Any], Path]] = []
+    to_render: list[tuple[int, dict[str, Any], Path, bool]] = []
     for idx, phrase in enumerate(phrases):
         pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+        use_orig_hybrid = (ref_audio is not None) and (not _is_phrase_modified(phrase))
+        source_mode = "orig_lead_dry" if use_orig_hybrid else "svs"
         sha = compute_phrase_cache_key(
             phrase,
             model_id=model_id,
             transpose_vocal_semitones=transpose_vocal,
             params=rvc_params,
             guide_ver=guide_ver,
+            source_mode=source_mode,
         )
         cache_wav = cache_dir / f"{pid}_{sha}.wav"
         is_dirty = bool(phrase.get("dirty", False))
@@ -726,92 +782,124 @@ def run_svs_render_pipeline(
             clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
             continue
 
-        to_render.append((idx, phrase, cache_wav))
+        to_render.append((idx, phrase, cache_wav, use_orig_hybrid))
 
     pending_items: list[tuple[int, dict[str, Any], Path, np.ndarray]] = []
     phrase_octave_shifts: dict[int, int] = {}
+    orig_phrase_indices: set[int] = set()
     if to_render:
-        if progress_cb:
-            progress_cb("svs_guide", 5.0, f"准备合成 {len(to_render)} 句中文导唱...", "info")
+        orig_render_items = [(idx, phr, cw) for idx, phr, cw, is_orig in to_render if is_orig]
+        svs_render_items = [(idx, phr, cw) for idx, phr, cw, is_orig in to_render if not is_orig]
 
-        soulx_results: dict[int, tuple[np.ndarray, int]] | None = None
-        if _has_soulx_backend(models_cache_dir):
-            try:
+        # Hybrid preservation (B-06): slice unmodified phrases directly from original lead_dry
+        if orig_render_items and ref_audio is not None:
+            if progress_cb:
+                progress_cb(
+                    "svs_guide",
+                    4.0,
+                    f"原唱混合保真：{len(orig_render_items)} 句未改词/改音高，直接切取原唱干声送入 RVC 48k...",
+                    "info",
+                )
+            for idx, phrase, cache_wav in orig_render_items:
+                p_start = float(phrase.get("start") or 0.0)
+                p_end = float(phrase.get("end") or (p_start + 1.0))
+                orig_seg = _slice_reference_vocal(ref_audio, TARGET_SR, p_start, p_end)
+                orig_phrase_indices.add(idx)
+                backends_used.add("orig_lead_dry_hybrid")
+                pending_items.append((idx, phrase, cache_wav, orig_seg))
+
+        if svs_render_items:
+            if progress_cb:
+                progress_cb("svs_guide", 5.0, f"准备合成 {len(svs_render_items)} 句改词/改音高中文导唱...", "info")
+
+            soulx_results: dict[int, tuple[np.ndarray, int]] | None = None
+            if _has_soulx_backend(models_cache_dir):
                 from worker.pipelines.soulx_bridge import run_soulx_batch_subprocess
 
-                soulx_results = run_soulx_batch_subprocess(
-                    [(idx, phrase) for idx, phrase, _ in to_render],
-                    models_cache_dir=models_cache_dir,
-                    device=device,
-                    transpose_semitones=transpose_vocal,
-                    target_sr=TARGET_SR,
-                    progress_cb=progress_cb,
-                    return_shifts=True,
-                )
-            except Exception:
-                soulx_results = None
-
-        missing_items = [
-            (idx, phrase, cache_wav)
-            for idx, phrase, cache_wav in to_render
-            if not (soulx_results and idx in soulx_results)
-        ]
-
-        use_batch_win_tts = sys.platform == "win32" and bool(missing_items)
-        with tempfile.TemporaryDirectory(prefix="vca_tts_batch_") as batch_td:
-            char_wavs: dict[str, Path] = {}
-            char_cache: dict[str, tuple[np.ndarray, float]] = {}
-            if use_batch_win_tts:
-                all_chars = [
-                    ch
-                    for _, phrase, _ in missing_items
-                    for ch in _extract_lyric_chars(phrase.get("notes") or [])
-                ]
-                char_wavs = _batch_synthesize_mandarin_char_wavs(all_chars, Path(batch_td))
-
-            for k_item, (idx, phrase, cache_wav) in enumerate(to_render):
-                guide_wav: np.ndarray | None = None
-                backend = ""
-                if soulx_results and idx in soulx_results:
-                    guide_wav, oct_shift = soulx_results[idx]
-                    phrase_octave_shifts[idx] = oct_shift
-                    backend = "soulx_singer"
-                elif char_wavs:
-                    notes = phrase.get("notes") or []
-                    p_start = float(phrase.get("start") or 0.0)
-                    p_end = float(phrase.get("end") or (p_start + 1.0))
-                    dur = max(0.1, p_end - p_start)
-                    guide_wav = _align_char_wavs_to_notes(
-                        char_wavs,
-                        notes,
-                        p_start,
-                        dur,
-                        sr=TARGET_SR,
-                        transpose_semitones=transpose_vocal,
-                        char_cache=char_cache,
-                    )
-                    if guide_wav is not None:
-                        backend = "mandarin_tts_pitch_guide"
-
-                if guide_wav is None:
-                    guide_wav, backend = _synthesize_phrase_guide_vocal(
-                        phrase,
-                        sr=TARGET_SR,
-                        transpose_semitones=transpose_vocal,
+                try:
+                    soulx_results = run_soulx_batch_subprocess(
+                        [(idx, phrase) for idx, phrase, _ in svs_render_items],
                         models_cache_dir=models_cache_dir,
                         device=device,
+                        transpose_semitones=transpose_vocal,
+                        target_sr=TARGET_SR,
+                        progress_cb=progress_cb,
+                        return_shifts=True,
                     )
+                except Exception as exc:
+                    if not _allow_test_fallback():
+                        raise RuntimeError(f"SoulX-Singer 歌声合成失败: {exc}") from exc
+                    soulx_results = None
+            elif not _allow_test_fallback():
+                raise FileNotFoundError(
+                    "未检测到 SoulX-Singer 外置代码或权重，请先运行 scripts/setup_soulx_singer.ps1 完成部署。"
+                )
 
-                backends_used.add(backend)
-                pending_items.append((idx, phrase, cache_wav, guide_wav))
-                if progress_cb and backend != "soulx_singer":
-                    pct = 6.0 + 17.0 * ((k_item + 1) / len(to_render))
-                    progress_cb(
-                        "svs_guide",
-                        pct,
-                        f"生成导唱音轨 {phrase.get('id') or idx + 1} ({k_item + 1}/{len(to_render)})...",
-                        "info",
-                    )
+            missing_items = [
+                (idx, phrase, cache_wav)
+                for idx, phrase, cache_wav in svs_render_items
+                if not (soulx_results and idx in soulx_results)
+            ]
+            if missing_items and not _allow_test_fallback():
+                raise RuntimeError(f"SoulX-Singer 未能合成全部目标乐句（缺失 {len(missing_items)} 句）。")
+
+            use_batch_win_tts = sys.platform == "win32" and bool(missing_items)
+            with tempfile.TemporaryDirectory(prefix="vca_tts_batch_") as batch_td:
+                char_wavs: dict[str, Path] = {}
+                char_cache: dict[str, tuple[np.ndarray, float]] = {}
+                if use_batch_win_tts:
+                    all_chars = [
+                        ch
+                        for _, phrase, _ in missing_items
+                        for ch in _extract_lyric_chars(phrase.get("notes") or [])
+                    ]
+                    char_wavs = _batch_synthesize_mandarin_char_wavs(all_chars, Path(batch_td))
+
+                for k_item, (idx, phrase, cache_wav) in enumerate(svs_render_items):
+                    guide_wav: np.ndarray | None = None
+                    backend = ""
+                    if soulx_results and idx in soulx_results:
+                        guide_wav, oct_shift = soulx_results[idx]
+                        phrase_octave_shifts[idx] = oct_shift
+                        backend = "soulx_singer"
+                    elif char_wavs:
+                        notes = phrase.get("notes") or []
+                        p_start = float(phrase.get("start") or 0.0)
+                        p_end = float(phrase.get("end") or (p_start + 1.0))
+                        dur = max(0.1, p_end - p_start)
+                        guide_wav = _align_char_wavs_to_notes(
+                            char_wavs,
+                            notes,
+                            p_start,
+                            dur,
+                            sr=TARGET_SR,
+                            transpose_semitones=transpose_vocal,
+                            char_cache=char_cache,
+                        )
+                        if guide_wav is not None:
+                            backend = "mandarin_tts_pitch_guide"
+
+                    if guide_wav is None:
+                        guide_wav, backend = _synthesize_phrase_guide_vocal(
+                            phrase,
+                            sr=TARGET_SR,
+                            transpose_semitones=transpose_vocal,
+                            models_cache_dir=models_cache_dir,
+                            device=device,
+                        )
+
+                    backends_used.add(backend)
+                    pending_items.append((idx, phrase, cache_wav, guide_wav))
+                    if progress_cb and backend != "soulx_singer":
+                        pct = 6.0 + 17.0 * ((k_item + 1) / len(svs_render_items))
+                        progress_cb(
+                            "svs_guide",
+                            pct,
+                            f"生成导唱音轨 {phrase.get('id') or idx + 1} ({k_item + 1}/{len(svs_render_items)})...",
+                            "info",
+                        )
+
+        pending_items.sort(key=lambda item: item[0])
 
     if not clips_for_stitch and not pending_items:
         raise ValueError("未找到需要渲染的目标乐句。")
@@ -822,12 +910,12 @@ def run_svs_render_pipeline(
         if not has_rvc:
             for idx, phrase, cache_wav, guide_wav in pending_items:
                 out_g = guide_wav
-                oct_shift = phrase_octave_shifts.get(idx, 0)
-                if oct_shift != 0:
+                shift_semi = float(transpose_vocal) if idx in orig_phrase_indices else -float(phrase_octave_shifts.get(idx, 0))
+                if abs(shift_semi) > 1e-4:
                     from worker.pipelines.auto_mix import pitch_shift_audio
 
                     st_arr = np.stack([out_g, out_g], axis=0)
-                    out_g = pitch_shift_audio(st_arr, TARGET_SR, -float(oct_shift))[0][: len(guide_wav)]
+                    out_g = pitch_shift_audio(st_arr, TARGET_SR, shift_semi)[0][: len(guide_wav)]
                 sf.write(str(cache_wav), out_g, TARGET_SR, subtype="PCM_16")
                 phrase["rendered_wav"] = str(cache_wav)
                 phrase["dirty"] = False
@@ -849,13 +937,18 @@ def run_svs_render_pipeline(
             f0_list, _ = extract_f0_rmvpe_batch(
                 guide_audios, TARGET_SR, models_cache_dir=models_cache_dir, device=device, filter_radius=3
             )
-            # Restore exact target octave when SoulX sang in comfortable octave-shifted register
+            # Apply per-phrase pitch adjustment:
+            # - Original lead_dry slices need `transpose_vocal` semitones applied in RVC.
+            # - SoulX slices already sang at target key (restore octave_shift if any).
             for (idx, _, _, _), f0 in zip(pending_items, f0_list):
-                oct_shift = phrase_octave_shifts.get(idx, 0)
-                if oct_shift != 0:
+                if idx in orig_phrase_indices:
+                    shift_semi = float(transpose_vocal)
+                else:
+                    shift_semi = -float(phrase_octave_shifts.get(idx, 0))
+                if abs(shift_semi) > 1e-4:
                     voiced = f0 > 0
                     if np.any(voiced):
-                        f0[voiced] = np.clip(f0[voiced] * (2.0 ** (-float(oct_shift) / 12.0)), 40.0, 1100.0)
+                        f0[voiced] = np.clip(f0[voiced] * (2.0 ** (shift_semi / 12.0)), 40.0, 1100.0)
 
             if progress_cb:
                 progress_cb("svs_rvc_feat", 45.0, f"批量 ContentVec 提取 {len(guide_audios)} 句 768 维特征（单次加载 GPU）...", "info")
@@ -904,8 +997,10 @@ def run_svs_render_pipeline(
                     if model_sr != TARGET_SR:
                         gcd = int(np.gcd(model_sr, TARGET_SR))
                         synth = signal.resample_poly(synth, TARGET_SR // gcd, model_sr // gcd).astype(np.float32)
-                else:
+                elif _allow_test_fallback():
                     synth = guide_wav
+                else:
+                    raise ValueError(f"无效的 RVC v2 权重文件，无法执行声码器合成: {rvc_ckpt}")
 
                 if len(synth) > len(guide_wav):
                     synth = synth[: len(guide_wav)]
@@ -924,15 +1019,24 @@ def run_svs_render_pipeline(
                     pct = 72.0 + 18.0 * ((i_item + 1) / len(pending_items))
                     progress_cb("svs_render_phrase", pct, f"合成乐句 {phrase.get('id')} ({i_item + 1}/{len(pending_items)})...", "info")
 
-    if progress_cb:
-        progress_cb("svs_stitch", 92.0, f"交叉淡化拼接 {len(clips_for_stitch)} 句（命中缓存 {cache_hits} 句）...", "info")
-    stitched = stitch_phrases_on_timeline(clips_for_stitch, output_vocal_path, sr=TARGET_SR)
+    all_phrases_ready = len(phrases) > 0 and len(clips_for_stitch) == len(phrases)
+    is_partial_preview = (target_ids is not None) and (not all_phrases_ready)
+
+    stitched_str = ""
+    if not is_partial_preview:
+        if progress_cb:
+            progress_cb("svs_stitch", 92.0, f"交叉淡化拼接 {len(clips_for_stitch)} 句（命中缓存 {cache_hits} 句）...", "info")
+        stitched = stitch_phrases_on_timeline(clips_for_stitch, output_vocal_path, sr=TARGET_SR)
+        stitched_str = str(stitched)
+    elif progress_cb:
+        progress_cb("svs_stitch", 92.0, f"单句试听完成：已更新 {rendered_count} 句缓存（保留原整曲主唱轨）...", "info")
 
     if progress_cb:
         progress_cb("svs_done", 100.0, f"句级渲染完成：重渲染 {rendered_count} 句，缓存命中 {cache_hits} 句", "info")
 
     return {
-        "output_vocal_path": str(stitched),
+        "output_vocal_path": stitched_str,
+        "is_partial_preview": is_partial_preview,
         "score": score,
         "rendered_phrases": rendered_count,
         "cache_hits": cache_hits,

@@ -126,29 +126,91 @@ def _segment_notes_from_f0(
     ]
 
 
+def _resolve_models_cache(models_cache_dir: str = "") -> Path:
+    if models_cache_dir:
+        return Path(models_cache_dir).expanduser().resolve()
+    env = os.environ.get("VCA_MODELS_CACHE", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    if sys.platform == "win32" and Path(r"D:\VCA_External\models_cache").exists():
+        return Path(r"D:\VCA_External\models_cache").resolve()
+    return (Path.home() / ".cache" / "vca_studio").resolve()
+
+
+def _resolve_external_repo(env_var: str, folder_name: str, models_cache_dir: str = "") -> Path | None:
+    candidates: list[Path] = []
+    if os.environ.get(env_var, "").strip():
+        candidates.append(Path(os.environ[env_var].strip()).expanduser())
+    mc = _resolve_models_cache(models_cache_dir)
+    candidates.append(mc / folder_name)
+    candidates.append(mc.parent / folder_name)
+    if sys.platform == "win32":
+        candidates.append(Path(r"D:\VCA_External") / folder_name)
+    for cand in candidates:
+        try:
+            r = cand.resolve()
+        except Exception:
+            continue
+        if (r / "infer.py").is_file():
+            return r
+    return None
+
+
+def _vpi_subprocess_env(models_cache_dir: str = "") -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    pkgs_candidates: list[Path] = []
+    if os.environ.get("VCA_VPI_PKGS", "").strip():
+        pkgs_candidates.append(Path(os.environ["VCA_VPI_PKGS"].strip()).expanduser())
+    mc = _resolve_models_cache(models_cache_dir)
+    pkgs_candidates.append(mc.parent / "vpi_pkgs")
+    if sys.platform == "win32":
+        pkgs_candidates.append(Path(r"D:\VCA_External\vpi_pkgs"))
+    for cand in pkgs_candidates:
+        if cand.is_dir():
+            cur = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = str(cand.resolve()) + (os.pathsep + cur if cur else "")
+            break
+    return env
+
+
+def _format_lrc_timestamp(sec: float) -> str:
+    s = max(0.0, float(sec))
+    mins = int(s // 60)
+    rem = s - mins * 60.0
+    return f"[{mins:02d}:{rem:05.2f}]"
+
+
 def _run_chinese_asr(
     vocal_path: Path,
     device: str = "auto",
     models_cache_dir: str = "",
     progress_cb: ProgressCallback | None = None,
 ) -> str:
-    """Transcribe Chinese lyrics via faster-whisper (with hf-mirror fallback) if installed."""
+    """Transcribe Chinese lyrics via faster-whisper large-v3-turbo preserving `[mm:ss.xx]` timestamps."""
     try:
         from faster_whisper import WhisperModel
 
         os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-        cache_root = Path(
-            models_cache_dir or os.environ.get("VCA_MODELS_CACHE") or (Path.home() / ".cache" / "vca_studio")
-        ).expanduser().resolve() / "whisper"
+        cache_root = _resolve_models_cache(models_cache_dir) / "whisper"
         cache_root.mkdir(parents=True, exist_ok=True)
 
+        model_name = os.environ.get("VCA_WHISPER_MODEL", "large-v3-turbo").strip() or "large-v3-turbo"
         dev = "cuda" if select_device(device) == "cuda" else "cpu"
         compute = "float16" if dev == "cuda" else "int8"
+        if progress_cb:
+            progress_cb("transcribe_asr", 66.0, f"加载 faster-whisper ({model_name}) 识别带时间轴歌词...", "info")
         with VRAMGuard("asr_faster_whisper") as guard:
-            model = WhisperModel("small", device=dev, compute_type=compute, download_root=str(cache_root))
+            model = WhisperModel(model_name, device=dev, compute_type=compute, download_root=str(cache_root))
             guard.track(model)
-            segments, _ = model.transcribe(str(vocal_path), language="zh")
-            lines = [seg.text.strip() for seg in segments if seg.text.strip()]
+            segments, _ = model.transcribe(str(vocal_path), language="zh", vad_filter=True)
+            lines: list[str] = []
+            for seg in segments:
+                txt = (seg.text or "").strip()
+                if not txt:
+                    continue
+                ts = _format_lrc_timestamp(float(getattr(seg, "start", 0.0)))
+                lines.append(f"{ts} {txt}")
             return "\n".join(lines)
     except Exception as exc:
         if progress_cb:
@@ -320,6 +382,8 @@ def align_lrc_timestamps_to_notes(
                 "end": formatted_notes[-1]["end"],
                 "orig_lyrics": text,
                 "new_lyrics": text,
+                "lyric_modified": False,
+                "pitch_modified": False,
                 "dirty": False,
                 "rendered_wav": "",
                 "notes": formatted_notes,
@@ -400,6 +464,145 @@ def align_lyrics_to_notes(
                 "end": formatted_notes[-1]["end"],
                 "orig_lyrics": text,
                 "new_lyrics": text,
+                "lyric_modified": False,
+                "pitch_modified": False,
+                "dirty": False,
+                "rendered_wav": "",
+                "notes": formatted_notes,
+            }
+        )
+    return phrases
+
+
+def align_word_spans_to_notes(
+    notes: list[dict[str, Any]],
+    word_spans: list[tuple[float, float, str]],
+    chars: list[str],
+    *,
+    phrase_gap_sec: float = 0.65,
+    f0_hz: np.ndarray | None = None,
+    hop_sec: float = HOP_SEC,
+) -> list[dict[str, Any]]:
+    """Map real SOFA syllable/word time spans `(start, end, label)` onto discrete SOME/F0 notes.
+
+    - Multi-note syllables automatically mark subsequent notes as `type="slur"` (`-`).
+    - Multi-syllable sustained notes are sliced cleanly at exact SOFA word boundaries.
+    - Spans with no overlapping discrete note derive pitch from `f0_hz` or nearest note.
+    """
+    if not word_spans or not chars:
+        return []
+
+    spans = sorted(
+        [(float(s), float(e), str(lbl)) for s, e, lbl in word_spans if float(e) > float(s)],
+        key=lambda x: x[0],
+    )
+    if not spans:
+        return []
+
+    # Align span count 1:1 with chars (defensive if SOFA drops or splits a syllable)
+    if len(spans) > len(chars):
+        spans = spans[: len(chars)]
+    elif len(spans) < len(chars):
+        # Subdivide longest spans until count matches chars
+        while len(spans) < len(chars):
+            best_i = max(range(len(spans)), key=lambda i: spans[i][1] - spans[i][0])
+            s0, e0, lbl = spans[best_i]
+            mid = round(0.5 * (s0 + e0), 4)
+            spans[best_i : best_i + 1] = [(s0, mid, lbl), (mid, e0, lbl)]
+
+    tone_py = lazy_pinyin("".join(chars), style=Style.TONE3, neutral_tone_with_five=True, errors="default")
+    norm_py = lazy_pinyin("".join(chars), style=Style.NORMAL, errors="default")
+
+    def _tone_of(idx: int) -> int:
+        if idx < len(tone_py) and tone_py[idx] and tone_py[idx][-1].isdigit():
+            return int(tone_py[idx][-1])
+        return 5
+
+    def _fallback_midi(st: float, ed: float) -> int:
+        if f0_hz is not None and len(f0_hz) > 0:
+            i0 = max(0, int(st / hop_sec))
+            i1 = min(len(f0_hz), max(i0 + 1, int(ed / hop_sec)))
+            voiced = f0_hz[i0:i1]
+            voiced = voiced[voiced > 45.0]
+            if len(voiced) > 0:
+                return int(round(69.0 + 12.0 * math.log2(float(np.median(voiced)) / 440.0)))
+        if notes:
+            mid_t = 0.5 * (st + ed)
+            nearest = min(notes, key=lambda n: abs(0.5 * (float(n["start"]) + float(n["end"])) - mid_t))
+            return int(nearest["midi"])
+        return 60
+
+    # Assign each discrete note to the word span with maximum temporal overlap
+    span_notes: list[list[dict[str, Any]]] = [[] for _ in spans]
+    for n in notes:
+        ns, ne, nm = float(n["start"]), float(n["end"]), int(n["midi"])
+        if ne <= ns:
+            continue
+        overlapping: list[tuple[int, float]] = []
+        for si, (ws, we, _) in enumerate(spans):
+            ov = min(ne, we) - max(ns, ws)
+            if ov > 0.015:
+                overlapping.append((si, ov))
+        if not overlapping:
+            continue
+        if len(overlapping) == 1:
+            si = overlapping[0][0]
+            span_notes[si].append({"start": round(ns, 3), "end": round(ne, 3), "midi": nm})
+        else:
+            # Sustained note spanning multiple syllables -> slice cleanly at each span's intersection
+            for si, _ in overlapping:
+                ws, we, _ = spans[si]
+                cs, ce = max(ns, ws), min(ne, we)
+                if ce > cs + 0.015:
+                    span_notes[si].append({"start": round(cs, 3), "end": round(ce, 3), "midi": nm})
+
+    # Group aligned word spans into phrases separated by pauses >= phrase_gap_sec
+    phrase_groups: list[list[int]] = [[0]]
+    for i in range(1, len(spans)):
+        if spans[i][0] - spans[i - 1][1] >= phrase_gap_sec:
+            phrase_groups.append([i])
+        else:
+            phrase_groups[-1].append(i)
+
+    phrases: list[dict[str, Any]] = []
+    for p_idx, idx_group in enumerate(phrase_groups):
+        pid = f"phr_{p_idx + 1:03d}"
+        formatted_notes: list[dict[str, Any]] = []
+        n_counter = 0
+        for si in idx_group:
+            ws, we, _ = spans[si]
+            ch = chars[si]
+            py = norm_py[si] if si < len(norm_py) else ch
+            tone = _tone_of(si)
+            assigned = sorted(span_notes[si], key=lambda x: x["start"])
+            if not assigned:
+                assigned = [{"start": round(ws, 3), "end": round(we, 3), "midi": _fallback_midi(ws, we)}]
+            for j, seg_n in enumerate(assigned):
+                n_counter += 1
+                is_first = j == 0
+                formatted_notes.append(
+                    {
+                        "id": f"{pid}_n{n_counter:03d}",
+                        "start": float(seg_n["start"]),
+                        "end": float(seg_n["end"]),
+                        "midi": int(seg_n["midi"]),
+                        "char": ch if is_first else "-",
+                        "pinyin": py if is_first else "-",
+                        "tone": tone if is_first else 0,
+                        "type": "lyric" if is_first else "slur",
+                    }
+                )
+        text = "".join(n["char"] for n in formatted_notes if n["type"] == "lyric")
+        phrases.append(
+            {
+                "id": pid,
+                "index": p_idx,
+                "start": formatted_notes[0]["start"],
+                "end": formatted_notes[-1]["end"],
+                "orig_lyrics": text,
+                "new_lyrics": text,
+                "lyric_modified": False,
+                "pitch_modified": False,
                 "dirty": False,
                 "rendered_wav": "",
                 "notes": formatted_notes,
@@ -420,10 +623,10 @@ def _run_some_note_transcription(
     `VCA_SOME_REPO` (with checkpoint in `models_cache/some/model_ckpt_steps_*.ckpt`).
     Returns None when SOME is not installed so caller falls back cleanly to `_segment_notes_from_f0`.
     """
-    base = Path(models_cache_dir or os.environ.get("VCA_MODELS_CACHE") or (Path.home() / ".cache" / "vca_studio"))
-    some_dir = base.expanduser().resolve() / "some"
-    ckpts = sorted(some_dir.glob("*.ckpt")) if some_dir.is_dir() else []
-    some_repo = Path(os.environ.get("VCA_SOME_REPO", "")).expanduser() if os.environ.get("VCA_SOME_REPO") else None
+    base = _resolve_models_cache(models_cache_dir)
+    some_dir = base / "some"
+    ckpts = sorted(some_dir.rglob("*.ckpt")) if some_dir.is_dir() else []
+    some_repo = _resolve_external_repo("VCA_SOME_REPO", "SOME", models_cache_dir)
 
     if not ckpts:
         return None
@@ -469,7 +672,14 @@ def _run_some_note_transcription(
                         "--midi",
                         str(out_mid),
                     ]
-                    proc = subprocess.run(cmd, cwd=str(some_repo), capture_output=True, text=True, timeout=300)
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(some_repo),
+                        env=_vpi_subprocess_env(models_cache_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
                     if proc.returncode == 0 and out_mid.is_file():
                         mf = mido.MidiFile(str(out_mid))
                         tempo = 500000
@@ -502,19 +712,21 @@ def _run_sofa_forced_alignment(
     *,
     models_cache_dir: str = "",
     device: str = "auto",
+    f0_hz: np.ndarray | None = None,
+    hop_sec: float = HOP_SEC,
 ) -> list[dict[str, Any]] | None:
-    """Attempt real `openvpi/SOFA` Mandarin forced alignment inside VRAMGuard.
+    """Attempt real `qiuqiao/SOFA` Mandarin forced alignment inside VRAMGuard.
 
-    Requires `VCA_SOFA_REPO` + checkpoint in `models_cache/sofa/*.ckpt`.
-    Returns None when unavailable so caller falls back to `align_lyrics_to_notes`.
+    Discovers `VCA_SOFA_REPO` or `D:\\VCA_External\\SOFA` + checkpoint in `models_cache/sofa/**/*.ckpt`.
+    Maps real SOFA HTK word spans onto discrete SOME/F0 notes via `align_word_spans_to_notes`.
     """
     chars = _clean_chinese_chars(lyrics_text)
     if not chars or not notes:
         return None
-    base = Path(models_cache_dir or os.environ.get("VCA_MODELS_CACHE") or (Path.home() / ".cache" / "vca_studio"))
-    sofa_dir = base.expanduser().resolve() / "sofa"
-    ckpts = sorted(sofa_dir.glob("*.ckpt")) if sofa_dir.is_dir() else []
-    sofa_repo = Path(os.environ.get("VCA_SOFA_REPO", "")).expanduser() if os.environ.get("VCA_SOFA_REPO") else None
+    base = _resolve_models_cache(models_cache_dir)
+    sofa_dir = base / "sofa"
+    ckpts = sorted(sofa_dir.rglob("*.ckpt")) if sofa_dir.is_dir() else []
+    sofa_repo = _resolve_external_repo("VCA_SOFA_REPO", "SOFA", models_cache_dir)
     if not ckpts or not sofa_repo or not (sofa_repo / "infer.py").is_file():
         return None
 
@@ -538,7 +750,14 @@ def _run_sofa_forced_alignment(
                     "--out_formats",
                     "htk",
                 ]
-                proc = subprocess.run(cmd, cwd=str(sofa_repo), capture_output=True, text=True, timeout=300)
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(sofa_repo),
+                    env=_vpi_subprocess_env(models_cache_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
                 lab_out = td_path / "htk" / "utterance.lab"
                 if proc.returncode == 0 and lab_out.is_file():
                     word_spans: list[tuple[float, float, str]] = []
@@ -549,9 +768,13 @@ def _run_sofa_forced_alignment(
                             ed_s = float(parts[1]) / 1e7
                             word_spans.append((st_s, ed_s, parts[2]))
                     if word_spans:
-                        # Map SOFA word timestamps onto nearest SOME/F0 notes
-                        phrases = align_lyrics_to_notes(notes, lyrics_text)
-                        return phrases
+                        return align_word_spans_to_notes(
+                            notes,
+                            word_spans,
+                            chars,
+                            f0_hz=f0_hz,
+                            hop_sec=hop_sec,
+                        )
         except Exception:
             pass
     return None
@@ -616,7 +839,13 @@ def run_transcribe_score_pipeline(
         align_backend = "lrc_timestamp_align"
     else:
         sofa_phrases = _run_sofa_forced_alignment(
-            vocal_path, lyrics_text, notes, models_cache_dir=models_cache_dir, device=device
+            vocal_path,
+            lyrics_text,
+            notes,
+            models_cache_dir=models_cache_dir,
+            device=device,
+            f0_hz=f0_hz,
+            hop_sec=HOP_SEC,
         )
         if sofa_phrases is not None:
             phrases = sofa_phrases

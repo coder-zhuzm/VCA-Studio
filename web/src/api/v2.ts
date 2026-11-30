@@ -71,6 +71,8 @@ export interface ScorePhrase {
   end: number
   orig_lyrics: string
   new_lyrics: string
+  lyric_modified?: boolean
+  pitch_modified?: boolean
   dirty: boolean
   rendered_wav: string
   notes: ScoreNote[]
@@ -186,20 +188,52 @@ export function subscribeJobs(onUpdate: (job: JobRecord) => void, jobId?: string
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const host = API_BASE ? API_BASE.replace(/^https?:/, proto) : `${proto}//${window.location.host}`
   const url = jobId ? `${host}/ws/jobs/${encodeURIComponent(jobId)}` : `${host}/ws/jobs`
-  const ws = new WebSocket(url)
-  ws.onmessage = (evt) => {
-    try {
-      const data = JSON.parse(String(evt.data)) as { type?: string; job?: JobRecord }
-      if (data.type === 'job_update' && data.job) {
-        onUpdate(data.job)
+  let ws: WebSocket | null = null
+  let closed = false
+  let retryDelay = 1000
+  let reconnectTimer: number | null = null
+
+  const connect = () => {
+    if (closed) return
+    ws = new WebSocket(url)
+    ws.onopen = () => {
+      retryDelay = 1000
+    }
+    ws.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(String(evt.data)) as { type?: string; job?: JobRecord }
+        if (data.type === 'job_update' && data.job) {
+          onUpdate(data.job)
+        }
+      } catch {
+        // ignore malformed frames
       }
-    } catch {
-      // ignore malformed frames
+    }
+    ws.onclose = () => {
+      if (closed) return
+      reconnectTimer = window.setTimeout(() => {
+        retryDelay = Math.min(10000, retryDelay * 2)
+        connect()
+      }, retryDelay)
+    }
+    ws.onerror = () => {
+      try {
+        ws?.close()
+      } catch {
+        // ignore close errors
+      }
     }
   }
+
+  connect()
   return () => {
+    closed = true
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
     try {
-      ws.close()
+      ws?.close()
     } catch {
       // ignore close errors
     }
@@ -394,6 +428,8 @@ export const v2Api = {
       },
     ),
   exportMidiUrl: (projectId: string) => `${API_BASE}/api/projects/${encodeURIComponent(projectId)}/download_midi`,
+  exportAceBundleUrl: (projectId: string) =>
+    `${API_BASE}/api/projects/${encodeURIComponent(projectId)}/download_ace_bundle`,
   importMidi: (projectId: string, file: File) => {
     const fd = new FormData()
     fd.append('file', file)

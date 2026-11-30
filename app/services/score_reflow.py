@@ -294,17 +294,23 @@ def reflow_phrase_notes(
         if pos < len(use_chars):
             notes[note_idx]["char"] = use_chars[pos]
             notes[note_idx]["pinyin"] = pinyins[pos]
+            notes[note_idx]["tone"] = int(tones[pos]) if pos < len(tones) else 5
             notes[note_idx]["type"] = "lyric"
         else:
             notes[note_idx]["char"] = "-"
             notes[note_idx]["pinyin"] = "-"
+            notes[note_idx]["tone"] = 0
             notes[note_idx]["type"] = "slur"
 
     for n in notes:
         if n.get("type") == "slur":
             n["char"] = "-"
             n["pinyin"] = "-"
+            n["tone"] = 0
 
+    orig_clean = "".join(extract_singable_chars(str(phrase.get("orig_lyrics") or "")))
+    new_clean = "".join(use_chars)
+    updated["lyric_modified"] = bool(orig_clean and new_clean != orig_clean)
     updated["notes"] = _renumber_note_ids(phrase_id, notes)
     warnings = detect_daozi_warnings(updated["notes"], tones)
     return updated, warnings

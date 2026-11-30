@@ -5,11 +5,25 @@ from __future__ import annotations
 import argparse
 import threading
 import time
+import urllib.request
 import webbrowser
 
 import uvicorn
 
 from app import config
+
+
+def _wait_server_ready(url: str, timeout_sec: float = 15.0) -> bool:
+    health_url = f"{url.rstrip('/')}/api/health"
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.15)
+    return False
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -31,7 +45,7 @@ def main(argv: list[str] | None = None) -> None:
             daemon=True,
         )
         server_thread.start()
-        time.sleep(0.8)
+        _wait_server_ready(url, timeout_sec=15.0)
         import webview
 
         webview.create_window(

@@ -17,6 +17,10 @@ from worker.vram_guard import VRAMGuard, select_device
 FEATURE_DIM = 768
 
 
+def _allow_test_fallback() -> bool:
+    return os.environ.get("VCA_ALLOW_TEST_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+
+
 def resolve_hubert_weight(models_cache_dir: str = "") -> Path:
     base = Path(models_cache_dir or os.environ.get("VCA_MODELS_CACHE") or (Path.home() / ".cache" / "vca_studio"))
     return base.expanduser().resolve() / "hubert" / "hubert_base.pt"
@@ -113,8 +117,10 @@ def extract_768_features(
                 feats = np.concatenate(chunks_out, axis=0) if chunks_out else np.zeros((1, FEATURE_DIM), dtype=np.float32)
                 if feats.ndim == 2 and feats.shape[1] == FEATURE_DIM:
                     return feats, ("contentvec_cuda" if use_half else "contentvec_cpu")
-        except Exception:
-            pass
+                raise RuntimeError(f"ContentVec 输出维度异常: {feats.shape}，期望 (*, {FEATURE_DIM})")
+        except Exception as exc:
+            if not _allow_test_fallback():
+                raise RuntimeError(f"ContentVec 768维特征提取失败: {exc}") from exc
 
     weight_path = resolve_hubert_weight(models_cache_dir)
     if weight_path.is_file():
@@ -138,8 +144,15 @@ def extract_768_features(
                         feats = out.squeeze(0).detach().cpu().numpy().astype(np.float32)
                     if feats.ndim == 2 and feats.shape[1] == FEATURE_DIM:
                         return feats, "contentvec_torchscript"
-        except Exception:
-            pass
+                raise RuntimeError(f"HuBERT 权重文件格式不受支持: {weight_path}")
+        except Exception as exc:
+            if not _allow_test_fallback():
+                raise RuntimeError(f"HuBERT 768维特征提取失败: {exc}") from exc
+
+    if not _allow_test_fallback():
+        raise FileNotFoundError(
+            f"缺少 ContentVec 768维预训练权重，请先下载至: {contentvec_dir}"
+        )
 
     feats = _acoustic_768_fallback(audio, sr)
     assert feats.ndim == 2 and feats.shape[1] == FEATURE_DIM
@@ -213,8 +226,14 @@ def extract_768_features_batch(
                         if on_item:
                             on_item(idx, total, backend)
             return results, backend
-        except Exception:
-            pass
+        except Exception as exc:
+            if not _allow_test_fallback():
+                raise RuntimeError(f"批量 ContentVec 768维特征提取失败: {exc}") from exc
+
+    if not _allow_test_fallback():
+        raise FileNotFoundError(
+            f"缺少 ContentVec 768维预训练权重，请先下载至: {contentvec_dir}"
+        )
 
     results = []
     for idx, audio in enumerate(audios):

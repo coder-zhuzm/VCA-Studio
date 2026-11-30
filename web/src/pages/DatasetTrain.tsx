@@ -237,9 +237,14 @@ export function DatasetTrain() {
                             </Button>
                           )}
                           <Popconfirm
-                            title="确认移除该模型记录？"
+                            title={`永久删除歌手模型「${rec.name}」？`}
+                            description="将同步物理删除模型库内的 .pth / .index 副本文件，此操作不可撤销。"
+                            okText="确认永久删除"
+                            cancelText="取消"
+                            okButtonProps={{ danger: true }}
                             onConfirm={async () => {
                               await v2Api.deleteModel(rec.id)
+                              message.success(`已永久删除模型：${rec.name}`)
                               void refresh()
                             }}
                           >

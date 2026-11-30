@@ -10,6 +10,8 @@ Features:
 
 from __future__ import annotations
 
+import math
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +25,65 @@ from .faiss_index import retrieve_with_faiss_index
 from .features import FEATURE_DIM, extract_768_features
 
 ProgressCallback = Callable[[str, float, str, str], None]
+
+
+def _allow_test_fallback() -> bool:
+    return os.environ.get("VCA_ALLOW_TEST_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _parse_rvc_sr(sr_raw: Any, config_list: Any) -> int:
+    if isinstance(config_list, list) and len(config_list) >= 18:
+        try:
+            cfg_sr = int(config_list[-1])
+            if cfg_sr in {32000, 40000, 48000}:
+                return cfg_sr
+        except (TypeError, ValueError):
+            pass
+    if isinstance(sr_raw, str):
+        s = sr_raw.strip().lower()
+        if "48" in s:
+            return 48000
+        if "40" in s:
+            return 40000
+        if "32" in s:
+            return 32000
+        if s.isdigit():
+            val = int(s)
+            if val in {32000, 40000, 48000}:
+                return val
+    elif isinstance(sr_raw, (int, float)):
+        val = int(sr_raw)
+        if val in {32000, 40000, 48000}:
+            return val
+    raise ValueError(f"无法识别 RVC v2 模型采样率（仅支持 32k/40k/48k），收到: sr={sr_raw!r}")
+
+
+def _validate_rvc_v2_ckpt(ckpt: Any) -> tuple[dict[str, Any], list[Any], int, int]:
+    if not isinstance(ckpt, dict):
+        raise ValueError("RVC 权重文件格式无效：顶层结构不是字典。")
+    state = ckpt.get("weight") or ckpt.get("model")
+    if not isinstance(state, dict) or not state:
+        raise ValueError("RVC 权重文件缺少 'weight'/'model' 参数字典。")
+    ver = str(ckpt.get("version") or "").strip().lower()
+    if ver == "v1":
+        raise ValueError("不支持 RVC v1 (256维) 模型，请使用 RVC v2 (768维) 权重。")
+    emb = state.get("enc_p.emb_phone.weight")
+    if emb is not None and hasattr(emb, "shape") and len(emb.shape) == 2 and int(emb.shape[1]) != FEATURE_DIM:
+        raise ValueError(
+            f"RVC 模型声学特征维度为 {int(emb.shape[1])}（疑为 RVC v1），当前引擎仅支持 RVC v2 ({FEATURE_DIM} 维)。"
+        )
+    if "f0" in ckpt and int(ckpt["f0"]) == 0:
+        raise ValueError("不支持无音高 (f0=0) 的 RVC 模型，请使用带音高预测 (f0=1) 的歌唱模型。")
+
+    from .synthesizer import rvc_v2_config_for_sr
+
+    config_list = ckpt.get("config")
+    model_sr = _parse_rvc_sr(ckpt.get("sr"), config_list)
+    if not isinstance(config_list, list) or len(config_list) < 18:
+        config_list = rvc_v2_config_for_sr(model_sr)["model_config"]
+    upsample_rates = config_list[12] if len(config_list) > 12 and isinstance(config_list[12], (list, tuple)) else None
+    hop_length = int(math.prod(upsample_rates)) if upsample_rates else (model_sr // 100)
+    return state, list(config_list), model_sr, hop_length
 
 
 def match_rms_envelope(
@@ -81,16 +142,7 @@ def _synthesize_with_rvc_v2_net(
     import torch
     from .synthesizer import build_rvc_v2_generator, f0_to_coarse, rvc_v2_config_for_sr
 
-    config_list = ckpt.get("config")
-    sr_raw = ckpt.get("sr", 48000)
-    if isinstance(sr_raw, str):
-        model_sr = 48000 if "48" in sr_raw else 40000
-    else:
-        model_sr = int(sr_raw)
-    if not isinstance(config_list, list) or len(config_list) < 18:
-        config_list = rvc_v2_config_for_sr(model_sr)["model_config"]
-
-    hop_length = 480 if model_sr == 48000 else 400
+    state, config_list, model_sr, hop_length = _validate_rvc_v2_ckpt(ckpt)
     is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
     peak_vram_gb = 0.0
 
@@ -99,7 +151,6 @@ def _synthesize_with_rvc_v2_net(
             torch.cuda.reset_peak_memory_stats()
 
         net_g = build_rvc_v2_generator(config_list)
-        state = ckpt.get("weight") or ckpt.get("model") or {}
         net_g.load_state_dict(state, strict=False)
         net_g.eval()
         if use_fp16 and is_cuda:
@@ -270,20 +321,21 @@ def run_rvc_infer_pipeline(
         import torch
 
         ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
-        if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
-            synthesized, model_sr, peak_vram_gb = _synthesize_with_rvc_v2_net(
-                ckpt,
-                feats_100,
-                f0_100,
-                device=device,
-                use_fp16=use_fp16,
-                sid=int(payload.get("sid") or 0),
-            )
-            if model_sr != sr:
-                gcd = int(np.gcd(model_sr, sr))
-                synthesized = signal.resample_poly(synthesized, sr // gcd, model_sr // gcd).astype(np.float32)
-            synth_backend = "rvc_v2_nsf_hifigan"
-    except Exception:
+        synthesized, model_sr, peak_vram_gb = _synthesize_with_rvc_v2_net(
+            ckpt,
+            feats_100,
+            f0_100,
+            device=device,
+            use_fp16=use_fp16,
+            sid=int(payload.get("sid") or 0),
+        )
+        if model_sr != sr:
+            gcd = int(np.gcd(model_sr, sr))
+            synthesized = signal.resample_poly(synthesized, sr // gcd, model_sr // gcd).astype(np.float32)
+        synth_backend = "rvc_v2_nsf_hifigan"
+    except Exception as exc:
+        if not _allow_test_fallback():
+            raise RuntimeError(f"RVC v2 声码器推理失败 ({checkpoint_path.name}): {exc}") from exc
         synthesized = None
 
     if synthesized is None:

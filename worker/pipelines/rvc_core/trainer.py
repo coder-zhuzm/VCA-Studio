@@ -450,6 +450,7 @@ def run_rvc_train_pipeline(
             net_g.train()
             net_d.train()
             order = rng.permutation(len(train_items))
+            did_step = False
 
             for start in range(0, len(order), max(1, batch_size)):
                 batch_idx = order[start : start + max(1, batch_size)]
@@ -505,11 +506,15 @@ def run_rvc_train_pipeline(
                 scaler.scale(loss_gen_all).backward()
                 scaler.unscale_(optim_g)
                 torch.nn.utils.clip_grad_norm_(net_g.parameters(), max_norm=10.0)
+                scale_before = scaler.get_scale() if use_fp16 else 1.0
                 scaler.step(optim_g)
                 scaler.update()
+                if (not use_fp16) or (scaler.get_scale() >= scale_before):
+                    did_step = True
 
-            scheduler_g.step()
-            scheduler_d.step()
+            if did_step:
+                scheduler_g.step()
+                scheduler_d.step()
 
             if epoch % save_every == 0 or epoch == epochs:
                 net_g.eval()
@@ -570,6 +575,13 @@ def run_rvc_train_pipeline(
                     )
 
     chosen_ckpt = best_ckpt if best_ckpt.is_file() else latest_ckpt
+
+    # Red Line #10: Auto-clean bulky intermediate training caches after training finishes
+    import shutil
+
+    for cache_name in ("0_gt_wavs", "2a_f0", "3_feature768"):
+        shutil.rmtree(output_dir / cache_name, ignore_errors=True)
+
     return {
         "checkpoint_path": str(chosen_ckpt),
         "latest_checkpoint_path": str(latest_ckpt),

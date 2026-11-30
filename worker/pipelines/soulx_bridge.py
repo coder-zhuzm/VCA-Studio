@@ -122,8 +122,71 @@ def load_valid_phones(phoneset_path: Path) -> set[str]:
     return _PHONE_SET_CACHE[key]
 
 
-def mandarin_chars_to_soulx_phones(chars: list[str], valid_phones: set[str]) -> list[str]:
-    """Convert Mandarin characters into valid `zh_<pinyin><tone>` phonemes in SoulX phone_set."""
+# Shared singing polyphone dictionary (synchronized with app/services/score_reflow.py)
+_SINGING_POLYPHONE_DICT: dict[str, list[str]] = {
+    "长大": ["zhang3", "da4"],
+    "长夜": ["chang2", "ye4"],
+    "音乐": ["yin1", "yue4"],
+    "快乐": ["kuai4", "le4"],
+    "曾经": ["ceng2", "jing1"],
+    "重逢": ["chong2", "feng2"],
+    "重要": ["zhong4", "yao4"],
+    "朝霞": ["zhao1", "xia2"],
+    "朝着": ["chao2", "zhe5"],
+    "着迷": ["zhao2", "mi2"],
+    "看着": ["kan4", "zhe5"],
+    "还有": ["hai2", "you3"],
+    "还给": ["huan2", "gei3"],
+    "觉得": ["jue2", "de5"],
+    "睡觉": ["shui4", "jiao4"],
+    "寂寞": ["ji4", "mo4"],
+    "落寞": ["luo4", "mo4"],
+    "行囊": ["xing2", "nang2"],
+    "银行": ["yin2", "hang2"],
+    "倔强": ["jue2", "jiang4"],
+    "坚强": ["jian1", "qiang2"],
+    "模样": ["mu2", "yang4"],
+    "模糊": ["mo2", "hu2"],
+    "仿佛": ["fang3", "fu2"],
+    "薄荷": ["bo4", "he5"],
+    "单薄": ["dan1", "bo2"],
+}
+
+
+def _resolve_valid_soulx_phone(raw_py: str, valid_phones: set[str]) -> str:
+    raw = str(raw_py or "").strip().lower()
+    raw = raw.replace("ü", "u:").replace("v", "u:")
+    raw = re.sub(r"[^a-z0-9:]", "", raw)
+    if not raw:
+        return "<SP>"
+    if raw[-1] not in "12345":
+        raw = f"{raw}5"
+
+    cand = f"zh_{raw}"
+    if cand in valid_phones:
+        return cand
+
+    stem = raw[:-1]
+    for tone in ("5", "1", "4", "2", "3"):
+        alt = f"zh_{stem}{tone}"
+        if alt in valid_phones:
+            return alt
+    if "<UNK>" in valid_phones:
+        return "<UNK>"
+    return "<SP>"
+
+
+def mandarin_chars_to_soulx_phones(
+    chars: list[str],
+    valid_phones: set[str],
+    note_pinyins: list[str | None] | None = None,
+    note_tones: list[int | None] | None = None,
+) -> list[str]:
+    """Convert Mandarin characters into valid `zh_<pinyin><tone>` phonemes in SoulX phone_set.
+
+    Honors pre-computed note pinyins/tones from `score_reflow` and `_SINGING_POLYPHONE_DICT`
+    so SoulX pronunciation always matches the UI's polyphone display.
+    """
     if not chars:
         return []
     text = "".join(chars)
@@ -136,35 +199,39 @@ def mandarin_chars_to_soulx_phones(chars: list[str], valid_phones: set[str]) -> 
             for ch in chars
         ]
 
-    result: list[str] = []
-    for item in py_items:
-        raw = str(item[0] if item else "").strip().lower()
-        raw = raw.replace("ü", "u:").replace("v", "u:")
-        raw = re.sub(r"[^a-z0-9:]", "", raw)
-        if not raw:
-            result.append("<SP>")
-            continue
-        if raw[-1] not in "12345":
-            raw = f"{raw}5"
+    resolved_raw = [str(item[0] if item else "") for item in py_items]
 
-        cand = f"zh_{raw}"
-        if cand in valid_phones:
-            result.append(cand)
-            continue
-
-        stem = raw[:-1]
-        matched = None
-        for tone in ("5", "1", "4", "2", "3"):
-            alt = f"zh_{stem}{tone}"
-            if alt in valid_phones:
-                matched = alt
+    # Apply singing polyphone dictionary overrides
+    for word, overrides in _SINGING_POLYPHONE_DICT.items():
+        start = 0
+        while True:
+            idx = text.find(word, start)
+            if idx < 0:
                 break
-        if matched:
-            result.append(matched)
-        elif "<UNK>" in valid_phones:
-            result.append("<UNK>")
-        else:
-            result.append("<SP>")
+            for offset, ov in enumerate(overrides):
+                if idx + offset < len(resolved_raw):
+                    resolved_raw[idx + offset] = ov
+            start = idx + len(word)
+
+    # Prefer explicit ASCII pinyin & tone stored on the note by score_reflow
+    result: list[str] = []
+    for idx, base_raw in enumerate(resolved_raw):
+        chosen = base_raw
+        if note_pinyins and idx < len(note_pinyins):
+            np_str = str(note_pinyins[idx] or "").strip().lower()
+            if np_str and np_str != "-" and re.fullmatch(r"[a-züv:]+[1-5]?", np_str):
+                if np_str[-1] in "12345":
+                    chosen = np_str
+                else:
+                    t_val = None
+                    if note_tones and idx < len(note_tones) and note_tones[idx] in (1, 2, 3, 4, 5):
+                        t_val = int(note_tones[idx])  # type: ignore[arg-type]
+                    elif base_raw and base_raw[-1] in "12345":
+                        t_val = int(base_raw[-1])
+                    else:
+                        t_val = 5
+                    chosen = f"{np_str}{t_val}"
+        result.append(_resolve_valid_soulx_phone(chosen, valid_phones))
     return result
 
 
@@ -184,17 +251,27 @@ def build_soulx_segment_meta(
     dur = max(0.15, p_end - p_start)
 
     lyric_chars: list[str] = []
+    lyric_pinyins: list[str | None] = []
+    lyric_tones: list[int | None] = []
     for n in notes:
         if n.get("type") in ("rest", "slur"):
             continue
         ch = str(n.get("char") or "").strip()
         if ch and ch != "-":
             lyric_chars.append(ch)
+            lyric_pinyins.append(str(n.get("pinyin") or "").strip() or None)
+            t_raw = n.get("tone")
+            lyric_tones.append(int(t_raw) if isinstance(t_raw, (int, float)) and int(t_raw) in (1, 2, 3, 4, 5) else None)
 
     if not lyric_chars:
         return None
 
-    lyric_phones = mandarin_chars_to_soulx_phones(lyric_chars, valid_phones)
+    lyric_phones = mandarin_chars_to_soulx_phones(
+        lyric_chars,
+        valid_phones,
+        note_pinyins=lyric_pinyins,
+        note_tones=lyric_tones,
+    )
     lyric_idx = 0
 
     durations: list[float] = []
@@ -510,9 +587,14 @@ def run_soulx_batch_subprocess(
             env=env,
         )
         done_count = 0
+        output_lines: list[str] = []
         assert proc.stdout is not None
         for line in proc.stdout:
             s = line.strip()
+            if s:
+                output_lines.append(s)
+                if len(output_lines) > 120:
+                    output_lines = output_lines[-120:]
             if s.startswith("SOULX_SEG_OK "):
                 done_count += 1
                 if progress_cb:
@@ -525,7 +607,8 @@ def run_soulx_batch_subprocess(
                     )
         rc = proc.wait(timeout=max(180, 60 + 25 * len(segments)))
         if rc != 0:
-            return None
+            tail = "\n".join(output_lines[-40:]) if output_lines else "(无输出)"
+            raise RuntimeError(f"SoulX-Singer 推理子进程异常退出 (exit={rc}):\n{tail}")
 
         outputs: dict[int, Any] = {}
         for seg in segments:
@@ -553,4 +636,7 @@ def run_soulx_batch_subprocess(
                 outputs[idx] = (arr_f, int(seg["octave_shift"]))
             else:
                 outputs[idx] = arr_f
-        return outputs if outputs else None
+        if not outputs:
+            tail = "\n".join(output_lines[-30:]) if output_lines else "(无输出)"
+            raise RuntimeError(f"SoulX-Singer 推理完成但未生成有效音频切片:\n{tail}")
+        return outputs

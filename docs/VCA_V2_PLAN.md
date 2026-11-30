@@ -208,18 +208,18 @@ D:\VCA_External\
 ## 6. 分阶段落地执行清单（Roadmap Checklist）
 
 ### Phase 1：存储迁 D 盘 + 宁缺毋滥报错 + 核心必现 Bug 清零
-- [ ] **1.1** 修改 `app/config.py` 将 Windows 默认数据与底模缓存目录统一收口至 `D:\VCA_External\{vca_data,models_cache}`；完成存量底模合并迁移与 C 盘残留清理。
-- [ ] **1.2** 清除 `infer.py`、`features.py`、`f0_rmvpe.py`、`soulx_bridge.py`、`svs_render.py` 中的生产静默回退，补齐子进程 stderr 透传与外部 `.pth` 导入结构/采样率强校验（覆盖 **B-04, B-09**）。
-- [ ] **1.3** 修复 Step 3/4 伴奏移调同步、单句试听覆盖全曲主唱轨、ACE `.mid` 变调伴奏同步导出与导回二次移调问题（覆盖 **B-01, B-02, B-03**），补充对应回归单测。
+- [x] **1.1** 修改 `app/config.py` 将 Windows 默认数据与底模缓存目录统一收口至 `D:\VCA_External\{vca_data,models_cache}`；完成存量底模合并迁移与 C 盘残留清理。
+- [x] **1.2** 清除 `infer.py`、`features.py`、`f0_rmvpe.py`、`soulx_bridge.py`、`svs_render.py` 中的生产静默回退，补齐子进程 stderr 透传与外部 `.pth` 导入结构/采样率强校验（覆盖 **B-04, B-09**）。
+- [x] **1.3** 修复 Step 3/4 伴奏移调同步、单句试听覆盖全曲主唱轨、ACE `.mid` 变调伴奏同步导出与导回二次移调问题（覆盖 **B-01, B-02, B-03**），补充对应回归单测。
 
 ### Phase 2：顶配扒谱对齐（`SOME + SOFA + Whisper Turbo`）+ 局部改词混合保真
-- [ ] **2.1** 编写 `scripts/setup_some_sofa.ps1` 将 `openvpi/SOME`、`openvpi/SOFA` 及权重外置部署至 `D:\VCA_External\`，重写 `transcribe_score.py` 打通真实 `SOFA word_spans -> SOME notes` 对齐映射，并将中文无词 ASR 升级至保留时间轴的 `faster-whisper large-v3-turbo`（覆盖 **B-07**）。
-- [ ] **2.2** 在 `svs_render.py` 中实现「未改句切 `lead_dry` 原唱干声过 RVC 48k + 改词句走 `SoulX-Singer`」混合高保真渲染，打通 `score_reflow` 与 `soulx_bridge` 多音字词典，并在 `.venv` 补齐真实 `silero-vad`（覆盖 **B-06, B-08, B-11**）。
+- [x] **2.1** 编写 `scripts/setup_some_sofa.ps1` 将 `openvpi/SOME`、`openvpi/SOFA` 及权重外置部署至 `D:\VCA_External\`，重写 `transcribe_score.py` 打通真实 `SOFA word_spans -> SOME notes` 对齐映射，并将中文无词 ASR 升级至保留时间轴的 `faster-whisper large-v3-turbo`（覆盖 **B-07**）。
+- [x] **2.2** 在 `svs_render.py` 中实现「未改句切 `lead_dry` 原唱干声过 RVC 48k + 改词句走 `SoulX-Singer`」混合高保真渲染，打通 `score_reflow` 与 `soulx_bridge` 多音字词典，并在 `.venv` 补齐真实 `silero-vad`（覆盖 **B-06, B-08, B-11**）。
 
 ### Phase 3：单卡任务队列、真删磁盘二次确认与体验收尾
-- [ ] **3.1** 在 `app/server.py` 实装本地节点单并发 FIFO 任务队列，修复取消任务状态竞态并在 Windows 下实现进程树级终止（覆盖 **B-05**）。
-- [ ] **3.2** 实现删除工程 / 数据集 / 模型物理清理磁盘目录 + 前端二次确认弹窗（预留名称输入确认），训练完成后自动清理 `0_gt_wavs / 2a_f0 / 3_feature768` 中间切片并精简 `jobs.result_json`（覆盖 **B-10**）。
-- [ ] **3.3** 补齐 `setup_win_2060s.ps1`（`pywebview` / `silero-vad`）、`app/pyproject.toml`（`soundfile`）、`app/main.py` 健康轮询启动、前端音高防抖保存、WS 自动重连、历史任务日志点选查看、音频流目录边界校验及 `README.md` 第三方协议透明说明（覆盖 **B-11, B-12**）。
+- [x] **3.1** 在 `app/server.py` 实装本地节点单并发 FIFO 任务队列，修复取消任务状态竞态并在 Windows 下实现进程树级终止（覆盖 **B-05**）。
+- [x] **3.2** 实现删除工程 / 数据集 / 模型物理清理磁盘目录 + 前端二次确认弹窗（预留名称输入确认），训练完成后自动清理 `0_gt_wavs / 2a_f0 / 3_feature768` 中间切片并精简 `jobs.result_json`（覆盖 **B-10**）。
+- [x] **3.3** 补齐 `setup_win_2060s.ps1`（`pywebview` / `silero-vad`）、`app/pyproject.toml`（`soundfile`）、`app/main.py` 健康轮询启动、前端音高防抖保存、WS 自动重连、历史任务日志点选查看、音频流目录边界校验及 `README.md` 第三方协议透明说明（覆盖 **B-11, B-12**）。
 
 ### Phase 4（远期冻结预留，当前开发阶段不做）
 - [ ] 云端节点（AutoDL SSH / Google Colab Drive）目录级打包传输协议重构与真机联调（目前在前端与文档标注为实验性预留）。

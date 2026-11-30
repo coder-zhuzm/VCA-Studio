@@ -122,11 +122,23 @@ class LocalSubprocessDispatcher(ComputeDispatcher):
         if proc is None:
             return False
         if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            if sys.platform == "win32":
+                # Terminate entire process tree on Windows so SoulX/SOME/SOFA grandchild processes exit cleanly
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=8,
+                        **config.subprocess_no_window(),
+                    )
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         return True
 
     def health_check(self) -> dict[str, Any]:

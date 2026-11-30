@@ -1116,7 +1116,40 @@ def rvc_v2_config_for_sr(sample_rate: int) -> dict[str, Any]:
                 40000,
             ],
         }
-    raise ValueError(f"RVC v2 仅支持 48000 或 40000 采样率，收到: {sample_rate}")
+    if int(sample_rate) == 32000:
+        return {
+            "sr": 32000,
+            "sr_tag": "32k",
+            "n_fft": 1024,
+            "hop_length": 320,
+            "win_length": 1024,
+            "n_mel_channels": 80,
+            "mel_fmin": 0.0,
+            "mel_fmax": None,
+            "spec_channels": 513,
+            "segment_size": 32,  # 32 * 320 = 10240 samples (~0.32s)
+            "model_config": [
+                513,
+                32,
+                192,
+                192,
+                768,
+                2,
+                6,
+                3,
+                0,
+                "1",
+                [3, 7, 11],
+                [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+                [10, 8, 2, 2],
+                512,
+                [16, 16, 4, 4],
+                109,
+                256,
+                32000,
+            ],
+        }
+    raise ValueError(f"RVC v2 仅支持 48000 / 40000 / 32000 采样率，收到: {sample_rate}")
 
 
 def build_rvc_v2_generator(config_list: List[Any]) -> SynthesizerTrnMs768NSFsid:
