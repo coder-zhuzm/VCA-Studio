@@ -109,10 +109,11 @@ export VCA_SOULX_PKGS="$EXT_ROOT/soulx_pkgs"
 
 ## 5. 数据映射契约与常见问题排查
 
-### 5.1 乐谱到音素映射规则
-- **实字 (`lyric`)**：整句提取汉字后调用 `pypinyin(..., Style.TONE3, neutral_tone_with_five=True)` 处理上下文多音字，将 `ü/v` 规范化为 `u:`（如 `绿` → `zh_lu:4`，`女` → `zh_nu:3`），校验 `phone_set.json`（1,201 个中文带调音素）；若特定声调缺失则按同拼音其它声调或 `<UNK>` 安全回退。
+### 5.1 乐谱到音素映射与混合保真规则
+- **实字 (`lyric`)**：内置与 `score_reflow.py` 同步的歌唱多音字词典（如 `长大/长夜`、`音乐/快乐`、`倔强/坚强`），优先消费音符上已写入的 `pinyin` 与 `tone`，再结合 `pypinyin(..., Style.TONE3, neutral_tone_with_five=True)` 规范化 `ü/v` → `u:`（如 `绿` → `zh_lu:4`，`女` → `zh_nu:3`），校验 `phone_set.json`（1,201 个中文带调音素）；若特定声调缺失则按同拼音其它声调或 `<UNK>` 安全回退。
 - **连音拖腔 (`slur`, `-`)**：遵循 `SoulX-Singer` 约定，重复上一实字汉字与音素并将 `note_type` 设为 `3`。
 - **休止与间隙 (`rest` / gap)**：间隔超过 `25ms` 自动插入 `<SP>`（`note_pitch=0, note_type=1`），并在句尾追加 `0.25s` `<SP>` 缓冲避免尾音截断，输出时再精准裁回目标时长并升采样至 `48000Hz PCM_16`。
+- **局部改词混合保真**：全曲渲染时，仅 `lyric_modified` 或 `pitch_modified` 为真的改词/改音高乐句会送入 `SoulX-Singer`；未改动乐句直接从原唱干声 `lead_dry` 切取送入 `RVC v2 (48k)`。
 
 ### 5.2 常见报错排查
 
@@ -121,4 +122,4 @@ export VCA_SOULX_PKGS="$EXT_ROOT/soulx_pkgs"
 | `ImportError: tokenizers>=0.19,<0.20 is required` | `soulx_pkgs` 中未安装匹配 `transformers 4.41.2` 的 `tokenizers` | 运行 `.\scripts\setup_soulx_singer.ps1` 或 `--target` 补装 `tokenizers==0.19.1` |
 | `FileMetadataError / LocalEntryNotFoundError` | `huggingface_hub` 在部分代理环境下元数据校验失败 | 使用本指南第 4 节内置 `_download_with_resume`（标准库直连 `hf-mirror.com`） |
 | `ModuleNotFoundError: No module named 'omegaconf'` / `'einops'` / `'rotary_embedding_torch'` | 旁路包未安装齐全或 `VCA_SOULX_PKGS` 未指向目录 | 检查环境变量或重新运行 `setup_soulx_singer.ps1` |
-| 修改歌词点试听仍命中旧 TTS 音轨 | 使用了旧版缓存文件 | `svs_render.py` 已将 SoulX 缓存版本号升级为 `v3_soulx`；在界面点「重新渲染本句」即可刷新 |
+| 修改歌词点试听仍命中旧 TTS 音轨 | 使用了旧版缓存文件 | `svs_render.py` 已将 SoulX 缓存版本号升级为 `v4_soulx_legato` 并纳入 `source_mode`（`orig_lead_dry` / `svs`）；在界面点「重新渲染本句」即可刷新 |

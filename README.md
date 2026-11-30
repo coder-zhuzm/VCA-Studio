@@ -15,11 +15,11 @@
 - **双模式素材接入**：支持整曲上传自动执行 **三段串行分离**（BS-Roformer 主伴奏分离 → Mel-Band Karaoke 去和声 → Mel-Band DeReverb 去混响）；也支持直接导入手头已有干声 / 伴奏或 **ACE Studio 修完干声**，跳过分离直奔换声或混音。
 - **方案 A · 原词快速换声**：内置 `RVC v2 (48kHz)` + `FAISS` 768 维检索与清辅音气声保护（`protect`），完整保留原唱呼吸、转音与情感动态。
 - **方案 B · 免乐理改词改音高**：
-  - 支持搜歌拉取 LRC 时间轴对词、或 `faster-whisper` 自动识词扒谱与调式识别；
-  - 像改字幕一样在分句输入框内 **任意增减字**，自动完成连音延展（`-`）与长音符切分、`pypinyin` 多音字注音及倒字提示；
-  - 默认开启 **Scale Lock（调内防跑调吸附）** 的汉字音高条编辑器，叠加原唱 RMVPE 曲线作为参考；
-  - 集成 **`SoulX-Singer`（Score-conditioned MIDI 模式）** 直接合成连续自然的中文歌声导唱，并支持单句 SHA1 增量缓存与原唱 A/B 对比试听。
-- **ACE Studio 双向互通桥**：一键导出含 UTF-8 中文歌词与变调伴奏的 `.mid`，也支持将 ACE Studio 渲染的干声 `.wav` 拖回工作台秒过 `48k RVC + 棚级母带`。
+  - 支持搜歌拉取 LRC 时间轴对词、或 `faster-whisper large-v3-turbo` 带时间轴自动识词，配合外置 **`openvpi/SOME`** 扒谱 + **`qiuqiao/SOFA`** 音节级强制对齐与调式识别；
+  - 像改字幕一样在分句输入框内 **任意增减字**，自动完成连音延展（`-`）与长音符切分、同步歌唱多音字词典注音及倒字提示；
+  - 默认开启 **Scale Lock（调内防跑调吸附）** 的汉字音高条编辑器（支持 600ms 防抖自动保存），叠加原唱 RMVPE 曲线作为参考；
+  - **局部改词「原唱混合保真」渲染**：未改词且未改音高的乐句直接切取原唱 `lead_dry` 送入 `RVC v2 (48k)` 保留 100% 真人表现力，仅改词/改音高乐句调用 **`SoulX-Singer`（Score-conditioned MIDI 模式）** 合成导唱再过 `RVC v2 (48k)`，并支持单句 SHA1 增量缓存与原唱 A/B 对比试听（单句试听绝不覆盖整曲主唱轨）。
+- **ACE Studio 双向互通桥**：支持单独导出 UTF-8 中文歌词 `.mid` 或一键打包导出 **`.mid + 变调伴奏 .wav`（`.zip`）**，导回 `.mid` 自动防二次叠加移调；也支持将 ACE Studio 渲染的干声 `.wav` 拖回工作台秒过 `48k RVC + 棚级母带`。
 
 ### 2. 全链路音频处理流程
 
@@ -68,13 +68,17 @@ flowchart LR
 
 ### Windows (`RTX 2060S 8GB`)
 ```powershell
-# 1. 初始化 Python 虚拟环境、PyTorch CUDA 依赖与前端构建
+# 1. 初始化 Python 虚拟环境、PyTorch CUDA 依赖（含 pywebview / silero-vad）与前端构建
 .\scripts\setup_win_2060s.ps1
 
-# 2. 启动桌面端工作台（默认 pywebview 窗口，加 --browser 切浏览器访问）
+# 2. （可选）外置部署 SoulX-Singer 歌声合成与 SOME+SOFA 扒谱对齐至 D:\VCA_External\
+.\scripts\setup_soulx_singer.ps1
+.\scripts\setup_some_sofa.ps1
+
+# 3. 启动桌面端工作台（默认 pywebview 窗口，加 --browser 切浏览器访问）
 .\scripts\run_win_2060s.ps1
 ```
-启动后访问 `http://127.0.0.1:17860`。
+启动后访问 `http://127.0.0.1:17860`（Windows 默认数据与模型权重统一存储于 `D:\VCA_External\{vca_data,models_cache}`，避免占用 C 盘空间）。
 
 ### macOS
 ```bash

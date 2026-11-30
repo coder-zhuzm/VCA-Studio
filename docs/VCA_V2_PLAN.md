@@ -1,7 +1,7 @@
 # VCA-Studio V2 最终定稿架构、现状台账与演进规划
 
 > **文档性质**：全仓唯一权威的架构规格、现状评估与施工路线图（**Single Source of Truth**），已合并并替代原 `VCA_V2_IMPLEMENTATION_PLAN.md`、`VCA_V2_STATUS_AND_ROADMAP.md` 及阶段评估文档。  
-> **最后定稿时间**：2026-11-29  
+> **最后更新时间**：2026-11-30（Phase 1 ~ Phase 3 本地闭环已全部落地并通过 35 项自动化测试）  
 > **硬件基准**：Windows 台式机（`NVIDIA GeForce RTX 2060 SUPER, 8GB VRAM`）本地闭环优先；macOS 作为日常代码开发辅助机。
 
 ---
@@ -99,7 +99,7 @@ D:\VCA_External\
 └─ SOME\ & SOFA\ (& vpi_pkgs\)    # openvpi 扒谱与强制对齐代码仓及旁路隔离依赖
 ```
 
-> **存量 C 盘数据迁移说明**：原 `C:\Users\Administrator\AppData\Roaming\VCA-Studio\.vca_studio`（实测 `3.41 GB`）中，仅需将 `models_cache/`（`741.8 MB` 已下好的 RVC/RMVPE/ContentVec/Whisper 权重）合并移入 `D:\VCA_External\models_cache\`（如需保留已训 `1_48k` / `you300` 模型及妖狐 Key 可一并迁出），其余僵尸工程 `projects/`（`663.5 MB`）、测试切片 `datasets/`（`926.5 MB`）、训练中间残留与 `jobs/` 均可直接删除释放 C 盘空间。
+> **存量 C 盘数据迁移状态（已完成）**：原 `C:\Users\Administrator\AppData\Roaming\VCA-Studio\.vca_studio` 中的已下载底模（RMVPE / ContentVec / RVC 底模 / Whisper）、已训歌手模型（`1_48k` / `you300`，不含训练中间切片）及 `yaohud_api_key` 配置已合并迁入 `D:\VCA_External\`，C 盘旧目录已物理清理完毕。
 
 ### 2.3 核心乐谱与改词数据结构（`score.json`）
 ```json
@@ -180,28 +180,28 @@ D:\VCA_External\
 
 ---
 
-## 5. 当前代码现状基线与待修复缺陷台账
+## 5. 当前代码现状基线与缺陷清零台账
 
 ### 5.1 已验证通过的现状基线（实测事实）
-- **控制面与前端骨架已跑通**：`FastAPI + SQLite WAL + WebSocket + HTTP 206`、React 四步工作台、LRC 搜词对轴、任意增减字排音、UTF-8 `.mid` 读写、`SoulX-Singer` 外置旁路推理（实测 FP16 峰值显存 **`2.82 GB`**）均已落地，现有 **23 项自动化测试全部通过**。
-- **RVC v2 核心权重 100% 匹配**：经本地实测核对，`SynthesizerTrnMs768NSFsid` 与官方 `f0G48k.pth`（`560/560` 键）、`MultiPeriodDiscriminatorV2` 与 `f0D48k.pth`（`165/165` 键）、`RMVPEInference` 与 `rmvpe.pt`、`HubertModel` 与 12 层 `contentvec`（`0` 缺失键）全部精确匹配。
+- **本地闭环全链路已落地**：`FastAPI + SQLite WAL + 单卡 FIFO 队列 + WebSocket 自动重连 + HTTP 206`、React 四步工作台、LRC 搜词对轴、`SOME + SOFA + faster-whisper large-v3-turbo` 扒谱对齐、任意增减字排音、UTF-8 `.mid` + 变调伴奏打包桥、局部改词「原唱混合保真 + `SoulX-Singer` FP16（峰值 **`2.82 GB`**）」渲染、物理删盘与训练缓存自动清理均已落地，现有 **35 项自动化测试全部通过**（含 `test_phase1_fixes.py`、`test_phase2_features.py`、`test_phase3_ops.py` 回归套件）。
+- **RVC v2 核心权重 100% 匹配**：经本地实测核对，`SynthesizerTrnMs768NSFsid` 与官方 `f0G48k.pth`（`560/560` 键）、`MultiPeriodDiscriminatorV2` 与 `f0D48k.pth`（`165/165` 键）、`RMVPEInference` 与 `rmvpe.pt`、`HubertModel` 与 12 层 `contentvec`（`0` 缺失键）全部精确匹配，并已补齐 `32k / 40k / 48k` 外部 `.pth` 强校验与真实 `hop_length` 推导。
 
-### 5.2 待修复的确凿代码缺陷台账（修改对照表）
+### 5.2 代码缺陷台账（已全部清零）
 
-| 编号 | 级别 | 缺陷位置（精确文件与行号） | 核实事实与根因 | 定稿修复方案 |
-| :--- | :---: | :--- | :--- | :--- |
-| **B-01** | **P0** | `web/src/pages/Workbench.tsx` L79, L199-221, L888, L1169, L1252 | Step 4 的伴奏移调使用孤立状态 `instTranspose`（初始 `0`），从未同步 Step 2/3 的 `score.transpose_inst_semitones`，点混音时传 `0` 覆盖后端导致伴奏未移调而跑调。 | 移除孤立默认值覆盖，Step 4 伴奏移调统一双向绑定 `score.transpose_inst_semitones`（无乐谱时读写 `project.mix_params`）。 |
-| **B-02** | **P0** | `worker/pipelines/svs_render.py` L708-721, L929；`app/server.py` L969-975 | 单句试听（传入局部 `phrase_ids`）跳过未渲染句后，仍将该单句写入工程主干 `rendered_lead_vocal.wav`，把整首主唱轨覆盖成只剩一句有声。 | `phrase_ids` 非空且并非全曲所有乐句均已生成缓存时，仅更新 `phrase_caches/` 与 `score`，不写/不改 `rendered_lead_vocal.wav`。 |
-| **B-03** | **P0** | `app/server.py` L885-929；`app/services/midi_io.py` L59, L84, L213, L220 | ① 导出 `.mid` 未按规格同步导出变调伴奏；② 导出时音符已加 `transpose_vocal_semitones`，导回时却保留原 `transpose_vocal_semitones` 导致二次叠加移调。 | 导出时同步生成变调伴奏并提供打包下载；导回 `.mid` 时将已烘焙进音符的 `transpose_vocal_semitones` 反扣还原（或归零移调量）。 |
-| **B-04** | **P0** | `rvc_core/infer.py` L269-294；`features.py` L116, L144, L216；`f0_rmvpe.py` L170, L245；`soulx_bridge.py` L527；`svs_render.py` L751-804 | 多处裸 `except` 静默吞错：RVC 失败退回原唱纯变调、缺 ContentVec 退回 STFT 差分特征、SoulX 失败丢弃 stderr 退回机械 TTS/正弦波，任务仍显示成功。 | 移除所有生产环境静默回退（仅 `VCA_ALLOW_TEST_FALLBACK=1` 允许单测桩）；捕获并透传子进程真实 stderr，出错立即判 `failed`。 |
-| **B-05** | **P0** | `app/server.py` L325-388, L1110-1123；`soulx_bridge.py` L502-511 | ① `_run_job_async` 无排队锁，连点两次会双进程同时占 8GB 显卡爆显存；② 取消任务后工作线程竞态将 `cancelled` 改回 `failed`，且 Windows 下不杀 `SoulX` 孙进程。 | 增加单节点串行 FIFO 队列；工作线程结束前检查若已 `cancelled` 则保持状态；Windows 下用进程树终止清理全部孙进程。 |
-| **B-06** | **P1** | `worker/pipelines/svs_render.py` 全文；`app/server.py` L960 | `server.py` 传入了 `reference_vocal_path`，但 `svs_render.py` 从未读取，导致改 1 句词也会把其余未改句全部用机器重合成，损失真人原唱表现力。 | 未改词且未改音高的乐句直接从 `lead_dry` 切取对应片段（带交叉淡化留白）送入 RVC 48k，仅改词/改音高句走 `SoulX-Singer`。 |
-| **B-07** | **P1** | `worker/pipelines/transcribe_score.py` L150-152, L411-558 | ① `_run_sofa_forced_alignment` 算出 `word_spans` 后并未使用，仍走按比例硬切词却标为 `sofa`；② `_run_chinese_asr` 用 `small` 模型且丢弃了分段时间戳；③ 本机尚未外置部署 `SOME` 与 `SOFA`。 | 部署外置 `SOME + SOFA`；实现真实 `word_spans -> SOME notes` 时间重叠映射；ASR 升级为 `large-v3-turbo` 并保留分段时间戳。 |
-| **B-08** | **P1** | `app/services/score_reflow.py` L12-39；`soulx_bridge.py` L125-168 | `soulx_bridge.py` 未复用 `SINGING_POLYPHONE_DICT` 及音符上已排好的 `pinyin`，多音字界面显示与实际演唱读音可能不一致。 | 抽离共享多音字带调注音规则，或由 `score_reflow` 写入带调拼音供 `soulx_bridge` 直接消费。 |
-| **B-09** | **P1** | `app/server.py` L670-696；`rvc_core/infer.py` L85-94 | 导入外部 `.pth` 不校验 `v1/v2` 与真实 `sr`，且 `infer.py` 将非 48k 一律当成 40k（`hop=400`），遇到 32k 模型会变速跑调、遇到 v1 模型报错。 | 导入接口解析 `.pth` 校验 768 维 v2 权重并自动提取真实 `sr`（32k/40k/48k）；`infer.py` 按真实 `config` 计算 `hop_length`。 |
-| **B-10** | **P1** | `app/config.py` L37-52；`app/server.py` L526, L706, L738；`rvc_core/trainer.py` L86-90, L182-254 | ① 默认存 C 盘 `%APPDATA%`；② 删除接口只删数据库不删磁盘文件（已产生 663MB 僵尸工程）；③ 训练完未删约 900MB 中间切片且全量驻留 RAM；④ `jobs.result_json` 冗余存数万帧 `f0_reference`。 | 默认迁至 `D:\VCA_External\`；删除配二次确认并物理删目录；训练惰性读取样本并在完成后自动删中间目录；任务表结果去重瘦身。 |
-| **B-11** | **P2** | `scripts/setup_win_2060s.ps1`；`app/pyproject.toml`；`app/main.py` L34；`dataset_qc.py` L121 | ① Windows 安装脚本漏装默认 `--desktop` 必需的 `pywebview`；② `app/pyproject.toml` 漏 `soundfile`；③ `.venv` 未装 `silero-vad`；④ `--desktop` 硬等 0.8s 未轮询健康检查；⑤ `trainer.py` 存在 AMP 首步 `lr_scheduler` 顺序告警。 | 补齐 `pywebview`、`soundfile`、`silero-vad` 依赖；桌面启动改为轮询 `/api/health` 就绪；修复 `scaler.step` 与 `scheduler.step` 顺序。 |
-| **B-12** | **P2** | `web/src/pages/Workbench.tsx` L252；`web/src/api/v2.ts` L185；`web/src/App.tsx` L303；`app/server.py` L1150, L1185 | ① 拖动音符未自动防抖保存与更新倒字提示；② WS 断线不重连；③ 任务抽屉不能点选历史任务看日志；④ `/api/audio/stream` 未校验白名单根目录、`phrase_orig` 未走真 `Range` 响应。 | 增加音高编辑防抖保存与倒字重算、WS 自动重连、抽屉历史任务切换；收紧音频流根目录校验并复用 `build_range_response`。 |
+| 编号 | 级别 | 状态 | 缺陷位置 | 定稿修复落地情况 |
+| :--- | :---: | :---: | :--- | :--- |
+| **B-01** | **P0** | ✅ 已修复 | `web/src/pages/Workbench.tsx` | Step 4 伴奏移调与 `score.transpose_inst_semitones` / `project.mix_params` 全程双向同步，移除孤立默认值覆盖。 |
+| **B-02** | **P0** | ✅ 已修复 | `worker/pipelines/svs_render.py`；`app/server.py` | 局部 `phrase_ids` 试听且未齐备全曲缓存时仅更新 `phrase_caches/` 与 `score`，不再覆盖 `rendered_lead_vocal.wav`。 |
+| **B-03** | **P0** | ✅ 已修复 | `app/server.py`；`app/services/midi_io.py` | 导出 `.mid` 写入 `VCA_BAKED_TRANSPOSE` 标记并支持 `.mid + 变调伴奏` `.zip` 打包；导回保证零二次移调。 |
+| **B-04** | **P0** | ✅ 已修复 | `rvc_core/{infer,features,f0_rmvpe}.py`；`soulx_bridge.py`；`svs_render.py` | 移除全部生产环境静默回退（仅 `VCA_ALLOW_TEST_FALLBACK=1` 允许单测桩），透传子进程 stderr 并立即判 `failed`。 |
+| **B-05** | **P0** | ✅ 已修复 | `app/server.py`；`app/dispatchers/local_runner.py` | 实装本地单并发 FIFO 任务队列、取消状态竞态守卫，并在 Windows 下通过 `taskkill /T /F` 终止整棵进程树。 |
+| **B-06** | **P1** | ✅ 已修复 | `worker/pipelines/svs_render.py`；`score_reflow.py`；`Workbench.tsx` | 未改词且未改音高乐句直接切取原唱 `lead_dry`（15ms 余弦淡化）送入 RVC 48k 移调；仅改词/改音高句走 `SoulX-Singer`。 |
+| **B-07** | **P1** | ✅ 已修复 | `worker/pipelines/transcribe_score.py`；`scripts/setup_some_sofa.ps1` | 新增 `setup_some_sofa.ps1` 外置部署至 `D:\VCA_External\`；实现真实 `align_word_spans_to_notes` 映射；ASR 升级为带时间轴的 `faster-whisper large-v3-turbo`。 |
+| **B-08** | **P1** | ✅ 已修复 | `app/services/score_reflow.py`；`worker/pipelines/soulx_bridge.py` | 同步歌唱多音字词典并写入音符级 `pinyin` / `tone`，由 `soulx_bridge` 优先消费保证界面与演唱读音一致。 |
+| **B-09** | **P1** | ✅ 已修复 | `app/server.py`；`rvc_core/{infer,synthesizer}.py` | `/api/models/import_files` 强校验 RVC v2 (768 维) 与 `f0=1` 并自动提取真实 `sr`；支持 `32k/40k/48k` 真实 `hop_length`。 |
+| **B-10** | **P1** | ✅ 已修复 | `app/config.py`；`app/server.py`；`rvc_core/trainer.py`；前端删除确认 | Windows 默认收口至 `D:\VCA_External\`；删除工程/数据集/模型配二次确认并物理清理目录；训练完自动删中间目录并精简 `jobs.result_json`。 |
+| **B-11** | **P2** | ✅ 已修复 | `setup_win_2060s.ps1`；`app/pyproject.toml`；`app/main.py`；`trainer.py` | 补齐 `pywebview`、`soundfile`、`silero-vad`；`--desktop` 改为轮询 `/api/health` 启动；修复 AMP `scaler.step`/`scheduler.step` 顺序。 |
+| **B-12** | **P2** | ✅ 已修复 | `Workbench.tsx`；`v2.ts`；`App.tsx`；`app/server.py` | 补齐音高编辑 600ms 防抖保存、WS 指数退避自动重连、抽屉历史任务日志切换、`/api/audio/stream` 白名单根目录校验与 `phrase_orig` 真 `206 Range`。 |
 
 ---
 
