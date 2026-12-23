@@ -5,16 +5,23 @@ import { type ComputeNode, type JobRecord, subscribeJobs, v2Api } from './api/v2
 import { ComputeNodes } from './pages/ComputeNodes'
 import { DatasetTrain } from './pages/DatasetTrain'
 import { Workbench } from './pages/Workbench'
+import { V3Layout } from './v3/V3Layout'
+import { V3Home } from './v3/pages/V3Home'
+import { V3Queue } from './v3/pages/V3Queue'
+import { V3Review } from './v3/pages/V3Review'
+
+const V2_PATHS = ['/workbench', '/train', '/nodes']
 
 const NAV_ITEMS = [
-  { key: '/workbench', label: <Link to="/workbench">翻唱与改词工作台</Link> },
+  { key: '/', label: <Link to="/">← 返回 V3 翻唱首页</Link> },
+  { key: '/workbench', label: <Link to="/workbench">V2 翻唱与改词工作台</Link> },
   { key: '/train', label: <Link to="/train">歌手模型库与训练</Link> },
   { key: '/nodes', label: <Link to="/nodes">算力节点配置</Link> },
 ]
 
 const PAGE_TITLES: Record<string, { title: string; subtitle: string }> = {
   '/workbench': {
-    title: 'AI 翻唱与改词工作台',
+    title: 'AI 翻唱与改词工作台 (V2)',
     subtitle: '48kHz 三段分离 · 智能定调 · 免乐理增减字改词 · 棚级母带混音',
   },
   '/train': {
@@ -38,6 +45,27 @@ const JOB_LABELS: Record<string, string> = {
 }
 
 export function App() {
+  const location = useLocation()
+  const isV2Route = V2_PATHS.some((p) => location.pathname === p || location.pathname.startsWith(`${p}/`))
+
+  if (!isV2Route) {
+    return (
+      <V3Layout>
+        <Routes>
+          <Route path="/" element={<V3Home />} />
+          <Route path="/queue" element={<V3Queue />} />
+          <Route path="/review" element={<V3Review />} />
+          <Route path="/review/:coverId" element={<V3Review />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </V3Layout>
+    )
+  }
+
+  return <V2Shell />
+}
+
+function V2Shell() {
   const location = useLocation()
   const [activeNode, setActiveNode] = useState<ComputeNode | null>(null)
   const [recentJobs, setRecentJobs] = useState<JobRecord[]>([])
@@ -193,6 +221,11 @@ export function App() {
           </div>
 
           <Space size={12}>
+            <Link to="/">
+              <Button size="small" type="primary" ghost>
+                切回 V3 首页
+              </Button>
+            </Link>
             {runningJob && (
               <Space
                 size={10}
