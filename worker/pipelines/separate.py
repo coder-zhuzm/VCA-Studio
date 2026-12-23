@@ -461,6 +461,12 @@ def _extract_separator_stem_map(sep: Any, stage_dir: Path) -> dict[Path, str]:
     return label_map
 
 
+def _is_offline_mode(offline_mode: bool = False) -> bool:
+    if offline_mode:
+        return True
+    return os.environ.get("VCA_OFFLINE_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
 def _run_audio_separator_stage(
     input_wav: Path,
     stage_dir: Path,
@@ -468,12 +474,29 @@ def _run_audio_separator_stage(
     model_dir: Path,
     fallback_model: str | None = None,
     separator_factory: Any = None,
+    offline_mode: bool = False,
 ) -> tuple[list[tuple[Path, str | None]], str]:
     """Run one audio-separator model inside VRAMGuard and unconditionally free GPU memory.
 
     Returns `(outputs_with_optional_stem_labels, actual_model_filename)`.
     """
     stage_dir.mkdir(parents=True, exist_ok=True)
+    eff_offline = _is_offline_mode(offline_mode)
+
+    if eff_offline and separator_factory is None:
+        primary_path = model_dir / model_filename
+        fallback_path = (model_dir / fallback_model) if fallback_model else None
+        primary_ok = primary_path.is_file() and primary_path.stat().st_size > 0
+        fallback_ok = bool(fallback_path and fallback_path.is_file() and fallback_path.stat().st_size > 0)
+        if not primary_ok and not fallback_ok:
+            expected = [model_filename] + ([fallback_model] if fallback_model else [])
+            raise FileNotFoundError(
+                f"离线模式已启用，但分离权重缺失：{', '.join(expected)}（缓存目录: {model_dir}）。"
+                "已禁止自动联网下载，请先通过离线资源包导入工具将权重放入缓存目录。"
+            )
+        if not primary_ok and fallback_ok and fallback_model:
+            model_filename = fallback_model
+            fallback_model = None
 
     if separator_factory is None:
         try:
@@ -562,6 +585,7 @@ def run_karaoke_and_dereverb(
     separator_factory: Any = None,
     progress_cb: ProgressCallback | None = None,
     stem_overrides: dict[str, Any] | None = None,
+    offline_mode: bool = False,
 ) -> dict[str, Any]:
     """Reusable Stage 2 (Karaoke) + Stage 3 (DeReverb) for dataset QC wet-vocal rescue."""
     vocal_wav = Path(vocal_wav).expanduser().resolve()
@@ -578,6 +602,7 @@ def run_karaoke_and_dereverb(
         DEFAULT_MODELS["karaoke"],
         model_dir,
         separator_factory=separator_factory,
+        offline_mode=offline_mode,
     )
     s2_selected, s2_diag = resolve_stage_stems(
         s2_outs,
@@ -602,6 +627,7 @@ def run_karaoke_and_dereverb(
         model_dir,
         fallback_model=DEFAULT_MODELS["dereverb_fallback"],
         separator_factory=separator_factory,
+        offline_mode=offline_mode,
     )
     s3_selected, s3_diag = resolve_stage_stems(
         s3_outs,
@@ -646,6 +672,7 @@ def run_separate_pipeline(
     output_dir.mkdir(parents=True, exist_ok=True)
     model_dir = _resolve_model_dir(payload)
     stem_overrides = payload.get("stem_overrides") or payload.get("model_stem_mapping") or None
+    offline_mode = _is_offline_mode(bool(payload.get("offline_mode", False)))
 
     main_model = str(payload.get("main_model") or DEFAULT_MODELS["main_vocal"])
     if progress_cb:
@@ -659,6 +686,7 @@ def run_separate_pipeline(
         model_dir,
         fallback_model=DEFAULT_MODELS["main_vocal_fallback"],
         separator_factory=separator_factory,
+        offline_mode=offline_mode,
     )
     s1_selected, s1_diag = resolve_stage_stems(
         s1_outs,
@@ -682,6 +710,7 @@ def run_separate_pipeline(
         separator_factory=separator_factory,
         progress_cb=progress_cb,
         stem_overrides=stem_overrides,
+        offline_mode=offline_mode,
     )
 
     if progress_cb:

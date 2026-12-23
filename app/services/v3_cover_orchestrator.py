@@ -619,20 +619,24 @@ class V3CoverOrchestrator:
         cover_id: str,
     ) -> dict[str, Any]:
         from app.dispatchers.base import create_dispatcher
+        from app.services.offline_manifest import is_offline_mode
 
         node = self.repo.get_active_compute_node()
         settings = self.repo.get_settings()
-        if settings.get("offline_mode") and node.get("node_type") != "local":
+        if is_offline_mode(settings) and node.get("node_type") != "local":
             local_node = self.repo.get_compute_node("node_local")
             if local_node is not None:
                 node = local_node
 
         dispatcher = create_dispatcher(node)
         work_dir.mkdir(parents=True, exist_ok=True)
+        effective_payload = dict(payload)
+        if is_offline_mode(settings):
+            effective_payload["offline_mode"] = True
         job_spec = {
             "job_id": f"{cover_id}_{job_type}",
             "job_type": job_type,
-            "payload": payload,
+            "payload": effective_payload,
             "work_dir": str(work_dir),
             "models_cache_dir": str(self.dirs["models_cache"]),
             "device": str((node.get("config") or {}).get("device") or "auto"),
@@ -657,6 +661,8 @@ class V3CoverOrchestrator:
         cover: dict[str, Any],
         progress_cb: Callable[[str, float, str], None],
     ) -> dict[str, Any]:
+        from app.services.offline_manifest import is_offline_mode
+
         proj = self.repo.get_project(cover["project_id"])
         proj_dir = Path((proj or {}).get("project_dir") or (self.dirs["projects"] / cover["project_id"]))
         v3_dir = proj_dir / "v3"
@@ -666,7 +672,7 @@ class V3CoverOrchestrator:
         models_cache_dir = str(self.dirs["models_cache"])
         preset = {**DEFAULT_V3_PRESET, **(cover.get("preset") or {})}
         artifacts = dict(cover.get("artifacts") or {})
-        offline_mode = bool(self.repo.get_settings().get("offline_mode", False))
+        offline_mode = is_offline_mode(self.repo.get_settings())
 
         if stage == "prepare":
             src = Path(cover["source_audio_path"]).expanduser().resolve()

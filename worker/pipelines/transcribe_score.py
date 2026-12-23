@@ -186,14 +186,31 @@ def _run_chinese_asr(
     device: str = "auto",
     models_cache_dir: str = "",
     progress_cb: ProgressCallback | None = None,
+    offline_mode: bool = False,
 ) -> str:
     """Transcribe Chinese lyrics via faster-whisper large-v3-turbo preserving `[mm:ss.xx]` timestamps."""
+    eff_offline = bool(offline_mode) or (
+        os.environ.get("VCA_OFFLINE_MODE", "").strip().lower() in ("1", "true", "yes")
+    )
     try:
-        from faster_whisper import WhisperModel
-
-        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
         cache_root = _resolve_models_cache(models_cache_dir) / "whisper"
-        cache_root.mkdir(parents=True, exist_ok=True)
+        if eff_offline:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            if not cache_root.is_dir() or not any(cache_root.rglob("*")):
+                if progress_cb:
+                    progress_cb(
+                        "transcribe_asr",
+                        68.0,
+                        f"离线模式下本地 Whisper 权重缺失 ({cache_root})，已跳过联网下载（建议使用粘贴歌词或占位词）。",
+                        "warning",
+                    )
+                return ""
+        else:
+            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            cache_root.mkdir(parents=True, exist_ok=True)
+
+        from faster_whisper import WhisperModel
 
         model_name = os.environ.get("VCA_WHISPER_MODEL", "large-v3-turbo").strip() or "large-v3-turbo"
         dev = "cuda" if select_device(device) == "cuda" else "cpu"
@@ -201,7 +218,13 @@ def _run_chinese_asr(
         if progress_cb:
             progress_cb("transcribe_asr", 66.0, f"加载 faster-whisper ({model_name}) 识别带时间轴歌词...", "info")
         with VRAMGuard("asr_faster_whisper") as guard:
-            model = WhisperModel(model_name, device=dev, compute_type=compute, download_root=str(cache_root))
+            model = WhisperModel(
+                model_name,
+                device=dev,
+                compute_type=compute,
+                download_root=str(cache_root),
+                local_files_only=eff_offline,
+            )
             guard.track(model)
             segments, _ = model.transcribe(str(vocal_path), language="zh", vad_filter=True)
             lines: list[str] = []
@@ -829,6 +852,7 @@ def run_transcribe_score_pipeline(
             device=device,
             models_cache_dir=models_cache_dir,
             progress_cb=progress_cb,
+            offline_mode=bool(payload.get("offline_mode", False)),
         )
 
     if progress_cb:

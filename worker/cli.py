@@ -133,6 +133,11 @@ def execute_job_file(
         os.environ.setdefault("HF_HOME", str(cache_dir / "huggingface"))
         os.environ.setdefault("TORCH_HOME", str(cache_dir / "torch"))
 
+    if bool(spec.payload.get("offline_mode")):
+        os.environ["VCA_OFFLINE_MODE"] = "1"
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
     try:
         with VRAMGuard(f"job:{spec.job_type}"):
             output = dispatch_pipeline(spec, emit)

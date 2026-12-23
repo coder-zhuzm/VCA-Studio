@@ -259,6 +259,7 @@ class DirectRvcRequest(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     yaohud_api_key: str | None = None
+    offline_mode: bool | None = None
 
 
 class TranscribeRequest(BaseModel):
@@ -367,9 +368,21 @@ def create_app(
         if node is None:
             raise HTTPException(status_code=404, detail=f"Compute node not found: {node_id}")
 
+        from app.services.offline_manifest import is_offline_mode
+
+        offline_enabled = is_offline_mode(repo.get_settings())
+        if offline_enabled and str(node.get("node_type") or "") != "local":
+            raise HTTPException(
+                status_code=503,
+                detail=f"离线模式已启用，已禁止远程云算力节点调度（节点 {node.get('name')} 类型为 {node.get('node_type')}，仅允许本地节点）。",
+            )
+        effective_payload = dict(payload)
+        if offline_enabled:
+            effective_payload["offline_mode"] = True
+
         job = repo.create_job(
             job_type=job_type,
-            payload=payload,
+            payload=effective_payload,
             node_id=node["id"],
             project_id=project_id,
             dataset_id=dataset_id,
@@ -411,7 +424,7 @@ def create_app(
                 spec = {
                     "job_id": job_id,
                     "job_type": job_type,
-                    "payload": payload,
+                    "payload": effective_payload,
                     "work_dir": str(work_dir),
                     "models_cache_dir": str(dirs["models_cache"]),
                     "device": str(node.get("config", {}).get("device") or "auto"),
@@ -501,6 +514,8 @@ def create_app(
 
     @app.get("/api/settings")
     def api_get_settings() -> dict[str, Any]:
+        from app.services.offline_manifest import is_offline_mode
+
         raw = repo.get_settings()
         key = str(raw.get("yaohud_api_key") or "")
         preview = f"{key[:4]}***{key[-3:]}" if len(key) >= 8 else ("已配置" if key else "")
@@ -509,6 +524,7 @@ def create_app(
             "settings": {
                 "has_yaohud_key": bool(key),
                 "yaohud_key_preview": preview,
+                "offline_mode": is_offline_mode(raw),
             },
         }
 
@@ -516,6 +532,8 @@ def create_app(
     def api_update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         if req.yaohud_api_key is not None:
             repo.set_setting("yaohud_api_key", req.yaohud_api_key.strip())
+        if req.offline_mode is not None:
+            repo.set_setting("offline_mode", bool(req.offline_mode))
         return api_get_settings()
 
     @app.get("/api/lyrics/search")
@@ -524,6 +542,13 @@ def create_app(
         source: str = Query("auto"),
         api_key: str = Query(""),
     ) -> dict[str, Any]:
+        from app.services.offline_manifest import is_offline_mode
+
+        if is_offline_mode(repo.get_settings()):
+            raise HTTPException(
+                status_code=503,
+                detail="离线模式已启用，已禁止在线搜词。请直接粘贴本地歌词或 LRC 文本。",
+            )
         from app.services.lyric_lookup import search_songs
 
         key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
@@ -541,6 +566,13 @@ def create_app(
         source: str = Query("qq"),
         api_key: str = Query(""),
     ) -> dict[str, Any]:
+        from app.services.offline_manifest import is_offline_mode
+
+        if is_offline_mode(repo.get_settings()):
+            raise HTTPException(
+                status_code=503,
+                detail="离线模式已启用，已禁止在线拉取歌词。请直接粘贴本地歌词或 LRC 文本。",
+            )
         from app.services.lyric_lookup import fetch_lrc
 
         key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
