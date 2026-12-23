@@ -269,7 +269,13 @@ class TranscribeRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # FastAPI App Factory
 # ---------------------------------------------------------------------------
-def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> FastAPI:
+def create_app(
+    db_path: Path | None = None,
+    data_dir: Path | None = None,
+    *,
+    v3_stage_runner: Any = None,
+    v3_auto_recover: bool = True,
+) -> FastAPI:
     dirs = config.ensure_data_dirs(data_dir)
     resolved_db = Path(db_path) if db_path else (dirs["data"] / "vca_v2.sqlite3")
     repo = SQLiteRepo(resolved_db)
@@ -1406,6 +1412,18 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         if not p:
             raise HTTPException(status_code=404, detail=f"Audio track '{kind}' not available")
         return build_range_response(Path(p).expanduser().resolve(), request.headers.get("range"))
+
+    # Register V3 cover queue, review, presets & offline endpoints
+    from app.v3_routes import register_v3_routes
+
+    register_v3_routes(
+        app,
+        repo=repo,
+        dirs=dirs,
+        build_range_response=build_range_response,
+        stage_runner=v3_stage_runner,
+        auto_recover=v3_auto_recover,
+    )
 
     # Serve built React frontend if present
     if config.DIST_DIR.is_dir():

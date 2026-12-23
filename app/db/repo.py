@@ -637,3 +637,255 @@ class SQLiteRepo:
                 (key, _jdump(value), utc_now()),
             )
         return self.get_settings()
+
+    # ------------------------------------------------------------------
+    # V3 Covers (Persistent Parent Queue + Optimistic Versioning)
+    # ------------------------------------------------------------------
+    def _row_to_v3_cover(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "client_request_id": row["client_request_id"],
+            "version": int(row["version"]),
+            "title": row["title"],
+            "input_mode": row["input_mode"],
+            "detected_input_mode": row["detected_input_mode"],
+            "auto_refine": bool(row["auto_refine"]),
+            "model_id": row["model_id"],
+            "preset": _jload(row["preset_json"], {}),
+            "source_audio_path": row["source_audio_path"],
+            "accompaniment_path": row["accompaniment_path"],
+            "lyrics_text": row["lyrics_text"],
+            "status": row["status"],
+            "current_stage": row["current_stage"],
+            "progress": float(row["progress"]),
+            "stages": _jload(row["stages_json"], {}),
+            "artifacts": _jload(row["artifacts_json"], {}),
+            "diagnostics": _jload(row["diagnostics_json"], []),
+            "decisions": _jload(row["decisions_json"], {}),
+            "error": row["error"],
+            "error_detail": _jload(row["error_detail_json"], {}),
+            "logs": _jload(row["logs_json"], []),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def get_v3_cover_by_request_id(self, client_request_id: str) -> dict[str, Any] | None:
+        if not client_request_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM v3_covers WHERE client_request_id = ?",
+                (client_request_id,),
+            ).fetchone()
+            return self._row_to_v3_cover(row) if row else None
+
+    def create_v3_cover(
+        self,
+        *,
+        project_id: str,
+        title: str,
+        source_audio_path: str,
+        model_id: str | None = None,
+        input_mode: str = "auto",
+        detected_input_mode: str = "",
+        auto_refine: bool = True,
+        preset: dict[str, Any] | None = None,
+        accompaniment_path: str = "",
+        lyrics_text: str = "",
+        client_request_id: str | None = None,
+        stages: dict[str, Any] | None = None,
+        cover_id: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Create a V3 cover task, deduplicating by `client_request_id`.
+
+        Returns `(cover_dict, created_new)`.
+        """
+        cid = cover_id or new_id("cov")
+        req_id = (client_request_id or "").strip() or None
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            if req_id:
+                existing = conn.execute(
+                    "SELECT * FROM v3_covers WHERE client_request_id = ?",
+                    (req_id,),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_v3_cover(existing), False
+            conn.execute(
+                """
+                INSERT INTO v3_covers (
+                    id, project_id, client_request_id, version, title,
+                    input_mode, detected_input_mode, auto_refine, model_id, preset_json,
+                    source_audio_path, accompaniment_path, lyrics_text,
+                    status, current_stage, progress, stages_json, artifacts_json,
+                    diagnostics_json, decisions_json, error, error_detail_json, logs_json,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'prepare', 0.0, ?, '{}', '[]', '{}', '', '{}', '[]', ?, ?)
+                """,
+                (
+                    cid,
+                    project_id,
+                    req_id,
+                    title.strip() or cid,
+                    input_mode,
+                    detected_input_mode,
+                    1 if auto_refine else 0,
+                    model_id,
+                    _jdump(preset or {}),
+                    source_audio_path,
+                    accompaniment_path,
+                    lyrics_text,
+                    _jdump(stages or {}),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM v3_covers WHERE id = ?", (cid,)).fetchone()
+            assert row is not None
+            return self._row_to_v3_cover(row), True
+
+    def get_v3_cover(self, cover_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM v3_covers WHERE id = ?", (cover_id,)).fetchone()
+            return self._row_to_v3_cover(row) if row else None
+
+    def list_v3_covers(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM v3_covers ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._row_to_v3_cover(r) for r in rows]
+
+    def update_v3_cover(
+        self,
+        cover_id: str,
+        *,
+        reject_if_cancelled: bool = False,
+        expected_version: int | None = None,
+        bump_version: bool = False,
+        append_log: dict[str, Any] | None = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        """Update V3 cover row.
+
+        - When `reject_if_cancelled=True` and current status is `'cancelled'`, ignores the update
+          and returns `None` (prevents late worker completion events from overwriting cancellation).
+        - When `expected_version` is given and mismatches, raises `ValueError("version_conflict")`.
+        """
+        mapping: dict[str, Any] = {
+            "title": "title",
+            "input_mode": "input_mode",
+            "detected_input_mode": "detected_input_mode",
+            "auto_refine": ("auto_refine", lambda v: 1 if v else 0),
+            "model_id": "model_id",
+            "preset": ("preset_json", _jdump),
+            "source_audio_path": "source_audio_path",
+            "accompaniment_path": "accompaniment_path",
+            "lyrics_text": "lyrics_text",
+            "status": "status",
+            "current_stage": "current_stage",
+            "progress": ("progress", float),
+            "stages": ("stages_json", _jdump),
+            "artifacts": ("artifacts_json", _jdump),
+            "diagnostics": ("diagnostics_json", _jdump),
+            "decisions": ("decisions_json", _jdump),
+            "error": "error",
+            "error_detail": ("error_detail_json", _jdump),
+        }
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM v3_covers WHERE id = ?", (cover_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"V3 cover not found: {cover_id}")
+            if reject_if_cancelled and row["status"] == "cancelled":
+                return None
+            cur_ver = int(row["version"])
+            if expected_version is not None and cur_ver != int(expected_version):
+                raise ValueError(f"version_conflict: expected={expected_version}, current={cur_ver}")
+
+            sets: list[str] = []
+            vals: list[Any] = []
+            for k, v in fields.items():
+                if k not in mapping:
+                    continue
+                col = mapping[k]
+                if isinstance(col, tuple):
+                    sets.append(f"{col[0]} = ?")
+                    vals.append(col[1](v))
+                else:
+                    sets.append(f"{col} = ?")
+                    vals.append(v)
+
+            if append_log is not None:
+                logs = _jload(row["logs_json"], [])
+                logs.append(
+                    {
+                        "ts": append_log.get("ts") or utc_now(),
+                        "level": append_log.get("level", "info"),
+                        "message": str(append_log.get("message", "")),
+                    }
+                )
+                if len(logs) > 300:
+                    logs = logs[-300:]
+                sets.append("logs_json = ?")
+                vals.append(_jdump(logs))
+
+            if bump_version:
+                sets.append("version = ?")
+                vals.append(cur_ver + 1)
+
+            sets.append("updated_at = ?")
+            vals.append(utc_now())
+            vals.append(cover_id)
+            conn.execute(f"UPDATE v3_covers SET {', '.join(sets)} WHERE id = ?", vals)
+            updated = conn.execute("SELECT * FROM v3_covers WHERE id = ?", (cover_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_v3_cover(updated)
+
+    def delete_v3_cover(self, cover_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM v3_covers WHERE id = ?", (cover_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # V3 Model Presets & Stem Mappings
+    # ------------------------------------------------------------------
+    def get_v3_model_preset(self, model_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT preset_json FROM v3_model_presets WHERE model_id = ?",
+                (model_id,),
+            ).fetchone()
+            return _jload(row["preset_json"], {}) if row else {}
+
+    def save_v3_model_preset(self, model_id: str, preset: dict[str, Any]) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO v3_model_presets (model_id, preset_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(model_id) DO UPDATE SET preset_json = excluded.preset_json, updated_at = excluded.updated_at
+                """,
+                (model_id, _jdump(preset), utc_now()),
+            )
+        return self.get_v3_model_preset(model_id)
+
+    def list_v3_stem_mappings(self) -> dict[str, dict[str, str]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT model_filename, mapping_json FROM v3_stem_mappings").fetchall()
+            return {row["model_filename"]: _jload(row["mapping_json"], {}) for row in rows}
+
+    def save_v3_stem_mapping(self, model_filename: str, mapping: dict[str, str]) -> dict[str, str]:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO v3_stem_mappings (model_filename, mapping_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(model_filename) DO UPDATE SET mapping_json = excluded.mapping_json, updated_at = excluded.updated_at
+                """,
+                (model_filename, _jdump(mapping), utc_now()),
+            )
+        return mapping
+
