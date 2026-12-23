@@ -139,6 +139,7 @@ def execute_job_file(
     except Exception as exc:
         tb = traceback.format_exc()
         emit("failed", 100.0, f"Job {spec.job_id} failed: {exc}", "error")
+        err_detail = exc.to_dict() if hasattr(exc, "to_dict") and callable(exc.to_dict) else {}
         result = {
             "ok": False,
             "job_id": spec.job_id,
@@ -146,6 +147,7 @@ def execute_job_file(
             "status": "failed",
             "output": {},
             "error": str(exc),
+            "error_detail": err_detail,
             "traceback": tb,
             "finished_at": utc_now(),
         }
