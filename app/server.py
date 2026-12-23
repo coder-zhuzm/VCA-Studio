@@ -228,6 +228,9 @@ class ReflowPhraseRequest(BaseModel):
 class RenderPhrasesRequest(BaseModel):
     model_id: str | None = None
     phrase_ids: list[str] | None = None
+    phrase_actions: dict[str, str] | None = None
+    force_resing: bool = False
+    candidate_only: bool = False
     index_rate: float = 0.70
     protect: float = 0.33
     rms_mix_rate: float = 0.80
@@ -1142,10 +1145,14 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         payload = {
             "score": proj.get("score") or {},
             "phrase_ids": req.phrase_ids,
+            "phrase_actions": req.phrase_actions or {},
+            "force_resing": bool(req.force_resing),
+            "candidate_only": bool(req.candidate_only),
             "cache_dir": str(cache_dir),
             "output_vocal_path": str(output_vocal),
             "reference_vocal_path": stems.get("ace_guide_vocal") or stems.get("lead_dry") or "",
             "model_id": (model or {}).get("id") or "",
+            "model_version": (model or {}).get("updated_at") or "",
             "rvc_checkpoint_path": (model or {}).get("checkpoint_path") or "",
             "rvc_index_path": (model or {}).get("index_path") or "",
             "index_rate": req.index_rate,
@@ -1157,11 +1164,11 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             cur_proj = repo.get_project(project_id) or proj
             new_stems = dict(cur_proj.get("stems") or {})
             updated_score = output.get("score") or cur_proj.get("score") or {}
-            is_partial = bool(output.get("is_partial_preview"))
+            is_partial = bool(output.get("is_partial_preview")) or bool(output.get("candidate_only")) or bool(req.candidate_only)
             if output.get("output_vocal_path") and not is_partial:
                 new_stems["rendered_lead_vocal"] = output["output_vocal_path"]
                 repo.update_project(project_id, stems=new_stems, score=updated_score, status="rendered")
-            else:
+            elif not req.candidate_only:
                 repo.update_project(project_id, score=updated_score)
 
         job = _run_job_async(
