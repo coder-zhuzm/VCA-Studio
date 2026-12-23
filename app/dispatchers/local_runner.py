@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,11 @@ def get_local_execution_owner() -> str | None:
     """Return the job_id currently holding the local GPU execution slot (or None if idle)."""
     with _LOCAL_EXEC_COND:
         return _LOCAL_EXEC_OWNER
+
+
+def _safe_file_token(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "")).strip("._-")
+    return cleaned[:48] or "job"
 
 
 class LocalSubprocessDispatcher(ComputeDispatcher):
@@ -56,9 +63,10 @@ class LocalSubprocessDispatcher(ComputeDispatcher):
         job_id = str(job_spec["job_id"])
         work_dir = Path(job_spec.get("work_dir") or (config.JOBS_DIR / job_id)).expanduser().resolve()
         work_dir.mkdir(parents=True, exist_ok=True)
-        job_file = work_dir / "job.json"
-        result_file = work_dir / "result.json"
-        progress_file = work_dir / "progress.jsonl"
+        run_tag = f"{_safe_file_token(job_id)}_{uuid.uuid4().hex[:8]}"
+        job_file = work_dir / f"job_{run_tag}.json"
+        result_file = work_dir / f"result_{run_tag}.json"
+        progress_file = work_dir / f"progress_{run_tag}.jsonl"
 
         spec = dict(job_spec)
         spec["work_dir"] = str(work_dir)
@@ -100,6 +108,8 @@ class LocalSubprocessDispatcher(ComputeDispatcher):
             _LOCAL_EXEC_OWNER = job_id
 
         try:
+            # Ensure no pre-existing result file can ever be misread on crash/retry
+            result_file.unlink(missing_ok=True)
             write_json_atomic(job_file, spec)
 
             cmd = [
@@ -156,16 +166,66 @@ class LocalSubprocessDispatcher(ComputeDispatcher):
                 with self._lock:
                     self._procs.pop(job_id, None)
 
-            if result_file.is_file():
-                return json.loads(result_file.read_text(encoding="utf-8"))
+            if not result_file.is_file():
+                return {
+                    "ok": False,
+                    "job_id": job_id,
+                    "status": "failed",
+                    "output": {},
+                    "exit_code": int(rc),
+                    "error": f"Worker exited with code {rc} without writing {result_file.name}",
+                }
 
-            return {
-                "ok": False,
-                "job_id": job_id,
-                "status": "failed",
-                "output": {},
-                "error": f"Worker exited with code {rc} without writing result.json",
-            }
+            try:
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "job_id": job_id,
+                    "status": "failed",
+                    "output": {},
+                    "exit_code": int(rc),
+                    "error": f"Worker result file corrupted ({result_file.name}, rc={rc}): {exc}",
+                }
+
+            if not isinstance(parsed, dict):
+                return {
+                    "ok": False,
+                    "job_id": job_id,
+                    "status": "failed",
+                    "output": {},
+                    "exit_code": int(rc),
+                    "error": f"Worker result payload is not a JSON object (rc={rc})",
+                }
+
+            result_job_id = str(parsed.get("job_id") or "")
+            if result_job_id != job_id:
+                return {
+                    "ok": False,
+                    "job_id": job_id,
+                    "status": "failed",
+                    "output": {},
+                    "exit_code": int(rc),
+                    "error": f"Worker result job_id mismatch: expected {job_id!r}, got {result_job_id!r} (rc={rc})",
+                }
+
+            if rc != 0:
+                err_msg = str(parsed.get("error") or "").strip()
+                if not err_msg:
+                    err_msg = f"Worker exited with non-zero code {rc}"
+                elif parsed.get("ok"):
+                    err_msg = f"Worker exited with non-zero code {rc} despite ok=True ({err_msg})"
+                parsed = {
+                    **parsed,
+                    "ok": False,
+                    "status": "failed",
+                    "exit_code": int(rc),
+                    "error": err_msg,
+                }
+                return parsed
+
+            parsed["exit_code"] = int(rc)
+            return parsed
         finally:
             with _LOCAL_EXEC_COND:
                 if _LOCAL_EXEC_OWNER == job_id:

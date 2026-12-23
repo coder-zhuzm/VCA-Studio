@@ -13,7 +13,7 @@
    - 所有重算力阶段统一经 `ComputeDispatcher.submit(job_spec, progress_cb=...)` 投递至独立子进程 `python -m worker.cli run --job job.json`，子进程退出后由操作系统 100% 回收 VRAM。
 2. **全进程统一单卡显存互斥锁**：
    - `app/dispatchers/local_runner.py` 通过进程级条件变量 `_LOCAL_EXEC_COND` 串行化所有本机 Worker 子进程。
-   - 无论任务来自 **V2 工作台/训练（`_run_job_async`）**、**V3 自动翻唱队列（`V3CoverOrchestrator`）** 还是 **V3 精修台手动单句重唱（`/api/v3/covers/{id}/manual_resing`）**，本机单卡同一时刻最多仅运行 **1 个**重算力进程；排队等待期间支持即时取消且不抢占显存。
+   - 无论任务来自 **V2 工作台/训练（`_run_job_async`）**、**V3 自动翻唱队列（`V3CoverOrchestrator`）** 还是 **V3 精修台手动单句重唱（`POST /api/v3/covers/{cover_id}/resing_phrase`）**，本机单卡同一时刻最多仅运行 **1 个**重算力进程；排队等待期间支持即时取消且不抢占显存。
 3. **只读母带 A 保护与纯增量兼容**：
    - 直接换声产物 `direct_vocal_a.wav` 作为 `v1` 永久只读保留；局部精修只产出候选片段 `B`，最终导出永远写入新的版本化 WAV（`export_v2.wav`、`export_v3.wav`…），随时可回退至 `v1`。
    - V3 仅在原有 V2 SQLite 数据库中增量新增 3 张表（`v3_covers`、`v3_model_presets`、`v3_stem_mappings`），所有 V3 音频产物写入 `projects/<id>/v3/`，绝不篡改旧 V2 工程的 `stems/` 或 `score.json`。
@@ -34,6 +34,7 @@
 
 ### 关键可靠性机制
 - **幂等提交**：支持客户端传 `client_request_id` 防止双击或大文件导入期间重复入队。
+- **独立结果文件与退出码校验**：`LocalSubprocessDispatcher` 每次执行生成唯一 `job_<tag>.json` / `result_<tag>.json`，严格校验 `job_id` 与子进程退出码 `rc == 0`，杜绝重试复用工作目录时误读旧成功结果。
 - **取消护栏与进程终止**：`cancel_cover()` 立即标记取消、终止在途子进程并拒绝一切迟到状态回写。
 - **重启续跑**：服务启动时扫描未终态记录，按磁盘产物的存在性与非空校验跳过已完成阶段，从中断阶段续跑。
 
@@ -60,16 +61,21 @@
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
+| `POST /api/v3/covers/upload` | 上传本地音频并自动识别干声/整曲类型 |
+| `POST /api/v3/covers/detect_input` | 对给定本地路径执行干声/整曲快速判定 |
 | `POST /api/v3/covers` | 创建并入队翻唱任务（支持 `client_request_id` 幂等、自动/指定干声或整曲、`auto_refine`、高级预设） |
-| `GET /api/v3/covers` / `GET /api/v3/covers/{id}` | 查询翻唱任务列表与单任务完整状态、阶段进度、诊断列表、候选与导出版本 |
-| `POST /api/v3/covers/{id}/cancel` | 取消指定任务（停止在途子进程，不影响队列其他歌曲） |
-| `POST /api/v3/covers/{id}/retry` | 从中断阶段重试任务 |
-| `POST /api/v3/covers/{id}/resolve_stems` | 提交手工分轨映射（可选保存为该模型默认映射）并自动恢复排队 |
-| `POST /api/v3/covers/{id}/decision` | 采纳某乐句版本 `A` 或 `B`（纯配置更新，不触发重新推理） |
-| `POST /api/v3/covers/{id}/manual_resing` | 精修台对任意乐句按指定动作（`resing_f0` / `resing_midi` / `rvc_retry` / `clean_local`）手动生成候选 B |
-| `POST /api/v3/covers/{id}/export` | 按当前 A/B 决策无损交叉淡化拼接导出新版本 WAV，或传入 `rollback_version` 回退历史版本 |
-| `GET /api/v3/covers/{id}/waveform` | 获取主唱轨峰值波形数组供 WaveSurfer 快速渲染 |
-| `GET / PUT /api/v3/presets/{model_id}` | 读取或保存按歌手模型记忆的推理参数预设 |
+| `GET /api/v3/covers` / `GET /api/v3/covers/{cover_id}` | 查询翻唱任务列表与单任务完整状态、阶段进度、诊断列表、候选与导出版本 |
+| `POST /api/v3/covers/{cover_id}/cancel` | 取消指定任务（停止在途子进程，不影响队列其他歌曲） |
+| `POST /api/v3/covers/{cover_id}/retry` | 从中断阶段重试任务 |
+| `POST /api/v3/covers/{cover_id}/select_tracks` | 提交手工分轨映射（可选保存为该模型默认映射）并自动恢复排队 |
+| `POST /api/v3/covers/{cover_id}/decisions` | 采纳某乐句版本 `A` 或 `B`（纯配置更新，不触发重新推理） |
+| `POST /api/v3/covers/{cover_id}/undo` | 撤销最近一次 A/B 乐句选择 |
+| `POST /api/v3/covers/{cover_id}/resing_phrase` | 精修台对任意乐句按指定动作（`resing_f0` / `resing_midi` / `rvc_retry` / `clean_local`）手动生成候选 B |
+| `POST /api/v3/covers/{cover_id}/export` | 按当前 A/B 决策无损交叉淡化拼接导出新版本 WAV，或传入 `rollback_version` 回退历史版本 |
+| `GET /api/v3/covers/{cover_id}/download` | 下载当前或指定版本的导出 WAV 文件 |
+| `GET /api/v3/covers/{cover_id}/audio/{slot}` | HTTP Range 流式播放指定槽位音频（`direct_a` / `active_export` / `lead_dry` / 候选句） |
+| `GET /api/v3/covers/{cover_id}/peaks` | 获取主唱轨峰值波形数组供 WaveSurfer 快速渲染 |
+| `GET / PUT /api/v3/models/{model_id}/preset` | 读取或保存按歌手模型记忆的推理参数预设 |
 | `GET /api/v3/offline_status` | 零联网检查三层离线资源就绪度、缺失文件明细与开源许可声明 |
 | `PUT /api/v3/offline_mode?enabled=true\|false` | 切换全局离线模式（与 `/api/settings` 同步） |
 | `WS /ws/v3/covers` | 实时推送所有 V3 翻唱任务的阶段进度与状态变更 |
@@ -83,7 +89,7 @@
 | 层级 | 必需文件（相对 `models_cache`） | 备选 / 说明 |
 | :--- | :--- | :--- |
 | **`direct_rvc`（干声直换）** | `rmvpe/rmvpe.pt`<br/>`hubert/contentvec/config.json`<br/>`hubert/contentvec/pytorch_model.bin` | 权重也支持 `hubert/contentvec/model.safetensors` |
-| **`full_song_separation`（整曲分离）** | `audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt`<br/>`audio_separator/mel_band_roformer_karaoke_aufr33_viperx.ckpt`<br/>`audio_separator/dereverb_mel_band_roformer_anvuew.ckpt` | 阶段 1 备选 `UVR-MDX-NET-Inst_HQ_3.onnx`；阶段 3 备选 `UVR-DeEcho-DeReverb.pth` |
+| **`full_song_separation`（整曲分离）** | `audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt`<br/>`audio_separator/mel_band_roformer_karaoke_aufr33_viperx.ckpt`<br/>`audio_separator/dereverb_mel_band_roformer_anvuew.ckpt` | 阶段 1 备选 `mel_band_roformer_kim_ft_unwa.ckpt`；阶段 3 备选 `UVR-DeEcho-DeReverb.pth`（与 `separate.py` 完全一致） |
 | **`auto_refine`（自动精修）** | `SoulX-Singer/cli/inference.py` + `phone_set.json` + `example/audio/zh_prompt.{mp3,wav}` + `zh_prompt.json`<br/>`soulx_singer/model.pt` + `config.yaml` | 可选：`whisper/`（`model.bin` + `config.json`）、`some/*.ckpt`（**CC BY-NC-SA 4.0 非商业**）、`sofa/*.ckpt` |
 
 ```bash

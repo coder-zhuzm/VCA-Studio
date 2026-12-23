@@ -34,13 +34,18 @@ def test_m1_03_three_way_eval_harness_generates_blind_loudness_matched_clips(
         transpose_semitones=-2,
         seed=123,
         sample_label="verse_clean",
+        require_rvc=False,
     )
 
+    assert summary["ok"] is True
     assert set(summary["variants"].keys()) == {"direct", "f0_melody", "midi_score"}
     assert len(summary["blind_key"]) == 3
     for key_info in summary["blind_key"].values():
         assert Path(key_info["blind_wav"]).is_file()
         assert key_info["duration_sec"] > 0.5
+        assert key_info["method"] == "pyloudnorm_ebu_r128"
+        assert key_info["loudness_matched"] is True
+        assert abs(key_info["actual_lufs"] - (-16.0)) <= 0.5
     assert (out_dir / "eval_summary.json").is_file()
     assert (out_dir / "listening_report.md").is_file()
     report_txt = (out_dir / "listening_report.md").read_text(encoding="utf-8")

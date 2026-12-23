@@ -174,7 +174,7 @@ def test_p0_and_p1_eval_three_way_failure_exit_code_and_no_stale_wav_reuse(
 
     monkeypatch.setattr(eval_m1_three_way, "run_svs_render_pipeline", _always_fail)
     rc = eval_m1_three_way.main(
-        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--lyrics", "测试", "--label", "stale_test"]
+        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--lyrics", "测试", "--label", "stale_test", "--allow-no-rvc"]
     )
     assert rc == 1
     summary = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
@@ -197,13 +197,13 @@ def test_p0_and_p1_eval_three_way_failure_exit_code_and_no_stale_wav_reuse(
         actions = payload.get("phrase_actions") or {}
         if "keep_direct" in actions.values():
             _write_wav(Path(payload["output_vocal_path"]), _sine(330.0, 1.0, sr), sr)
-            return {"svs_backends": ["direct"]}
+            return {"svs_backends": ["direct"], "rvc_applied": False, "rvc_backends": ["bypass_no_rvc"]}
         raise RuntimeError("SoulX missing")
 
     monkeypatch.setattr(eval_m1_three_way, "run_svs_render_pipeline", _only_direct_ok)
     # Default strict mode -> rc=1 because f0_melody & midi_score failed, AND stale f0_melody.wav is purged!
     rc_strict = eval_m1_three_way.main(
-        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--lyrics", "测试", "--label", "stale_test"]
+        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--lyrics", "测试", "--label", "stale_test", "--allow-no-rvc"]
     )
     assert rc_strict == 1
     s2 = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
@@ -416,3 +416,226 @@ def test_p1_offline_manifest_catches_incomplete_contentvec_and_soulx(
     st4 = inspect_offline_capabilities(models_cache_dir=cache, offline_mode=True)
     assert st4["tiers"]["auto_refine"]["ready"] is True
     assert st4["tiers"]["auto_refine"]["missing_files"] == []
+
+
+def test_p0_local_runner_crash_on_retry_never_reuses_old_success_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0: Reusing work_dir across retries must isolate result files and verify both job_id and exit code."""
+    shared_work = tmp_path / "shared_work"
+    shared_work.mkdir(parents=True, exist_ok=True)
+    # Seed a legacy stale result.json in the shared work_dir
+    (shared_work / "result.json").write_text(
+        json.dumps({"ok": True, "job_id": "job_old", "status": "succeeded", "output": {"stale": True}}),
+        encoding="utf-8",
+    )
+
+    class _MockProc:
+        def __init__(self, rc: int, write_payload: dict[str, Any] | None, result_path: Path) -> None:
+            self.pid = 88888
+            self._rc = rc
+            self._payload = write_payload
+            self._result_path = result_path
+            self.stdout = iter([])
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self._payload is not None:
+                self._result_path.write_text(json.dumps(self._payload), encoding="utf-8")
+            return self._rc
+
+        def poll(self) -> int | None:
+            return self._rc
+
+    disp = LocalSubprocessDispatcher({})
+
+    # Case 1: New job crashes (rc=1) without writing its own result file -> MUST fail (never read stale result.json)
+    monkeypatch.setattr(
+        local_runner.subprocess,
+        "Popen",
+        lambda cmd, **_kw: _MockProc(1, None, Path(cmd[cmd.index("--result") + 1])),
+    )
+    res1 = disp.submit({"job_id": "job_retry_1", "job_type": "echo", "payload": {}, "work_dir": str(shared_work)})
+    assert res1["ok"] is False
+    assert res1["status"] == "failed"
+    assert res1["exit_code"] == 1
+
+    # Case 2: Child writes ok=True BUT exits with non-zero exit code rc=2 -> MUST fail!
+    monkeypatch.setattr(
+        local_runner.subprocess,
+        "Popen",
+        lambda cmd, **_kw: _MockProc(
+            2,
+            {"ok": True, "job_id": "job_retry_2", "status": "succeeded", "output": {"bad": True}},
+            Path(cmd[cmd.index("--result") + 1]),
+        ),
+    )
+    res2 = disp.submit({"job_id": "job_retry_2", "job_type": "echo", "payload": {}, "work_dir": str(shared_work)})
+    assert res2["ok"] is False
+    assert res2["status"] == "failed"
+    assert res2["exit_code"] == 2
+
+    # Case 3: Result file has mismatched job_id -> MUST fail!
+    monkeypatch.setattr(
+        local_runner.subprocess,
+        "Popen",
+        lambda cmd, **_kw: _MockProc(
+            0,
+            {"ok": True, "job_id": "job_DIFFERENT", "status": "succeeded", "output": {}},
+            Path(cmd[cmd.index("--result") + 1]),
+        ),
+    )
+    res3 = disp.submit({"job_id": "job_retry_3", "job_type": "echo", "payload": {}, "work_dir": str(shared_work)})
+    assert res3["ok"] is False
+    assert "job_id mismatch" in res3["error"]
+
+
+def test_p1_offline_manifest_matches_separate_default_models_strictly(tmp_path: Path) -> None:
+    """P1: offline_manifest.py separation fallbacks must match worker/pipelines/separate.py DEFAULT_MODELS 100%."""
+    from app.services.offline_manifest import RESOURCE_MANIFEST
+    from worker.pipelines.separate import DEFAULT_MODELS
+
+    by_id = {item["id"]: item for item in RESOURCE_MANIFEST}
+    assert by_id["bs_roformer_main"]["rel_path"] == f"audio_separator/{DEFAULT_MODELS['main_vocal']}"
+    assert by_id["bs_roformer_main"]["alt_rel_paths"] == [f"audio_separator/{DEFAULT_MODELS['main_vocal_fallback']}"]
+    assert by_id["mel_roformer_karaoke"]["rel_path"] == f"audio_separator/{DEFAULT_MODELS['karaoke']}"
+    assert by_id["mel_roformer_dereverb"]["rel_path"] == f"audio_separator/{DEFAULT_MODELS['dereverb']}"
+    assert by_id["mel_roformer_dereverb"]["alt_rel_paths"] == [f"audio_separator/{DEFAULT_MODELS['dereverb_fallback']}"]
+
+    # Case 1: Only UVR-MDX-NET-Inst_HQ_3.onnx present (not supported by separate.py!) -> MUST be False!
+    c1 = tmp_path / "cache_wrong_fallback"
+    sep1 = c1 / "audio_separator"
+    sep1.mkdir(parents=True)
+    (sep1 / "UVR-MDX-NET-Inst_HQ_3.onnx").write_bytes(b"wrong-fallback")
+    (sep1 / DEFAULT_MODELS["karaoke"]).write_bytes(b"karaoke")
+    (sep1 / DEFAULT_MODELS["dereverb"]).write_bytes(b"dereverb")
+    st1 = inspect_offline_capabilities(models_cache_dir=c1, offline_mode=True)
+    assert st1["tiers"]["full_song_separation"]["ready"] is False
+
+    # Case 2: Actual separate.py fallback mel_band_roformer_kim_ft_unwa.ckpt present -> MUST be True!
+    (sep1 / DEFAULT_MODELS["main_vocal_fallback"]).write_bytes(b"kim-ft-unwa")
+    st2 = inspect_offline_capabilities(models_cache_dir=c1, offline_mode=True)
+    assert st2["tiers"]["full_song_separation"]["ready"] is True
+
+
+def test_p1_eval_m1_enforces_rvc_checkpoint_and_records_actual_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: eval_m1_three_way requires valid RVC .pth by default, rejects RVC bypass, and logs backends."""
+    sr = 48000
+    vocal = _write_wav(tmp_path / "dry.wav", _sine(261.63, 1.0, sr), sr)
+    out_dir = tmp_path / "eval_rvc_check"
+
+    # 1. Missing --rvc-ckpt without --allow-no-rvc -> must exit 1 immediately
+    rc_missing = eval_m1_three_way.main(
+        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--lyrics", "测试", "--label", "rvc_req"]
+    )
+    assert rc_missing == 1
+
+    # 2. Fake .pth exists, but svs_render reports rvc_applied=False -> must fail & exit 1
+    fake_pth = tmp_path / "singer.pth"
+    fake_pth.write_bytes(b"fake-rvc-weights")
+
+    def _bypass_rvc(payload: dict[str, Any]) -> dict[str, Any]:
+        _write_wav(Path(payload["output_vocal_path"]), _sine(330.0, 1.0, sr), sr)
+        return {
+            "svs_backends": ["soulx_singer_melody"],
+            "rvc_applied": False,
+            "rvc_backends": ["bypass_no_rvc"],
+            "f0_backends": [],
+            "feature_backends": [],
+        }
+
+    monkeypatch.setattr(eval_m1_three_way, "run_svs_render_pipeline", _bypass_rvc)
+    rc_bypass = eval_m1_three_way.main(
+        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--rvc-ckpt", str(fake_pth), "--lyrics", "测试"]
+    )
+    assert rc_bypass == 1
+    s_bypass = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
+    assert s_bypass["ok"] is False
+    assert all(not v["ok"] for v in s_bypass["variants"].values())
+
+    # 3. Real RVC backend reported -> succeeds and records backends in summary & report
+    def _real_rvc(payload: dict[str, Any]) -> dict[str, Any]:
+        _write_wav(Path(payload["output_vocal_path"]), _sine(330.0, 1.0, sr), sr)
+        return {
+            "svs_backends": ["soulx_singer_melody"],
+            "rvc_applied": True,
+            "rvc_backends": ["rvc_v2_cuda_fp16"],
+            "f0_backends": ["rmvpe_cuda"],
+            "feature_backends": ["contentvec_cuda"],
+        }
+
+    monkeypatch.setattr(eval_m1_three_way, "run_svs_render_pipeline", _real_rvc)
+    rc_ok = eval_m1_three_way.main(
+        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--rvc-ckpt", str(fake_pth), "--lyrics", "测试"]
+    )
+    assert rc_ok == 0
+    s_ok = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
+    assert s_ok["ok"] is True
+    assert s_ok["variants"]["f0_melody"]["rvc_applied"] is True
+    assert s_ok["variants"]["f0_melody"]["rvc_backends"] == ["rvc_v2_cuda_fp16"]
+    report_txt = (out_dir / "listening_report.md").read_text(encoding="utf-8")
+    assert "rvc_v2_cuda_fp16" in report_txt
+    assert "rmvpe_cuda" in report_txt
+
+
+def test_p1_eval_m1_purges_stale_blind_on_early_transcribe_fail_and_verifies_lufs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: Early transcribe failure still purges stale blind WAVs; loudness_match_wav re-measures disk LUFS."""
+    sr = 48000
+    vocal = _write_wav(tmp_path / "dry.wav", _sine(261.63, 1.2, sr, amp=0.12), sr)
+    out_dir = tmp_path / "eval_early_fail"
+    stale_blind = _write_wav(out_dir / "blind" / "early_clip_candidate_A.wav", _sine(220.0, 0.8, sr), sr)
+    stale_raw = _write_wav(out_dir / "raw" / "direct.wav", _sine(220.0, 0.8, sr), sr)
+    assert stale_blind.is_file() and stale_raw.is_file()
+
+    def _boom_transcribe(_payload: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("early transcription crash")
+
+    monkeypatch.setattr(eval_m1_three_way, "run_transcribe_score_pipeline", _boom_transcribe)
+    rc = eval_m1_three_way.main(
+        ["--vocal", str(vocal), "--out-dir", str(out_dir), "--label", "early_clip", "--allow-no-rvc"]
+    )
+    assert rc == 1
+    assert not stale_blind.exists(), "Stale blind WAV must be purged even when transcription crashes early"
+    assert not stale_raw.exists(), "Stale raw WAV must be purged even when transcription crashes early"
+
+    # Strict disk-verified EBU R128 LUFS test on a high-crest-factor signal that engages the peak limiter
+    t = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False, dtype=np.float32)
+    spiky = (0.04 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.float32)
+    spiky[::6000] = 0.95  # sharp peaks that will hit the ceiling when boosted toward -16 LUFS
+    spiky_in = _write_wav(tmp_path / "spiky.wav", spiky, sr)
+    spiky_out = tmp_path / "spiky_matched.wav"
+
+    lm = eval_m1_three_way.loudness_match_wav(spiky_in, spiky_out, target_lufs=-16.0)
+    assert lm["method"] == "pyloudnorm_ebu_r128"
+    assert lm["loudness_matched"] is True
+    assert lm["limiter_engaged"] is True
+    assert abs(lm["actual_lufs"] - (-16.0)) <= 0.5
+    assert lm["peak_dbfs"] <= -0.95
+
+    # Silent audio must raise RuntimeError (no silent RMS fallback)
+    silent_in = _write_wav(tmp_path / "silent.wav", np.zeros(sr, dtype=np.float32), sr)
+    with pytest.raises(RuntimeError):
+        eval_m1_three_way.loudness_match_wav(silent_in, tmp_path / "silent_out.wav", target_lufs=-16.0)
+
+
+def test_p2_architecture_doc_api_routes_match_real_v3_router(tmp_path: Path) -> None:
+    """P2: Every /api/v3/* path documented in docs/VCA_V3_ARCHITECTURE.md must exist in real FastAPI routes."""
+    import re
+
+    data_dir = tmp_path / "data"
+    app = create_app(db_path=data_dir / "vca.sqlite3", data_dir=data_dir, v3_auto_recover=False)
+    real_http_paths = set(app.openapi()["paths"].keys())
+    real_ws_paths = {getattr(r, "path", "") for r in app.routes}
+
+    doc_text = (Path(__file__).resolve().parents[1] / "docs" / "VCA_V3_ARCHITECTURE.md").read_text(encoding="utf-8")
+    doc_paths = set(re.findall(r"/api/v3/[A-Za-z0-9_/{}/-]+", doc_text))
+    assert len(doc_paths) >= 15
+    for p in sorted(doc_paths):
+        clean_p = p.split("?")[0].rstrip(".,;:")
+        assert clean_p in real_http_paths, (
+            f"Documented V3 route {clean_p!r} not found in real FastAPI OpenAPI paths: {sorted(real_http_paths)}"
+        )
+    assert "/ws/v3/covers" in real_ws_paths

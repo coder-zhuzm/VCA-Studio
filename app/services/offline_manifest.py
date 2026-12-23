@@ -6,7 +6,7 @@ Separates offline readiness into three clear tiers matching exact worker loader 
      - hubert/contentvec/config.json
      - hubert/contentvec/pytorch_model.bin (or model.safetensors)
   2. full_song_separation: Full song -> 3-stage stems
-     - audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt (or UVR-MDX-NET-Inst_HQ_3.onnx)
+     - audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt (or mel_band_roformer_kim_ft_unwa.ckpt)
      - audio_separator/mel_band_roformer_karaoke_aufr33_viperx.ckpt
      - audio_separator/dereverb_mel_band_roformer_anvuew.ckpt (or UVR-DeEcho-DeReverb.pth)
   3. auto_refine: Phrase diagnostics + SoulX-Singer F0/MIDI local resing
@@ -62,11 +62,11 @@ RESOURCE_MANIFEST: list[dict[str, Any]] = [
         "tier": "full_song_separation",
         "name": "BS-Roformer 主伴奏分离模型",
         "rel_path": "audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-        "alt_rel_paths": ["audio_separator/UVR-MDX-NET-Inst_HQ_3.onnx"],
+        "alt_rel_paths": ["audio_separator/mel_band_roformer_kim_ft_unwa.ckpt"],
         "required": True,
         "license": "MIT",
         "commercial_ok": True,
-        "note": "整曲分离第 1 阶段（支持 UVR-MDX-NET-Inst_HQ_3.onnx 备选权重）",
+        "note": "整曲分离第 1 阶段（支持 mel_band_roformer_kim_ft_unwa.ckpt 备选权重）",
     },
     {
         "id": "mel_roformer_karaoke",

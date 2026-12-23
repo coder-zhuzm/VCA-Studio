@@ -1229,9 +1229,21 @@ def run_svs_render_pipeline(
                 tmp.unlink(missing_ok=True)
 
     # Stage 2: Batch-run RVC v2 (48k) across all pending phrases loading each model ONCE (Red Line #1)
+    require_rvc = bool(payload.get("require_rvc", False))
+    has_rvc = bool(rvc_ckpt and Path(rvc_ckpt).is_file() and Path(rvc_ckpt).stat().st_size > 0)
+    if require_rvc and not has_rvc:
+        raise FileNotFoundError(
+            f"已要求强制经过 RVC 音色转换，但 RVC 权重文件不存在或为空: {rvc_ckpt or '<未指定>'}"
+        )
+
+    rvc_backends_used: set[str] = set()
+    f0_backends_used: set[str] = set()
+    feature_backends_used: set[str] = set()
+    rvc_applied = False
+
     if pending_items:
-        has_rvc = bool(rvc_ckpt and Path(rvc_ckpt).is_file())
         if not has_rvc:
+            rvc_backends_used.add("bypass_no_rvc")
             for idx, phrase, cache_wav, guide_wav, action, sha, backend_name, _ in pending_items:
                 out_g = guide_wav
                 shift_semi = float(transpose_vocal) if idx in orig_phrase_indices else -float(phrase_octave_shifts.get(idx, 0))
@@ -1251,6 +1263,7 @@ def run_svs_render_pipeline(
                     "cache_key": sha,
                     "wav_path": str(cache_wav),
                     "backend": backend_name,
+                    "rvc_backend": "bypass_no_rvc",
                     "start": float(phrase["start"]),
                     "end": float(phrase["end"]),
                 }
@@ -1269,9 +1282,11 @@ def run_svs_render_pipeline(
             guide_audios = [it[3] for it in pending_items]
             if progress_cb:
                 progress_cb("svs_rvc_f0", 25.0, f"批量 RMVPE 提取 {len(guide_audios)} 句音高（单次加载 GPU）...", "info")
-            f0_list, _ = extract_f0_rmvpe_batch(
+            f0_list, f0_backend_name = extract_f0_rmvpe_batch(
                 guide_audios, TARGET_SR, models_cache_dir=models_cache_dir, device=device, filter_radius=3
             )
+            if f0_backend_name:
+                f0_backends_used.add(str(f0_backend_name))
             # Apply per-phrase pitch adjustment:
             # - Original lead_dry slices need `transpose_vocal` semitones applied in RVC.
             # - SoulX slices already sang at target key (restore octave_shift if any).
@@ -1287,9 +1302,11 @@ def run_svs_render_pipeline(
 
             if progress_cb:
                 progress_cb("svs_rvc_feat", 45.0, f"批量 ContentVec 提取 {len(guide_audios)} 句 768 维特征（单次加载 GPU）...", "info")
-            orig_feats_list, _ = extract_768_features_batch(
+            orig_feats_list, feat_backend_name = extract_768_features_batch(
                 guide_audios, TARGET_SR, models_cache_dir=models_cache_dir, device=device
             )
+            if feat_backend_name:
+                feature_backends_used.add(str(feat_backend_name))
 
             blended_feats_list = list(orig_feats_list)
             if rvc_index and Path(rvc_index).is_file():
@@ -1335,14 +1352,19 @@ def run_svs_render_pipeline(
                 f0_100 = f0[: len(feats_100)]
 
                 if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
-                    synth, model_sr, _ = _synthesize_with_rvc_v2_net(
+                    synth, model_sr, rvc_backend_name = _synthesize_with_rvc_v2_net(
                         ckpt, feats_100, f0_100, device=dev, use_fp16=use_fp16
                     )
+                    rvc_applied = True
+                    rvc_b = str(rvc_backend_name or "rvc_v2")
+                    rvc_backends_used.add(rvc_b)
                     if model_sr != TARGET_SR:
                         gcd = int(np.gcd(model_sr, TARGET_SR))
                         synth = signal.resample_poly(synth, TARGET_SR // gcd, model_sr // gcd).astype(np.float32)
-                elif _allow_test_fallback():
+                elif _allow_test_fallback() and not require_rvc:
                     synth = guide_wav
+                    rvc_b = "test_fallback_bypass"
+                    rvc_backends_used.add(rvc_b)
                 else:
                     raise ValueError(f"无效的 RVC v2 权重文件，无法执行声码器合成: {rvc_ckpt}")
 
@@ -1365,6 +1387,7 @@ def run_svs_render_pipeline(
                     "cache_key": sha,
                     "wav_path": str(cache_wav),
                     "backend": backend_name,
+                    "rvc_backend": rvc_b,
                     "start": float(phrase["start"]),
                     "end": float(phrase["end"]),
                 }
@@ -1373,6 +1396,9 @@ def run_svs_render_pipeline(
                 if progress_cb:
                     pct = 72.0 + 18.0 * ((i_item + 1) / len(pending_items))
                     progress_cb("svs_render_phrase", pct, f"合成乐句 {phrase.get('id')} ({i_item + 1}/{len(pending_items)})...", "info")
+    elif clips_for_stitch:
+        rvc_applied = has_rvc
+        rvc_backends_used.add("rvc_v2_cached" if has_rvc else "bypass_no_rvc")
 
     all_phrases_ready = len(phrases) > 0 and len(clips_for_stitch) == len(phrases)
     is_partial_preview = candidate_only or ((target_ids is not None) and (not all_phrases_ready))
@@ -1399,4 +1425,8 @@ def run_svs_render_pipeline(
         "rendered_phrases": rendered_count,
         "cache_hits": cache_hits,
         "svs_backends": sorted(backends_used),
+        "rvc_applied": rvc_applied,
+        "rvc_backends": sorted(rvc_backends_used),
+        "f0_backends": sorted(f0_backends_used),
+        "feature_backends": sorted(feature_backends_used),
     }
