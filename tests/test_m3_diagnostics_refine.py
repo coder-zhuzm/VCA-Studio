@@ -47,11 +47,12 @@ def test_m3_01_clean_harmony_octave_rvc_mumble_and_fp_guards(tmp_path: Path) -> 
     src[0:p_len] = clean_seg
     direct[0:p_len] = clean_seg
 
-    # phr_2: strong harmony bleed in backing track
+    # phr_2: strong actual harmony bleed leaked into lead_dry (35% backing mixed into lead)
     s2 = int(sr * 1.5)
-    src[s2 : s2 + p_len] = clean_seg
-    direct[s2 : s2 + p_len] = clean_seg
-    harm[s2 : s2 + p_len] = 0.26 * np.sin(2.0 * np.pi * 415.0 * t_p)
+    backing_p2 = 0.26 * np.sin(2.0 * np.pi * 415.0 * t_p)
+    src[s2 : s2 + p_len] = clean_seg + 0.40 * backing_p2
+    direct[s2 : s2 + p_len] = clean_seg + 0.40 * backing_p2
+    harm[s2 : s2 + p_len] = backing_p2
 
     # phr_3: clean waveform, but F0 has repeated octave jumps
     s3 = int(sr * 3.0)

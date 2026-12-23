@@ -360,14 +360,15 @@ def test_offline_status_matrix_license_manifest_and_bundle_importer(tmp_path: Pa
         bundle_zip = tmp_path / "offline_pack.zip"
         with zipfile.ZipFile(bundle_zip, "w") as zf:
             zf.writestr("models_cache/rmvpe/rmvpe.pt", b"rmvpe-bytes")
-            zf.writestr("models_cache/contentvec/pytorch_model.bin", b"contentvec-bytes")
+            zf.writestr("models_cache/hubert/contentvec/config.json", b'{"model_type":"hubert"}')
+            zf.writestr("models_cache/hubert/contentvec/pytorch_model.bin", b"contentvec-bytes")
             zf.writestr("models_cache/audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt", b"bs-roformer")
             zf.writestr("models_cache/audio_separator/mel_band_roformer_karaoke_aufr33_viperx.ckpt", b"karaoke")
             zf.writestr("models_cache/audio_separator/dereverb_mel_band_roformer_anvuew.ckpt", b"dereverb")
 
         imp = import_offline_bundle(bundle_zip, cache_dir)
         assert imp["ok"] is True
-        assert imp["imported_count"] == 5
+        assert imp["imported_count"] == 6
         assert imp["offline_status"]["tiers"]["direct_rvc"]["ready"] is True
         assert imp["offline_status"]["tiers"]["full_song_separation"]["ready"] is True
         # SoulX still missing/disabled -> auto_refine stays False

@@ -108,6 +108,120 @@ def _analyze_f0_phrase(
     }
 
 
+def _measure_harmony_bleed(
+    src_seg: np.ndarray,
+    harm_seg: np.ndarray,
+    sr: int,
+    f0_hz: np.ndarray,
+    hop_sec: float,
+    start_sec: float,
+    end_sec: float,
+    start_offset_sec: float = 0.0,
+) -> dict[str, float | bool]:
+    """Measure ACTUAL harmony bleed leaked inside `lead_dry` (`src_seg`) against `backing_harmonies` (`harm_seg`).
+
+    Never flags a cleanly separated lead vocal solely because the independent backing track is loud.
+    Combines two physical signals on frames where both lead and backing are active:
+      1. `bleed_corr`: lag-tolerant (±8ms) normalized cross-correlation (catches coherent linear bleed).
+      2. `spec_bleed_ratio`: fraction of `src_seg` vocal-band energy residing at backing-dominant spectral
+         peaks outside `lead_dry`'s own F0 harmonic series (catches phase-distorted separator bleed).
+    """
+    n = min(len(src_seg), len(harm_seg))
+    if n < max(512, int(sr * 0.05)):
+        return {"bleed_detected": False, "bleed_corr": 0.0, "spec_bleed_ratio": 0.0}
+
+    s = src_seg[:n].astype(np.float64)
+    h = harm_seg[:n].astype(np.float64)
+    win = max(256, int(round(sr * 0.04)))  # 40ms analysis window
+    hop = max(128, win // 2)
+    max_lag = max(1, int(round(sr * 0.008)))  # ±8ms lag tolerance
+    if n < win:
+        return {"bleed_detected": False, "bleed_corr": 0.0, "spec_bleed_ratio": 0.0}
+
+    hann = np.hanning(win)
+    freqs = np.fft.rfftfreq(win, d=1.0 / sr)
+    vocal_band = (freqs >= 120.0) & (freqs <= 3600.0)
+
+    # Extract phrase F0 slice for harmonic masking of lead vocal
+    phrase_f0 = np.zeros(0, dtype=np.float64)
+    if f0_hz.size > 0 and hop_sec > 0:
+        i0 = max(0, int(round((start_sec - start_offset_sec) / hop_sec)))
+        i1 = min(len(f0_hz), max(i0 + 1, int(round((end_sec - start_offset_sec) / hop_sec))))
+        phrase_f0 = f0_hz[i0:i1]
+
+    corr_vals: list[float] = []
+    spec_vals: list[float] = []
+    n_fft_xcorr = 1 << int(np.ceil(np.log2(2 * win)))
+
+    for pos in range(0, n - win + 1, hop):
+        sf_win = s[pos : pos + win]
+        hf_win = h[pos : pos + win]
+        s_rms = float(np.sqrt(np.mean(sf_win * sf_win) + 1e-12))
+        h_rms = float(np.sqrt(np.mean(hf_win * hf_win) + 1e-12))
+        if s_rms < 0.015 or h_rms < 0.02:
+            continue
+
+        # 1. Lag-tolerant normalized cross-correlation via FFT
+        sf_z = sf_win - np.mean(sf_win)
+        hf_z = hf_win - np.mean(hf_win)
+        denom = float(np.sqrt(np.sum(sf_z * sf_z) * np.sum(hf_z * hf_z)) + 1e-12)
+        if denom > 1e-9:
+            xc = np.fft.irfft(np.fft.rfft(sf_z, n=n_fft_xcorr) * np.conj(np.fft.rfft(hf_z, n=n_fft_xcorr)), n=n_fft_xcorr)
+            pos_lags = xc[: max_lag + 1]
+            neg_lags = xc[n_fft_xcorr - max_lag :]
+            max_corr = float(max(np.max(np.abs(pos_lags)), np.max(np.abs(neg_lags))) / denom)
+            corr_vals.append(min(1.0, max_corr))
+
+        # 2. Non-lead backing-frequency spectral leakage
+        p_l = np.abs(np.fft.rfft(sf_win * hann)) ** 2
+        p_h = np.abs(np.fft.rfft(hf_win * hann)) ** 2
+        total_l = float(np.sum(p_l[vocal_band]) + 1e-12)
+        max_h = float(np.max(p_h[vocal_band])) if np.any(vocal_band) else 0.0
+        if max_h <= 1e-9:
+            continue
+
+        # Estimate lead F0 at this frame (from F0 contour or strongest lead spectral peak)
+        frame_t = (pos + 0.5 * win) / float(sr)
+        lead_f0 = 0.0
+        if phrase_f0.size > 0 and hop_sec > 0:
+            fi = min(phrase_f0.size - 1, max(0, int(round(frame_t / hop_sec))))
+            cand = float(phrase_f0[fi])
+            if np.isfinite(cand) and 50.0 <= cand <= 1200.0:
+                lead_f0 = cand
+        if lead_f0 <= 0.0:
+            f0_band = (freqs >= 80.0) & (freqs <= 1000.0)
+            if np.any(f0_band):
+                lead_f0 = float(freqs[f0_band][int(np.argmax(p_l[f0_band]))])
+
+        # Mask out lead's own harmonic series (k * lead_f0, k=1..14)
+        lead_harm_mask = np.zeros_like(vocal_band, dtype=bool)
+        if lead_f0 >= 50.0:
+            for k in range(1, 15):
+                hk = k * lead_f0
+                if hk > 3800.0:
+                    break
+                tol = max(28.0, hk * 0.065)
+                lead_harm_mask |= np.abs(freqs - hk) <= tol
+
+        backing_peaks = vocal_band & (~lead_harm_mask) & (p_h >= max_h * 0.10)
+        if np.any(backing_peaks):
+            # Only count bins where lead energy is genuinely substantial (not numerical floor)
+            spec_ratio = float(np.sum(p_l[backing_peaks]) / total_l)
+            spec_vals.append(spec_ratio)
+
+    if not corr_vals and not spec_vals:
+        return {"bleed_detected": False, "bleed_corr": 0.0, "spec_bleed_ratio": 0.0}
+
+    bleed_corr = float(np.percentile(corr_vals, 75)) if corr_vals else 0.0
+    spec_bleed = float(np.percentile(spec_vals, 75)) if spec_vals else 0.0
+    bleed_detected = bool((bleed_corr >= 0.22) or (spec_bleed >= 0.14))
+    return {
+        "bleed_detected": bleed_detected,
+        "bleed_corr": round(bleed_corr, 4),
+        "spec_bleed_ratio": round(spec_bleed, 4),
+    }
+
+
 def diagnose_cover_phrases(
     *,
     score: dict[str, Any],
@@ -178,22 +292,40 @@ def diagnose_cover_phrases(
         priority = 0
 
         harmony_ratio = (harm_rms / (src_rms + 1e-6)) if (harm_wav is not None and src_rms > 0.01) else 0.0
+        bleed_info: dict[str, float | bool] = {"bleed_detected": False, "bleed_corr": 0.0, "spec_bleed_ratio": 0.0}
+        if harm_wav is not None and harm_rms >= 0.025 and src_rms >= 0.01:
+            aligned_harm = harm_seg
+            if harm_sr != src_sr and len(harm_seg) > 0 and len(src_seg) > 0:
+                x_old = np.linspace(0.0, 1.0, len(harm_seg), endpoint=False)
+                x_new = np.linspace(0.0, 1.0, len(src_seg), endpoint=False)
+                aligned_harm = np.interp(x_new, x_old, harm_seg).astype(np.float32)
+            bleed_info = _measure_harmony_bleed(
+                src_seg,
+                aligned_harm,
+                src_sr,
+                f0_hz,
+                f0_hop,
+                p_start,
+                p_end,
+                f0_offset,
+            )
 
-        # 1. Harmony bleed / overlapping backing vocals
-        if harm_wav is not None and harmony_ratio >= 0.42 and harm_rms >= 0.025:
+        # 1. Harmony bleed / overlapping backing vocals (strictly verified inside lead_dry!)
+        if harm_wav is not None and bool(bleed_info["bleed_detected"]):
             issue_type = "harmony_bleed"
             severity = "high"
             priority = 90
             flagged = True
+            bleed_desc = f"相关性 {float(bleed_info['bleed_corr']):.2f} / 异频泄漏 {float(bleed_info['spec_bleed_ratio']):.0%}"
             if f0_stats["f0_reliable"] and n_chars > 0:
                 suggested_action = "resing_f0"
-                reason = f"检测到和声残留（和声能量比 {harmony_ratio:.0%}），建议按原旋律 F0 局部重唱"
+                reason = f"检测到主唱轨内存在和声串音残留（{bleed_desc}），建议按原旋律 F0 局部重唱"
             elif notes:
                 suggested_action = "resing_midi"
-                reason = f"检测到和声叠加污染音高轨（能量比 {harmony_ratio:.0%}），建议试听 MIDI 重唱"
+                reason = f"检测到主唱轨存在和声串音污染音高（{bleed_desc}），建议试听 MIDI 重唱"
             else:
                 suggested_action = "keep_direct"
-                reason = f"检测到叠唱/和声残留（能量比 {harmony_ratio:.0%}），建议人工试听确认，不自动删除"
+                reason = f"检测到主唱轨存在叠唱/和声串音（{bleed_desc}），建议人工试听确认，不自动删除"
 
         # 2. Octave jump / unstable F0 (strictly guarded against natural vibrato & fast rap)
         elif f0_stats["octave_jumps"] >= 2 and "vibrato" not in fp_risks:
@@ -269,6 +401,8 @@ def diagnose_cover_phrases(
             "src_hf_ratio": round(src_hf, 4),
             "direct_hf_ratio": round(dir_hf, 4),
             "harmony_ratio": round(harmony_ratio, 4),
+            "bleed_corr": float(bleed_info["bleed_corr"]),
+            "spec_bleed_ratio": float(bleed_info["spec_bleed_ratio"]),
             "octave_jumps": f0_stats["octave_jumps"],
             "chars_per_sec": round(chars_per_sec, 2),
         }

@@ -168,6 +168,10 @@ def run_three_way_eval(
         ("f0_melody", "resing_f0"),
         ("midi_score", "resing_midi"),
     ]
+    # Purge stale blind WAVs for this sample_label so a failed run can never reuse old audio
+    for stale_blind in blind_dir.glob(f"{sample_label}_candidate_*.wav"):
+        stale_blind.unlink(missing_ok=True)
+
     variant_records: dict[str, dict[str, Any]] = {}
     for var_name, action in variants:
         sc = copy.deepcopy(base_score)
@@ -175,6 +179,8 @@ def run_three_way_eval(
         for p in sc.get("phrases") or []:
             p["dirty"] = True
         out_wav = raw_dir / f"{var_name}.wav"
+        # Always remove stale raw output from any previous run before rendering
+        out_wav.unlink(missing_ok=True)
         t0 = time.perf_counter()
         err = ""
         backends: list[str] = []
@@ -199,17 +205,22 @@ def run_three_way_eval(
             backends = res.get("svs_backends") or []
         except Exception as exc:
             err = str(exc)
+            # Clean any partial output written before exception
+            out_wav.unlink(missing_ok=True)
         elapsed = round(time.perf_counter() - t0, 3)
+        var_ok = bool((not err) and out_wav.is_file() and out_wav.stat().st_size > 0)
         variant_records[var_name] = {
+            "ok": var_ok,
             "action": action,
-            "raw_path": str(out_wav) if out_wav.is_file() else "",
+            "raw_path": str(out_wav) if var_ok else "",
             "elapsed_sec": elapsed,
             "backends": backends,
-            "error": err,
+            "error": err or ("" if var_ok else f"渲染未产出有效音频文件: {out_wav.name}"),
         }
 
     if ace_ref_path and Path(ace_ref_path).is_file():
         variant_records["ace_ref"] = {
+            "ok": True,
             "action": "ace_ref",
             "raw_path": str(Path(ace_ref_path).expanduser().resolve()),
             "elapsed_sec": 0.0,
@@ -217,8 +228,8 @@ def run_three_way_eval(
             "error": "",
         }
 
-    # Build loudness-matched randomized blind listening samples
-    playable = [k for k, v in variant_records.items() if v["raw_path"]]
+    # Build loudness-matched randomized blind listening samples strictly from freshly succeeded runs
+    playable = [k for k, v in variant_records.items() if v.get("ok") and v.get("raw_path")]
     rng = random.Random(seed)
     shuffled = list(playable)
     rng.shuffle(shuffled)
@@ -235,7 +246,15 @@ def run_three_way_eval(
         }
         variant_records[var_name]["loudness_info"] = lm
 
+    core_names = [name for name, _ in variants]
+    succeeded_variants = [k for k in core_names if variant_records[k]["ok"]]
+    failed_variants = [k for k in core_names if not variant_records[k]["ok"]]
+    overall_ok = len(succeeded_variants) == len(core_names)
+
     summary = {
+        "ok": overall_ok,
+        "succeeded_variants": succeeded_variants,
+        "failed_variants": failed_variants,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "git_commit": _git_short_rev(),
         "platform": platform.platform(),
@@ -256,6 +275,7 @@ def run_three_way_eval(
     md_lines = [
         f"# M1-03 三版同曲对照听测记录 · {sample_label}",
         "",
+        f"- 运行状态：{'✅ 三路全部生成成功' if overall_ok else f'❌ 部分或全部失败（失败项: {failed_variants}）'}",
         f"- 测试日期：{summary['created_at']}",
         f"- 代码提交：`{summary['git_commit']}`",
         f"- 运行环境：{summary['platform']} / GPU: `{summary['gpu']['name']}` ({summary['gpu']['total_vram_gb']} GB)",
@@ -275,12 +295,12 @@ def run_three_way_eval(
         "",
         "## 各模式运行耗时与后端",
         "",
-        "| 模式 | 耗时 (s) | 后端 | 异常 |",
-        "| --- | --- | --- | --- |",
+        "| 模式 | 状态 | 耗时 (s) | 后端 | 异常 |",
+        "| --- | --- | --- | --- | --- |",
     ]
     for var_name, rec in variant_records.items():
         md_lines.append(
-            f"| `{var_name}` | {rec['elapsed_sec']} | {', '.join(rec['backends']) or '—'} | {rec['error'] or '无'} |"
+            f"| `{var_name}` | {'成功' if rec['ok'] else '失败'} | {rec['elapsed_sec']} | {', '.join(rec['backends']) or '—'} | {rec['error'] or '无'} |"
         )
     (out_dir / "listening_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return summary
@@ -304,6 +324,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--label", default="clip_01")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Return exit code 0 if at least 1 core variant succeeds (default requires all 3 variants).",
+    )
     args = parser.parse_args(argv)
 
     lyrics_text = ""
@@ -329,7 +354,25 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         sample_label=args.label,
     )
-    print(json.dumps({"ok": True, "out_dir": args.out_dir, "variants": list(summary["variants"].keys())}, ensure_ascii=False))
+    cli_ok = bool(summary["ok"] or (args.allow_partial and len(summary["succeeded_variants"]) > 0))
+    print(
+        json.dumps(
+            {
+                "ok": cli_ok,
+                "all_three_succeeded": summary["ok"],
+                "out_dir": args.out_dir,
+                "succeeded_variants": summary["succeeded_variants"],
+                "failed_variants": summary["failed_variants"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    if not cli_ok:
+        print(
+            f"[ERROR] M1-03 三路盲听生成失败：成功={summary['succeeded_variants']}，失败={summary['failed_variants']}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

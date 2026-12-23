@@ -243,6 +243,7 @@ class V3CoverOrchestrator:
         self._lock = threading.RLock()
         self._cancelled: set[str] = set()
         self._queued_or_running: set[str] = set()
+        self._active_dispatches: dict[str, tuple[Any, str]] = {}
         self._queue: queue.Queue[str] = queue.Queue()
         self._worker_thread = threading.Thread(
             target=self._fifo_loop,
@@ -273,8 +274,16 @@ class V3CoverOrchestrator:
             return True
 
     def cancel_cover(self, cover_id: str) -> dict[str, Any]:
+        active_disp: tuple[Any, str] | None = None
         with self._lock:
             self._cancelled.add(cover_id)
+            active_disp = self._active_dispatches.get(cover_id)
+        if active_disp is not None:
+            disp, active_job_id = active_disp
+            try:
+                disp.cancel(active_job_id)
+            except Exception:
+                pass
         updated = self.repo.update_v3_cover(
             cover_id,
             status="cancelled",
@@ -633,19 +642,28 @@ class V3CoverOrchestrator:
         effective_payload = dict(payload)
         if is_offline_mode(settings):
             effective_payload["offline_mode"] = True
+        import uuid
+
+        job_id = f"{cover_id}_{job_type}_{uuid.uuid4().hex[:6]}"
         job_spec = {
-            "job_id": f"{cover_id}_{job_type}",
+            "job_id": job_id,
             "job_type": job_type,
             "payload": effective_payload,
             "work_dir": str(work_dir),
             "models_cache_dir": str(self.dirs["models_cache"]),
             "device": str((node.get("config") or {}).get("device") or "auto"),
         }
-        res = dispatcher.submit(
-            job_spec,
-            work_dir=work_dir,
-            progress_cb=lambda s, p, m, _l="info": progress_cb(s, p, m),
-        )
+        with self._lock:
+            self._active_dispatches[cover_id] = (dispatcher, job_id)
+        try:
+            res = dispatcher.submit(
+                job_spec,
+                progress_cb=lambda s, p, m, _l="info": progress_cb(s, p, m),
+            )
+        finally:
+            with self._lock:
+                if self._active_dispatches.get(cover_id) == (dispatcher, job_id):
+                    self._active_dispatches.pop(cover_id, None)
         if not res.get("ok"):
             err_msg = str(res.get("error") or f"Worker stage {job_type} failed")
             err_detail = res.get("error_detail") or {}
