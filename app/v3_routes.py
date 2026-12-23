@@ -509,11 +509,24 @@ def register_v3_routes(
             raise HTTPException(status_code=404, detail="Cover task not found")
         artifacts = copy.deepcopy(cov.get("artifacts") or {})
         export_versions = list(artifacts.get("export_versions") or [])
+        direct_a = str(artifacts.get("direct_vocal_a") or "")
+        if direct_a and Path(direct_a).is_file() and not any(int(v.get("version", -1)) == 1 for v in export_versions):
+            export_versions.insert(
+                0,
+                {
+                    "version": 1,
+                    "label": "直接换声 A（原始只读）",
+                    "path": direct_a,
+                    "replaced_phrases": [],
+                    "created_at": cov.get("created_at") or utc_now(),
+                },
+            )
 
         if req.rollback_version is not None:
             target_v = next((v for v in export_versions if int(v.get("version", -1)) == int(req.rollback_version)), None)
             if target_v is None or not Path(str(target_v.get("path") or "")).is_file():
                 raise HTTPException(status_code=404, detail=f"未找到可回退的导出版本 v{req.rollback_version}")
+            artifacts["export_versions"] = export_versions
             artifacts["active_export_path"] = target_v["path"]
             updated = repo.update_v3_cover(
                 cover_id,
@@ -524,7 +537,6 @@ def register_v3_routes(
             assert updated is not None
             return {"ok": True, "export": target_v, "cover": _attach_cover_view_fields(repo, updated)}
 
-        direct_a = str(artifacts.get("direct_vocal_a") or "")
         if not direct_a or not Path(direct_a).is_file():
             raise HTTPException(status_code=400, detail="基础直出 A 尚未生成，无法导出")
 

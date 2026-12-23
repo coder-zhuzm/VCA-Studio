@@ -96,6 +96,16 @@ def dispatch_pipeline(spec: JobSpec, emit: ProgressCallback) -> dict[str, Any]:
 
         return run_auto_mix_pipeline(payload, progress_cb=emit)
 
+    if jtype == "v3_diagnose":
+        from .pipelines.phrase_diagnostics import run_v3_diagnose_pipeline
+
+        return run_v3_diagnose_pipeline(payload, progress_cb=emit)
+
+    if jtype == "v3_local_refine":
+        from .pipelines.auto_refine import run_v3_local_refine_pipeline
+
+        return run_v3_local_refine_pipeline(payload, progress_cb=emit)
+
     raise ValueError(f"Unknown worker job_type: {jtype}")
 
 
