@@ -863,6 +863,7 @@ def run_transcribe_score_pipeline(
         "transpose_inst_semitones": 0,
         "f0_reference": {
             "hop_sec": HOP_SEC,
+            "start_offset_sec": 0.0,
             "hz": [round(float(x), 2) for x in f0_hz.tolist()],
         },
         "phrases": phrases,

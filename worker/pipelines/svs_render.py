@@ -847,11 +847,70 @@ def _extract_phrase_f0_slice(score: dict[str, Any], start_sec: float, end_sec: f
     return [float(x) for x in hz[i0:i1]]
 
 
+def _synthesize_phrase_f0_guide_vocal(
+    phrase: dict[str, Any],
+    f0_reference: dict[str, Any],
+    *,
+    sr: int = TARGET_SR,
+    transpose_semitones: int = 0,
+) -> tuple[np.ndarray, str]:
+    """Deterministic F0-driven harmonic guide synthesizer for offline unit tests (respects unvoiced=0)."""
+    from worker.pipelines.soulx_bridge import resample_f0_to_timeline
+
+    p_start = float(phrase.get("start") or 0.0)
+    p_end = float(phrase.get("end") or (p_start + 1.0))
+    dur = max(0.1, p_end - p_start)
+    src_hop = float(f0_reference.get("hop_sec") or 0.01)
+    src_offset = float(f0_reference.get("start_offset_sec") or 0.0)
+    hop_sec = 0.02
+    f0_20ms = resample_f0_to_timeline(
+        f0_reference.get("hz") or [],
+        src_hop_sec=src_hop,
+        phrase_start_sec=p_start,
+        phrase_end_sec=p_end,
+        target_hop_sec=hop_sec,
+        src_start_offset_sec=src_offset,
+        semitone_shift=float(transpose_semitones),
+    )
+    n_samples = int(round(dur * sr))
+    out = np.zeros(n_samples, dtype=np.float32)
+    if f0_20ms.size == 0 or not np.any(f0_20ms > 0.0):
+        return out, "f0_harmonic_guide_fallback"
+
+    frame_samples = max(1, int(round(hop_sec * sr)))
+    phase = 0.0
+    for fi, hz in enumerate(f0_20ms.tolist()):
+        s0 = fi * frame_samples
+        s1 = min(n_samples, s0 + frame_samples)
+        if s1 <= s0:
+            break
+        if hz <= 0.0:
+            continue
+        seg_n = s1 - s0
+        inst_phase = phase + 2.0 * np.pi * hz * np.arange(1, seg_n + 1, dtype=np.float64) / sr
+        phase = float(inst_phase[-1] % (2.0 * np.pi))
+        sig = (
+            0.55 * np.sin(inst_phase)
+            + 0.25 * np.sin(2.0 * inst_phase)
+            + 0.12 * np.sin(3.0 * inst_phase)
+        ).astype(np.float32)
+        out[s0:s1] = 0.35 * sig
+    return out, "f0_harmonic_guide_fallback"
+
+
+def _has_valid_phrase_f0(score: dict[str, Any], start_sec: float, end_sec: float) -> bool:
+    f0_slice = _extract_phrase_f0_slice(score, start_sec, end_sec)
+    if not f0_slice:
+        return False
+    arr = np.asarray(f0_slice, dtype=np.float64)
+    return bool(np.any(np.isfinite(arr) & (arr > 40.0)))
+
+
 def run_svs_render_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Incrementally render dirty/uncached phrases via SoulX-Singer + RVC 48k, then stitch."""
+    """Incrementally render dirty/uncached phrases via SoulX-Singer (score/melody) + RVC 48k, then stitch."""
     score = copy.deepcopy(payload.get("score") or {})
     phrases = score.get("phrases") or []
     if not phrases:
@@ -867,6 +926,7 @@ def run_svs_render_pipeline(
     payload_actions = payload.get("phrase_actions") if isinstance(payload.get("phrase_actions"), dict) else None
     force_resing = bool(payload.get("force_resing", False))
     candidate_only = bool(payload.get("candidate_only", False))
+    fallback_to_keep_direct = bool(payload.get("fallback_to_keep_direct_on_error", False))
 
     model_id = str(payload.get("model_id") or "default")
     model_version = str(payload.get("model_version") or "")
@@ -886,6 +946,7 @@ def run_svs_render_pipeline(
     backends_used: set[str] = set()
     clips_for_stitch: list[tuple[float, float, Path]] = []
     candidate_manifest: dict[str, dict[str, Any]] = {}
+    skipped_reasons: dict[str, str] = {}
 
     reference_vocal_raw = str(payload.get("reference_vocal_path") or "").strip()
     ref_audio: np.ndarray | None = None
@@ -927,11 +988,16 @@ def run_svs_render_pipeline(
             force_resing=force_resing and selected,
             has_reference=(ref_audio is not None),
         )
-        if selected and action == "resing_f0":
-            raise NotImplementedError(
-                f"乐句 {pid} 请求了 resing_f0 (SoulX melody F0) 模式，但该推理分支尚未接通（待 M1-01/M1-02 完成后启用），"
-                "拒绝伪造为 score 模式。"
-            )
+        p_start = float(phrase.get("start") or 0.0)
+        p_end = float(phrase.get("end") or (p_start + 1.0))
+
+        if selected and action == "resing_f0" and not _has_valid_phrase_f0(score, p_start, p_end):
+            reason = f"乐句 {pid} 缺少有效 F0 音高曲线（区间 {p_start:.2f}s–{p_end:.2f}s），无法执行 resing_f0 (melody) 推理"
+            if fallback_to_keep_direct and ref_audio is not None:
+                skipped_reasons[pid] = reason
+                action = "keep_direct"
+            else:
+                raise ValueError(reason)
 
         phrase_override_params = phrase.get("rvc_params_override") if isinstance(phrase.get("rvc_params_override"), dict) else {}
         eff_params = {
@@ -942,8 +1008,6 @@ def run_svs_render_pipeline(
 
         use_orig_hybrid = (ref_audio is not None) and (action in _DIRECT_ACTIONS)
         source_mode = "orig_lead_dry" if use_orig_hybrid else action
-        p_start = float(phrase.get("start") or 0.0)
-        p_end = float(phrase.get("end") or (p_start + 1.0))
         f0_slice = _extract_phrase_f0_slice(score, p_start, p_end) if action == "resing_f0" else None
 
         sha = compute_phrase_cache_key(
@@ -1031,6 +1095,12 @@ def run_svs_render_pipeline(
             if progress_cb:
                 progress_cb("svs_guide", 5.0, f"准备合成 {len(svs_render_items)} 句重唱导唱...", "info")
 
+            control_modes = {
+                idx: ("melody" if action == "resing_f0" else "score")
+                for idx, _, _, action, _, _ in svs_render_items
+            }
+            f0_ref = score.get("f0_reference") if isinstance(score.get("f0_reference"), dict) else None
+
             soulx_results: dict[int, tuple[np.ndarray, int]] | None = None
             if _has_soulx_backend(models_cache_dir):
                 from worker.pipelines.soulx_bridge import run_soulx_batch_subprocess
@@ -1044,20 +1114,35 @@ def run_svs_render_pipeline(
                         target_sr=TARGET_SR,
                         progress_cb=progress_cb,
                         return_shifts=True,
+                        control_modes=control_modes,
+                        f0_reference=f0_ref,
                     )
                 except Exception as exc:
                     if not _allow_test_fallback():
-                        raise RuntimeError(f"SoulX-Singer 歌声合成失败: {exc}") from exc
-                    soulx_results = None
+                        if fallback_to_keep_direct and ref_audio is not None:
+                            for idx, phrase, cache_wav, action, sha, eff_params in svs_render_items:
+                                pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                                skipped_reasons[pid] = f"SoulX-Singer 合成失败，保留 A 版: {exc}"
+                            soulx_results = {}
+                        else:
+                            raise RuntimeError(f"SoulX-Singer 歌声合成失败: {exc}") from exc
+                    else:
+                        soulx_results = None
             elif not _allow_test_fallback():
-                raise FileNotFoundError(
-                    "未检测到 SoulX-Singer 外置代码或权重，请先运行 scripts/setup_soulx_singer.ps1 完成部署。"
-                )
+                err_msg = "未检测到 SoulX-Singer 外置代码或权重，请先运行 scripts/setup_soulx_singer.ps1 完成部署。"
+                if fallback_to_keep_direct and ref_audio is not None:
+                    for idx, phrase, _, _, _, _ in svs_render_items:
+                        pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                        skipped_reasons[pid] = err_msg
+                    soulx_results = {}
+                else:
+                    raise FileNotFoundError(err_msg)
 
             missing_items = [
                 (idx, phrase, cache_wav)
                 for idx, phrase, cache_wav, _, _, _ in svs_render_items
                 if not (soulx_results and idx in soulx_results)
+                and str(phrase.get("id") or f"phr_{idx + 1:03d}") not in skipped_reasons
             ]
             if missing_items and not _allow_test_fallback():
                 raise RuntimeError(f"SoulX-Singer 未能合成全部目标乐句（缺失 {len(missing_items)} 句）。")
@@ -1075,12 +1160,22 @@ def run_svs_render_pipeline(
                     char_wavs = _batch_synthesize_mandarin_char_wavs(all_chars, Path(batch_td))
 
                 for k_item, (idx, phrase, cache_wav, action, sha, eff_params) in enumerate(svs_render_items):
+                    pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                    if pid in skipped_reasons:
+                        continue
                     guide_wav: np.ndarray | None = None
                     backend = ""
                     if soulx_results and idx in soulx_results:
                         guide_wav, oct_shift = soulx_results[idx]
                         phrase_octave_shifts[idx] = oct_shift
-                        backend = "soulx_singer"
+                        backend = "soulx_singer_melody" if action == "resing_f0" else "soulx_singer"
+                    elif action == "resing_f0" and f0_ref is not None:
+                        guide_wav, backend = _synthesize_phrase_f0_guide_vocal(
+                            phrase,
+                            f0_ref,
+                            sr=TARGET_SR,
+                            transpose_semitones=transpose_vocal,
+                        )
                     elif char_wavs:
                         notes = phrase.get("notes") or []
                         p_start = float(phrase.get("start") or 0.0)
@@ -1109,7 +1204,7 @@ def run_svs_render_pipeline(
 
                     backends_used.add(backend)
                     pending_items.append((idx, phrase, cache_wav, guide_wav, action, sha, backend, eff_params))
-                    if progress_cb and backend != "soulx_singer":
+                    if progress_cb and not backend.startswith("soulx_singer"):
                         pct = 6.0 + 17.0 * ((k_item + 1) / len(svs_render_items))
                         progress_cb(
                             "svs_guide",
@@ -1299,6 +1394,7 @@ def run_svs_render_pipeline(
         "is_partial_preview": is_partial_preview,
         "candidate_only": candidate_only,
         "candidate_manifest": candidate_manifest,
+        "skipped_reasons": skipped_reasons,
         "score": score,
         "rendered_phrases": rendered_count,
         "cache_hits": cache_hits,
