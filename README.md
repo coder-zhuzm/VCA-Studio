@@ -1,72 +1,99 @@
-# VCA-Studio V2
+# VCA-Studio V3
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-一站式 **AI 翻唱、字幕式改词、音高精修与 48kHz 声学模型训练** 桌面工作台。  
-面向追求高质量成品的人声翻唱制作，采用 **「本地轻量控制面 (`app/`) + 跨端重算力执行面 (`worker/`)」** 进程级解耦架构，兼顾 `8GB` 消费级显卡安全运行与云端高性能算力调度。
+一站式 **本地 AI 翻唱、自动精修、字幕式改词与 48kHz 声学模型训练** 桌面工作台。  
+**选模型，拖入干声或整曲，一键入队**——先交付完整 RVC 直接换声干声 **A**，再仅为检出异常的乐句生成局部精修候选 **B**，在同一个时间点无跳转 A/B 对比并按版本导出。
 
-![VCA-Studio AI 翻唱与改词工作台](docs/images/workbench.png)
+首版面向 **Windows 单卡 `8 GB` 显存** 本地离线闭环（模型备齐后完全断网运行，不依赖 ACE Studio 订阅），采用 **「本地轻量控制面 (`app/`) + 隔离重算力执行面 (`worker/`)」** 进程级解耦架构，同时 **100% 向下兼容并保留 V2 改词工作台、模型库与 48kHz 训练中心**。
 
 ---
 
-## 核心能力
+## 界面总览（V3 三页主流程）
 
-### 1. 四步翻唱与改词闭环工作台
-- **双模式素材接入**：支持整曲上传自动执行 **三段串行分离**（BS-Roformer 主伴奏分离 → Mel-Band Karaoke 去和声 → Mel-Band DeReverb 去混响）；也支持直接导入手头已有干声 / 伴奏或 **ACE Studio 修完干声**，跳过分离直奔换声或混音。
-- **方案 A · 原词快速换声**：内置 `RVC v2 (48kHz)` + `FAISS` 768 维检索与清辅音气声保护（`protect`），完整保留原唱呼吸、转音与情感动态。
-- **方案 B · 免乐理改词改音高**：
-  - 支持搜歌拉取 LRC 时间轴对词、或 `faster-whisper large-v3-turbo` 带时间轴自动识词，配合外置 **`openvpi/SOME`** 扒谱 + **`qiuqiao/SOFA`** 音节级强制对齐与调式识别；
-  - 像改字幕一样在分句输入框内 **任意增减字**，自动完成连音延展（`-`）与长音符切分、同步歌唱多音字词典注音及倒字提示；
-  - 默认开启 **Scale Lock（调内防跑调吸附）** 的汉字音高条编辑器（支持 600ms 防抖自动保存），叠加原唱 RMVPE 曲线作为参考；
-  - **局部改词「原唱混合保真」渲染**：未改词且未改音高的乐句直接切取原唱 `lead_dry` 送入 `RVC v2 (48k)` 保留 100% 真人表现力，仅改词/改音高乐句调用 **`SoulX-Singer`（Score-conditioned MIDI 模式）** 合成导唱再过 `RVC v2 (48k)`，并支持单句 SHA1 增量缓存与原唱 A/B 对比试听（单句试听绝不覆盖整曲主唱轨）。
-- **ACE Studio 双向互通桥**：支持单独导出 UTF-8 中文歌词 `.mid` 或一键打包导出 **`.mid + 变调伴奏 .wav`（`.zip`）**，导回 `.mid` 自动防二次叠加移调；也支持将 ACE Studio 渲染的干声 `.wav` 拖回工作台秒过 `48k RVC + 棚级母带`。
+> 注：界面设计稿中的歌名与进度数值仅作示意；实际队列阶段严格按「素材准备 → 基础换声 → 逐句检查 → 局部修复 → 结果整理」顺序执行。
 
-### 2. 全链路音频处理流程
+### 1. 新建翻唱（首页只保留一个主操作）
+选模型、拖入或批量添加干声/整曲（自动识别输入类型并允许一键修正）、可选绑定伴奏与歌词、开启或关闭「自动精修」，点击 **加入队列** 即可继续投下一首；高级参数按模型自动记忆并支持另存预设。
+
+![VCA-Studio V3 新建翻唱](docs/images/v3_create.png)
+
+### 2. 任务队列（一首歌只占一条任务）
+持久化 FIFO 单卡串行队列：单卡一次只驻留一个重模型；基础干声 **A** 写入完成即可抢先试听，后台继续生成问题句精修候选 **B**，待试听任务不占 GPU、不阻塞下一首；支持单任务取消、异常中断重启续跑与分轨歧义手工恢复。
+
+![VCA-Studio V3 任务队列](docs/images/v3_queue.png)
+
+### 3. 精修台（只听需要判断的几秒）
+左侧按优先级列出标红乐句（时间、歌词、可解释疑因），顶部 WaveSurfer 峰值波形直观高亮异常区；双 `<audio>` 同步时钟实现同时间点 **A/B 无缝切换**（不跳回句首、不触发重新推理、默认循环本句 `±0.5s` 上下文），支持 `Space` / `A` / `B` / `Enter` / `Ctrl+Z` 快捷键、原词强制重做、多版本导出与随时回退原始直出 **A**。
+
+![VCA-Studio V3 精修台 A/B 乐句对比](docs/images/v3_review.png)
+
+---
+
+## 核心架构与音频链路
 
 ```mermaid
 flowchart LR
-  A["原曲 / 干声与伴奏导入"] --> B{"模式选择"}
-  B -->|整曲输入| C["三段高保真分离<br/>BS-Roformer → Karaoke → DeReverb"]
-  B -->|已有干声 / ACE干声| D["直接进入工作流"]
+  A["拖入干声 / 整曲<br/>(可选伴奏与歌词)"] --> B{"1. 素材准备<br/>自动识别输入类型"}
+  B -->|整曲输入| C["三段串行分离<br/>BS-Roformer → Karaoke → DeReverb<br/>(严格标签识别 / 歧义暂停可手工选轨)"]
+  B -->|已有干声| D["跳过分离<br/>沿用原干声"]
   C --> D
 
-  D --> E["方案 A：原词直换<br/>RVC v2 48k + FAISS"]
-  D --> F["方案 B：扒谱与改词<br/>LRC / ASR 对齐 + 自动排音 + Scale Lock"]
-  F -->|内置歌声合成| G["SoulX-Singer (Score MIDI)<br/>2.82GB FP16 旁路推理"]
-  F -->|外部精修互通| H["导出 UTF-8 .mid ↔ ACE Studio"]
-  G --> I["RVC v2 48k 音色锁定"]
-  H --> I
-
-  E --> J["Step 4 棚级自动混音与母带<br/>Rubberband 移调 · Pedalboard 效果链 · Pyloudnorm (-10.5/-14 LUFS)"]
-  I --> J
+  D --> E["2. 基础换声 (版本 A)<br/>RVC v2 48k + FAISS + Protect<br/>写盘即刻可播放 · 永久只读保护"]
+  E -->|关闭自动精修| J["5. 结果整理与导出<br/>版本化 WAV · 始终可回退 v1"]
+  E -->|开启自动精修| F["3. 逐句检查<br/>RMVPE F0 + 乐句切分<br/>5 类可解释异常检测 + 误报护栏"]
+  F -->|全曲正常 / 缺 SoulX| J
+  F -->|检出问题句| G["4. 局部修复 (候选 B)<br/>SoulX-Singer (control=melody F0)<br/>单次转调记账 → RVC 48k → 质检门控"]
+  G --> H["A/B 精修台<br/>同点切换 · 逐句定稿 · 交叉淡化拼接"]
+  H --> J
 ```
 
-### 3. 歌手声学模型库与 48kHz 训练中心
-- **一键导入现成模型**：直接上传外部 `.pth` 权重与 `.index` 索引即可投入使用。
-- **干声 80/20 黄金配比体检**：支持按「低/中/高音歌曲 + 普通话朗读」分档上传，自动检测湿声串音并抢救、统一 `48kHz -18 LUFS` 归一化、`Silero-VAD` 留白切片，并将朗读占比默认锁定在 `20%` 上限，同时生成 `RMVPE` 歌手音域档案（`model_profile.json`）供自动智能定调。
-- **自包含 RVC v2 训练内核**：集成 `48k/40k` 数据预处理、`RMVPE` 音高提取、`768` 维 ContentVec 特征、FAISS 索引自动构建及验证集过拟合监控。
+---
 
-![歌手模型库与 48k 训练中心](docs/images/train.png)
+## V3 核心能力亮点
 
-### 4. 棚级自动化混音与母带
-- **无损伴奏移调**：通过 `ffmpeg librubberband` / `pyrubberband` 对伴奏与和声轨同步进行保共振峰移调。
-- **人声效果器链**：基于 `pedalboard` 构建 90Hz 高通、去齿音、260Hz 低中频去浑浊、10kHz 空气感提亮、双级压缩与板式混响，支持无伴奏时的纯人声棚级精修母带。
-- **智能母带总线**：同/跨性别和声智能混回，`pyloudnorm` 标准化至 `-10.5 LUFS`（热歌/短视频）或 `-14.0 LUFS`（流媒体标准）并配合 `-1.0 dBFS` 真峰值限制器防削波。
+### 1. 严格分轨防误选与可恢复机制（M0-01）
+- 剥离输入文件名与模型名后缀后，再基于分隔符输出元数据与标准音轨标签解析（绝不按列表下标硬猜）。
+- 当分离器产物存在歧义或空轨时，抛出结构化 `StemSelectionError` 并将任务暂停为 **`需要选择音轨`**，在队列中手工指定映射并可按模型持久化记住，恢复后无需重跑前置步骤。
 
-### 5. 跨端算力调度与显存守卫
+### 2. SoulX-Singer F0 旋律局部精修（M1-01 / M1-02）
+- 在原有 V2 `control="score"`（改词 MIDI 驱动）基础上，新增 V3 **`control="melody"`**（原词 F0 旋律曲线驱动）：
+  - 直接读取 `SoulX-Singer` 的 `config.yaml` 音频帧率，按时间轴在浊音区间内做对数 Hz 重采样并严格对齐帧数，保留原唱滑音与气韵。
+  - **单次转调记账**：将音区偏置与目标移调合并为单次移调（SoulX 侧 `k+o`，RVC 侧反向 `-o`），杜绝二次叠加移调。
+- 显式乐句动作（`auto` / `keep_direct` / `clean_local` / `rvc_retry` / `resing_midi` / `resing_f0`）与 `dirty` 状态彻底解耦；支持**唱词和音高都不变时**仍对指定乐句强制生成候选 B，且绑定源音频、`.pth`、`.index` 内容摘要缓存，绝不污染母带 A。
 
-| 运行端 | 典型硬件 | 调度方式 | 显存策略 |
-| :--- | :--- | :--- | :--- |
-| **本地 Windows 生产机** | `RTX 2060 SUPER 8GB` | 本地子进程直跑（`--desktop` / `--browser`） | 严格单模型驻留 + `VRAMGuard` 退出即释放（实测峰值 `<5.5GB`，`SoulX-Singer FP16` 峰值 `2.82GB`） |
-| **macOS 开发机** | Apple Silicon / CPU | 本地控制面 + 轻量单句调试 | MPS / CPU 兼容回退 |
-| **Google Colab** | `NVIDIA L4 24GB` | 官方 Google Drive 投递箱（无内网穿透） | 大 Batch 高速训练与长曲推理 |
-| **AutoDL 云端弹性卡** | `RTX 4090 24GB` | SSH 隧道 + SFTP 同步 + 队列清空自动关机 | 云端常驻 Worker 服务 |
+### 3. 可解释乐句诊断与保守自动精修（M3-01 / M3-02）
+- 面向五类真实翻唱瑕疵提供可解释标签：**和声残留 (`harmony_bleed`)、八度跳变 (`octave_jump`)、换声发糊 (`rvc_mumble`)、原干声含糊 (`source_mumble`)、句间杂音 (`inter_phrase_noise`)**；内置**自然颤音 / 气声起音 / 快唱密集音节**三类误报护栏，不展示无根据的“相似度分数”。
+- 仅对标红乐句生成至多 1 个候选 **B** 并经过静音/削波/越界质检门控；当本地未部署 `SoulX-Singer` 时，任务平滑降级为 `completed_direct_only` 并交付完整直接换声 **A**，绝不静默退回低质机械合成。
+
+### 4. 三层离线能力矩阵与零隐式联网（M4-01）
+离线模式（设置页开关或环境变量 `VCA_OFFLINE_MODE=1`）启用后，系统在控制面与执行面双重拦截联网行为（禁止在线搜词 `/api/lyrics/*`、禁止云端算力调度、导出 `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` 并拦截分离器与 Whisper 隐式下载），并将本地模型就绪度清晰划分为三层：
+
+| 能力层级 | 所需本地权重 | 缺失时表现 |
+| :--- | :--- | :--- |
+| **1. 干声直换 (`direct_rvc`)** | `rmvpe/rmvpe.pt` + `contentvec/pytorch_model.bin` + 歌手 `.pth` | 提示缺失项路径，不尝试联网下载 |
+| **2. 整曲分离 (`full_song_separation`)** | `BS-Roformer` + `Mel-Band Karaoke` + `Mel-Band DeReverb` | 仍可直接拖入干声完成翻唱 |
+| **3. 自动精修 (`auto_refine`)** | `SoulX-Singer/model.pt`（可选 `Whisper` / `SOME` / `SOFA`） | 自动降级交付完整直出版本 **A** |
+
+### 5. 完整保留 V2 专业工作台与 48kHz 训练中心
+顶部导航栏可随时无缝切换至完整保留的 V2 页面，且 V3 数据库表（`v3_covers` / `v3_model_presets` / `v3_stem_mappings`）与工程输出目录（`projects/<id>/v3/`）均为**纯增量设计**，100% 兼容并保护旧 V2 工程与歌手模型：
+- **V2 改词与混音工作台 (`/workbench`)**：字幕式任意增减字排音、Scale Lock 汉字音高编辑、ACE Studio UTF-8 `.mid` 双向互通、Rubberband 无损移调 + Pedalboard 棚级人声链 + Pyloudnorm（`-10.5 / -14.0 LUFS`）自动母带。
+- **V2 模型库与 48kHz 训练中心 (`/train`)**：外部 `.pth` / `.index` 一键导入、低/中/高音歌曲 + 朗读 `80/20` 黄金配比质检、Silero-VAD 切片、歌手音域建档与自包含 RVC v2 训练。
+
+<details>
+<summary>展开查看 V2 专业改词工作台与 48kHz 训练中心界面</summary>
+
+![V2 AI 翻唱与改词工作台](docs/images/workbench.png)
+
+![V2 歌手模型库与 48kHz 训练中心](docs/images/train.png)
+
+</details>
 
 ---
 
 ## 快速开始
 
-### Windows (`RTX 2060S 8GB`)
+### Windows (`RTX 2060 SUPER 8GB` 本地主力环境)
 ```powershell
 # 1. 初始化 Python 虚拟环境、PyTorch CUDA 依赖（含 pywebview / silero-vad）与前端构建
 .\scripts\setup_win_2060s.ps1
@@ -75,21 +102,38 @@ flowchart LR
 .\scripts\setup_soulx_singer.ps1
 .\scripts\setup_some_sofa.ps1
 
-# 3. 启动桌面端工作台（默认 pywebview 窗口，加 --browser 切浏览器访问）
+# 3. 检查本地离线资源三层就绪度与许可声明（零联网）
+.\.venv\Scripts\python.exe scripts\import_offline_bundle.py --check --cache-dir D:\VCA_External\models_cache
+
+# 4. 启动桌面端工作台（默认打开 V3 首页，加 --browser 切浏览器访问）
 .\scripts\run_win_2060s.ps1
 ```
-启动后访问 `http://127.0.0.1:17860`（Windows 默认数据与模型权重统一存储于 `D:\VCA_External\{vca_data,models_cache}`，避免占用 C 盘空间）。
+启动后默认访问 `http://127.0.0.1:17860`（Windows 下运行数据与模型权重统一收口于 `D:\VCA_External\{vca_data,models_cache}`，避免占用 C 盘）。
 
-### macOS
+### macOS（开发 / 轻量调试）
 ```bash
 chmod +x scripts/setup_macos.sh scripts/run_macos.sh
 ./scripts/setup_macos.sh
 ./scripts/run_macos.sh
 ```
 
-### 云端算力接入
-- **Google Colab (`L4`)**：打开 `notebooks/VCA_Colab_Worker.ipynb` 挂载 Google Drive 监听投递箱，在本地「算力节点配置」中指向对应同步目录即可。
-- **AutoDL (`4090`)**：在实例运行 `python -m worker.cli serve --host 127.0.0.1 --port 18860`，在本地配置 SSH 节点参数。
+### 离线资源包导入与三路等响盲听评测
+```bash
+# 从本地 ZIP 或解压目录安全导入离线模型权重（防路径穿越）
+python scripts/import_offline_bundle.py --bundle path/to/vca_offline_pack.zip --cache-dir D:\VCA_External\models_cache
+
+# M1-03：生成 Direct / SoulX-F0 / SoulX-MIDI (-16 LUFS 等响) 随机盲听包与评测报告模板
+python scripts/eval_m1_three_way.py --help
+```
+
+### 自动化验证
+```bash
+# 后端全量单元测试（含 Red Line #10、M0~M4 队列/离线/V2 兼容回归）
+pytest -q tests/
+
+# 前端 TypeScript 类型检查 + Vite 生产构建
+npm --prefix web run build
+```
 
 ---
 
@@ -97,34 +141,41 @@ chmod +x scripts/setup_macos.sh scripts/run_macos.sh
 
 ```text
 VCA-Studio/
-├─ app/           # 本地轻量控制面 (FastAPI + SQLite WAL + Range 音频流 + 三端调度器)
-├─ worker/        # 重算力执行包 (三段分离 / 80-20质检 / RVC v2 48k / SoulX-Singer桥接 / 自动混音)
-├─ web/           # React + TypeScript + Ant Design 深色 DAW 工作台
-├─ scripts/       # Windows / macOS 初始化与一键启动脚本
-├─ notebooks/     # Google Colab L4 投递箱笔记本
-├─ tests/         # 端到端自动化测试套件
-└─ docs/          # 架构设计、当前进度与后续规划文档
+├─ app/                             # 本地轻量控制面（严禁 import worker）
+│  ├─ server.py                     # FastAPI 主入口、V2 API、离线模式守卫
+│  ├─ v3_routes.py                  # V3 REST & WebSocket API（队列 / 精修 / 预设 / 离线体检）
+│  ├─ db/                           # SQLite WAL Schema（V2 + V3 增量表）与仓储
+│  ├─ services/                     # V3 持久化队列编排、PCM 拼接、离线清单、V2 排音/MIDI
+│  └─ dispatchers/                  # 本地子进程调度器（含实验性 Colab / AutoDL 预留）
+├─ worker/                          # 隔离重算力执行面（python -m worker.cli run --job job.json）
+│  ├─ cli.py                        # 统一 Worker CLI（含离线环境变量注入与 VRAMGuard）
+│  └─ pipelines/                    # 三段分离 / RVC 48k / SoulX F0+MIDI 桥接 / 乐句诊断 / 局部精修 / 自动混音
+├─ web/                             # React 19 + TypeScript（V3 Tailwind 4/Radix/Motion + V2 AntD 6 隔离共存）
+│  └─ src/v3/                       # V3 首页、队列、A/B 精修台、F0 Canvas、Zustand Store
+├─ scripts/                         # 环境初始化、外置引擎部署、离线包导入与 M1 三路盲听脚本
+├─ tests/                           # 全链路自动化测试套件（M0~M4 + V2 回归）
+└─ docs/                            # 架构、部署与历史规划文档
+   ├─ VCA_V3_ARCHITECTURE.md        # V3 架构规格、API 契约、离线矩阵与 8GB 实机验收手册
+   ├─ SOULX_SINGER_INTEGRATION.md   # SoulX-Singer 双模式（F0 旋律 / MIDI 改词）部署与对接指南
+   └─ VCA_V2_PLAN.md                # V2 阶段历史架构与定稿记录（归档参考）
 ```
 
-- **最终定稿架构、现状台账与演进规划**：[docs/VCA_V2_PLAN.md](docs/VCA_V2_PLAN.md)
-- **SoulX-Singer 外置部署与对接指南**：[docs/SOULX_SINGER_INTEGRATION.md](docs/SOULX_SINGER_INTEGRATION.md)
-
-### 自动化验证
-```bash
-.venv/Scripts/python -m pytest -v tests/
-npm --prefix web run build
-```
+- **V3 架构规格、API 契约与 8 GB 实机验收手册**：[docs/VCA_V3_ARCHITECTURE.md](docs/VCA_V3_ARCHITECTURE.md)
+- **SoulX-Singer 双模式（F0 / MIDI）外置部署与对接指南**：[docs/SOULX_SINGER_INTEGRATION.md](docs/SOULX_SINGER_INTEGRATION.md)
+- **V2 历史架构与定稿记录**：[docs/VCA_V2_PLAN.md](docs/VCA_V2_PLAN.md)
 
 ---
 
 ## 开源协议与第三方依赖声明
 
-本项目自身代码基于 [MIT License](LICENSE) 开源。以下第三方组件与外置预训练权重遵循各自上游协议（不随本仓库分发权重文件）：
+本项目自身代码基于 [MIT License](LICENSE) 开源。以下第三方组件与外置预训练权重遵循各自上游协议（不随本仓库分发模型权重文件）：
 
-- **pedalboard**（Spotify）：`GPL-3.0`（用于棚级人声效果链）
-- **SoulX-Singer**（Soul-AILab）：`Apache-2.0`（外置歌声合成引擎）
-- **openvpi/SOME**：`CC BY-NC-SA 4.0`（外置歌声转 MIDI 扒谱模型）
-- **qiuqiao/SOFA**：`MIT`（外置歌声强制对齐引擎）
-- **faster-whisper / Silero-VAD / RVC v2 / audio-separator**：`MIT`
+| 组件 / 权重 | 协议 | 商用合规提示 | 用途 |
+| :--- | :--- | :--- | :--- |
+| **SoulX-Singer**（Soul-AILab） | `Apache-2.0` | 允许（遵守协议条款） | V3 F0 局部精修 & V2 改词导唱 |
+| **RVC v2 / RMVPE / ContentVec / audio-separator** | `MIT` | 允许 | 48kHz 声学换声与三段人声分离 |
+| **faster-whisper / Silero-VAD / qiuqiao/SOFA** | `MIT` | 允许 | 可选离线识词、VAD 切片与强制对齐 |
+| **pedalboard**（Spotify） | `GPL-3.0` | 注意 GPL 传染条款 | V2 棚级人声效果链 |
+| **openvpi/SOME**（预训练权重） | **`CC BY-NC-SA 4.0`** | **仅限非商业用途（NC）** | 可选歌声转 MIDI 扒谱（缺失时自动回退 RMVPE 颤音平滑切分） |
 
-> **注**：Google Colab 与 AutoDL 云端算力节点目前为远期实验性预留能力，当前开发重心与完整验证均面向本机 Windows `RTX 2060 SUPER 8GB` 本地闭环。
+> **实机验收状态说明**：当前仓库已完成 V3 M0 ~ M4-01 全部代码、单元测试（67 passed，含真实子进程调度与 P0/P1 审计回归）与前端生产构建；Windows `RTX 2060 SUPER 8GB` 真实权重显存峰值测试、物理断网整曲回归与三路等响人工盲听（M1-03 / M4-02）按 [docs/VCA_V3_ARCHITECTURE.md](docs/VCA_V3_ARCHITECTURE.md) 验收清单执行。
