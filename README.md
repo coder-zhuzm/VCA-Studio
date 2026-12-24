@@ -178,4 +178,4 @@ VCA-Studio/
 | **pedalboard**（Spotify） | `GPL-3.0` | 注意 GPL 传染条款 | V2 棚级人声效果链 |
 | **openvpi/SOME**（预训练权重） | **`CC BY-NC-SA 4.0`** | **仅限非商业用途（NC）** | 可选歌声转 MIDI 扒谱（缺失时自动回退 RMVPE 颤音平滑切分） |
 
-> **实机验收状态说明**：当前仓库已完成 V3 M0 ~ M4-01 全部代码、单元测试（72 passed，含真实子进程调度与两轮 P0/P1/P2 审计回归）与前端生产构建；Windows `RTX 2060 SUPER 8GB` 真实权重显存峰值测试、物理断网整曲回归与三路等响人工盲听（M1-03 / M4-02）按 [docs/VCA_V3_ARCHITECTURE.md](docs/VCA_V3_ARCHITECTURE.md) 验收清单执行。
+> **实机验收状态说明**：当前仓库已完成 V3 M0 ~ M4-01 全部代码、单元测试（76 passed，含真实子进程调度与三轮 P0/P1/P2 审计回归）与前端生产构建；Windows `RTX 2060 SUPER 8GB` 真实权重显存峰值测试、物理断网整曲回归与三路/四路等响人工盲听（M1-03 / M4-02）按 [docs/VCA_V3_ARCHITECTURE.md](docs/VCA_V3_ARCHITECTURE.md) 验收清单执行。

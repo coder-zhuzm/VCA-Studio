@@ -217,6 +217,19 @@ def _synthesize_with_rvc_v2_net(
     return synthesized.astype(np.float32), model_sr, peak_vram_gb
 
 
+def describe_rvc_backend(device: str, use_fp16: bool) -> dict[str, str]:
+    """Return canonical RVC v2 inference device, precision, and backend identifier."""
+    dev_str = str(device or "cpu").strip().lower()
+    is_cuda = dev_str.startswith("cuda")
+    precision = "fp16" if (is_cuda and bool(use_fp16)) else "fp32"
+    dev_tag = "cuda" if is_cuda else ("mps" if dev_str.startswith("mps") else "cpu")
+    return {
+        "device": dev_str,
+        "precision": precision,
+        "backend": f"rvc_v2_nsf_hifigan_{dev_tag}_{precision}",
+    }
+
+
 def run_rvc_infer_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
@@ -313,6 +326,7 @@ def run_rvc_infer_pipeline(
     feats_100 = _apply_protect_blend(orig_feats_100, blended_feats_100, f0, protect=protect)
     f0_100 = f0[: len(feats_100)]
 
+    rvc_meta = describe_rvc_backend(device, use_fp16)
     synth_backend = "pitch_shift_fallback"
     peak_vram_gb = 0.0
     synthesized: np.ndarray | None = None
@@ -358,14 +372,18 @@ def run_rvc_infer_pipeline(
 
     sf.write(str(output_path), synthesized, sr, subtype="PCM_16")
 
+    rvc_backend_detail = rvc_meta["backend"] if synth_backend == "rvc_v2_nsf_hifigan" else synth_backend
     if progress_cb:
         vram_note = f" | peak_vram={peak_vram_gb:.2f}GB" if peak_vram_gb > 0 else ""
-        progress_cb("rvc_done", 100.0, f"RVC v2 ({sr // 1000}k) 推理完成 [{synth_backend}]{vram_note}", "info")
+        progress_cb("rvc_done", 100.0, f"RVC v2 ({sr // 1000}k) 推理完成 [{rvc_backend_detail}]{vram_note}", "info")
 
     return {
         "output_path": str(output_path),
         "sample_rate": sr,
         "synth_backend": synth_backend,
+        "rvc_backend": rvc_backend_detail,
+        "rvc_device": rvc_meta["device"],
+        "rvc_precision": rvc_meta["precision"],
         "f0_backend": f0_backend,
         "feature_backend": feat_backend,
         "peak_vram_gb": round(peak_vram_gb, 3),

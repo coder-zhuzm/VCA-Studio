@@ -1,18 +1,21 @@
-"""M1-03 Local Three-Way Listening Evaluation Harness.
+"""M1-03 Local Three-Way / Four-Way Listening Evaluation Harness.
 
-Generates strictly LUFS-verified, randomized blind comparison WAVs for:
-  - direct     (RVC direct conversion on original lead_dry)
-  - f0_melody  (SoulX control="melody" + same RVC model/params)
-  - midi_score (SoulX control="score" + same RVC model/params)
-  - optional ace_ref (human/ACE reference control group)
+Generates strictly LUFS-verified & true-peak-bounded, randomized blind comparison WAVs for:
+  - A (`direct`):     Original lead_dry -> RVC v2 (48k)
+  - B (`f0_melody`):  SoulX-Singer Melody (control="melody", F0) -> RVC v2 (48k)
+  - C (`midi_score`): SoulX-Singer Score  (control="score", MIDI) -> RVC v2 (48k)
+  - D (`ace_ref`):    Optional external ACE refined + RVC reference control group
 
 Strict evaluation invariants:
-  1. Purges stale `raw/` and `blind/` WAVs BEFORE transcription so early failures never leave old blind audio.
-  2. Requires a valid RVC `.pth` checkpoint by default (`require_rvc=True`) and verifies `rvc_applied=True`
-     (recording actual SVS / RVC / F0 / ContentVec backends per variant).
-  3. Uses strict EBU R128 integrated LUFS matching via `pyloudnorm` (no silent RMS fallback), applies
-     peak-safe iterative soft-knee ceiling (-1.0 dBFS), and re-measures the written output WAV from disk
-     to verify `|actual_lufs - target_lufs| <= max_lufs_error_db`.
+  1. Purges stale `raw/` and `blind/` WAVs BEFORE validation/transcription so early failures never leave old blind audio.
+  2. When `--ace-ref` is explicitly provided, enforces full 4-way integrity (file exists, readable audio, duration
+     aligned to input clip, and passes strict LUFS + peak verification). Without `--ace-ref`, runs 3-way evaluation.
+  3. Formal mode (`require_rvc=True`, default) enforces exact real inference chains per route (forbidding synthetic
+     guide/test-fallback SVS or bypassed RVC backends) and records real RVC backend, device, precision, and peak VRAM.
+  4. Uses strict EBU R128 integrated LUFS matching via `pyloudnorm` (no silent RMS fallback), always enforces peak
+     limiting even when input already meets target LUFS, and re-measures the written PCM_16 file from disk to verify
+     BOTH `actual_lufs` within `target_lufs ± 0.5 dB` AND `peak_dbfs <= -1.0 dBFS`.
+  5. Uses fresh cryptographic randomness for blind shuffling by default; passing `--seed <int>` enables deterministic replay.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import copy
 import json
 import platform
 import random
+import secrets
 import subprocess
 import sys
 import time
@@ -38,6 +42,18 @@ if str(REPO_ROOT) not in sys.path:
 
 from worker.pipelines.svs_render import TARGET_SR, run_svs_render_pipeline
 from worker.pipelines.transcribe_score import run_transcribe_score_pipeline
+
+_ALLOWED_DIRECT_SVS_BACKENDS = {
+    "orig_lead_dry",
+    "orig_lead_dry_hybrid",
+    "orig_lead_dry_rvc_retry",
+    "orig_lead_dry_clean_local",
+}
+_FORBIDDEN_RVC_BACKENDS = {
+    "bypass_no_rvc",
+    "test_fallback_bypass",
+    "pitch_shift_fallback",
+}
 
 
 def _git_short_rev() -> str:
@@ -69,8 +85,8 @@ def _gpu_info() -> dict[str, Any]:
     return {"cuda": False, "name": "CPU", "total_vram_gb": 0.0}
 
 
-def _soft_peak_limit(samples: np.ndarray, *, knee: float = 0.85, ceiling: float = 0.89125) -> tuple[np.ndarray, bool]:
-    """Transparent soft-knee peak limiter (ceiling = -1.0 dBFS = 0.89125)."""
+def _soft_peak_limit(samples: np.ndarray, *, knee: float = 0.84, ceiling: float = 0.888) -> tuple[np.ndarray, bool]:
+    """Transparent soft-knee peak limiter guaranteed not to exceed `ceiling`."""
     abs_x = np.abs(samples)
     if float(np.max(abs_x) if abs_x.size else 0.0) <= ceiling:
         return samples.astype(np.float32), False
@@ -80,6 +96,7 @@ def _soft_peak_limit(samples: np.ndarray, *, knee: float = 0.85, ceiling: float 
     excess = (abs_x[over] - knee) / headroom
     limited_mag = knee + headroom * np.tanh(excess)
     out[over] = np.sign(out[over]) * np.minimum(ceiling, limited_mag)
+    np.clip(out, -ceiling, ceiling, out=out)
     return out.astype(np.float32), True
 
 
@@ -108,7 +125,10 @@ def loudness_match_wav(
     peak_ceiling_dbfs: float = -1.0,
     max_lufs_error_db: float = 0.5,
 ) -> dict[str, Any]:
-    """Match WAV integrated loudness to `target_lufs` via strict EBU R128 LUFS with disk read-back verification."""
+    """Match WAV integrated loudness to `target_lufs` via strict EBU R128 LUFS AND enforce `peak_dbfs <= peak_ceiling_dbfs`.
+
+    Reads back the written PCM_16 WAV from disk to verify BOTH loudness and peak ceiling.
+    """
     wav, sr = sf.read(str(in_path), dtype="float32")
     if wav.ndim > 1:
         mono = np.mean(wav, axis=1).astype(np.float32)
@@ -116,26 +136,40 @@ def loudness_match_wav(
         mono = wav.astype(np.float32)
 
     input_lufs = _measure_lufs_strict(mono, sr)
-    ceiling_lin = float(10.0 ** (peak_ceiling_dbfs / 20.0))
-    knee_lin = max(0.5, ceiling_lin * 0.95)
+    # Limit 0.03 dB below ceiling so PCM_16 quantization never pushes written peak above `peak_ceiling_dbfs`
+    limit_ceiling_lin = float(10.0 ** ((peak_ceiling_dbfs - 0.03) / 20.0))
+    knee_lin = max(0.5, limit_ceiling_lin * 0.94)
 
-    # Iterative gain + peak-safe soft-knee limiting so post-limiting integrated LUFS converges to target_lufs
     cur = mono.copy()
     total_gain_db = 0.0
     limiter_engaged = False
-    for _ in range(6):
+
+    # Iterative gain + peak-safe soft-knee limiting: NEVER exit early while peak still exceeds ceiling!
+    for _ in range(10):
         cur_lufs = _measure_lufs_strict(cur, sr)
         err = target_lufs - cur_lufs
-        if abs(err) <= 0.08:
+        cur_peak = float(np.max(np.abs(cur))) if cur.size else 0.0
+
+        if abs(err) <= 0.08 and cur_peak <= limit_ceiling_lin:
             break
-        step_db = float(np.clip(err, -24.0, 24.0))
-        cur = (cur * float(10.0 ** (step_db / 20.0))).astype(np.float32)
-        total_gain_db += step_db
-        cur, hit_lim = _soft_peak_limit(cur, knee=knee_lin, ceiling=ceiling_lin)
+
+        if abs(err) > 0.08:
+            step_db = float(np.clip(err, -24.0, 24.0))
+            cur = (cur * float(10.0 ** (step_db / 20.0))).astype(np.float32)
+            total_gain_db += step_db
+
+        if float(np.max(np.abs(cur)) if cur.size else 0.0) > limit_ceiling_lin:
+            cur, hit_lim = _soft_peak_limit(cur, knee=knee_lin, ceiling=limit_ceiling_lin)
+            limiter_engaged = limiter_engaged or hit_lim
+
+    # Final safety guard so written samples never exceed ceiling
+    if float(np.max(np.abs(cur)) if cur.size else 0.0) > limit_ceiling_lin:
+        cur, hit_lim = _soft_peak_limit(cur, knee=knee_lin, ceiling=limit_ceiling_lin)
         limiter_engaged = limiter_engaged or hit_lim
+    cur = np.clip(cur, -limit_ceiling_lin, limit_ceiling_lin).astype(np.float32)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_path), cur.astype(np.float32), sr, subtype="PCM_16")
+    sf.write(str(out_path), cur, sr, subtype="PCM_16")
 
     # Mandatory read-back verification from the written PCM_16 file on disk
     written, written_sr = sf.read(str(out_path), dtype="float32")
@@ -144,15 +178,24 @@ def loudness_match_wav(
     actual_lufs = _measure_lufs_strict(written, written_sr)
     lufs_error_db = round(actual_lufs - target_lufs, 3)
     actual_peak = float(np.max(np.abs(written)) + 1e-12)
-    peak_dbfs = round(float(20.0 * np.log10(actual_peak)), 2)
-    matched = abs(actual_lufs - target_lufs) <= max_lufs_error_db
+    peak_dbfs_exact = float(20.0 * np.log10(actual_peak))
+    peak_dbfs = round(peak_dbfs_exact, 2)
 
-    if not matched:
+    lufs_ok = abs(actual_lufs - target_lufs) <= max_lufs_error_db
+    peak_ok = peak_dbfs_exact <= (peak_ceiling_dbfs + 1e-6)
+
+    if not lufs_ok or not peak_ok:
         out_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"等响校准未收敛：目标 {target_lufs:.2f} LUFS，实测输出 {actual_lufs:.2f} LUFS"
-            f"（偏差 {lufs_error_db:+.3f} dB，超过允许误差 ±{max_lufs_error_db} dB）。"
-        )
+        reasons: list[str] = []
+        if not lufs_ok:
+            reasons.append(
+                f"响度偏差超标（目标 {target_lufs:.2f} LUFS，实测 {actual_lufs:.2f} LUFS，偏差 {lufs_error_db:+.3f} dB，允许 ±{max_lufs_error_db} dB）"
+            )
+        if not peak_ok:
+            reasons.append(
+                f"峰值超限（实测 {peak_dbfs_exact:.2f} dBFS > 上限 {peak_ceiling_dbfs:.2f} dBFS）"
+            )
+        raise RuntimeError("等响/峰值校准校验失败：" + "；".join(reasons))
 
     return {
         "method": "pyloudnorm_ebu_r128",
@@ -162,8 +205,11 @@ def loudness_match_wav(
         "actual_lufs": round(actual_lufs, 2),
         "lufs_error_db": lufs_error_db,
         "peak_dbfs": peak_dbfs,
+        "peak_ceiling_dbfs": round(peak_ceiling_dbfs, 2),
+        "lufs_ok": lufs_ok,
+        "peak_ok": peak_ok,
         "limiter_engaged": limiter_engaged,
-        "loudness_matched": matched,
+        "loudness_matched": bool(lufs_ok and peak_ok),
         "applied_gain_db": round(total_gain_db, 2),
     }
 
@@ -179,6 +225,52 @@ def _slice_audio_segment(src: Path, dst: Path, start_sec: float | None, end_sec:
     dst.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(dst), wav[s0:s1].astype(np.float32), sr, subtype="PCM_16")
     return dst
+
+
+def _validate_audio_duration(path: Path, label: str) -> float:
+    if not path.is_file() or path.stat().st_size <= 0:
+        raise FileNotFoundError(f"{label} 文件不存在或为空: {path}")
+    try:
+        info = sf.info(str(path))
+    except Exception as exc:
+        raise ValueError(f"{label} 音频文件损坏或不可读 ({path}): {exc}") from exc
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise ValueError(f"{label} 音频时长或采样率异常 ({path}): frames={info.frames}, sr={info.samplerate}")
+    return float(info.frames) / float(info.samplerate)
+
+
+def _validate_variant_chain(
+    var_name: str,
+    *,
+    svs_backends: list[str],
+    rvc_applied: bool,
+    rvc_backends: list[str],
+    strict_chain: bool,
+) -> str:
+    """Validate that a rendered variant actually traversed its mandatory formal inference chain."""
+    if not strict_chain:
+        return ""
+
+    if (not rvc_applied) or (not rvc_backends) or any(b in _FORBIDDEN_RVC_BACKENDS for b in rvc_backends):
+        return f"未经过真实 RVC 目标音色推理（rvc_applied={rvc_applied}, rvc_backends={rvc_backends}）"
+
+    svs_set = set(svs_backends)
+    if var_name == "direct":
+        if not svs_set or not svs_set.issubset(_ALLOWED_DIRECT_SVS_BACKENDS):
+            return f"A 路（原干声直换）链路异常：期望 orig_lead_dry*，实际 svs_backends={svs_backends}"
+    elif var_name == "f0_melody":
+        if svs_set != {"soulx_singer_melody"}:
+            return (
+                f"B 路（SoulX F0 旋律重唱）未经过真实 SoulX Melody 推理（禁止测试降级冒充）："
+                f"期望 ['soulx_singer_melody']，实际 svs_backends={svs_backends}"
+            )
+    elif var_name == "midi_score":
+        if svs_set != {"soulx_singer"}:
+            return (
+                f"C 路（SoulX MIDI 乐谱重唱）未经过真实 SoulX Score 推理（禁止测试降级冒充）："
+                f"期望 ['soulx_singer']，实际 svs_backends={svs_backends}"
+            )
+    return ""
 
 
 def run_three_way_eval(
@@ -197,11 +289,11 @@ def run_three_way_eval(
     end_sec: float | None = None,
     models_cache_dir: str = "",
     device: str = "auto",
-    seed: int = 42,
+    seed: int | None = None,
     sample_label: str = "clip_01",
     require_rvc: bool = True,
 ) -> dict[str, Any]:
-    """Run direct / F0-melody / MIDI-score comparison using identical model, key, and RVC parameters."""
+    """Run 3-way (or strict 4-way with `--ace-ref`) comparison using identical model, key, and RVC parameters."""
     out_dir = Path(out_dir).expanduser().resolve()
     raw_dir = out_dir / "raw"
     blind_dir = out_dir / "blind"
@@ -215,13 +307,14 @@ def run_three_way_eval(
         ("midi_score", "resing_midi"),
     ]
 
-    # 1. Purge ALL stale blind & raw WAVs BEFORE transcription/validation so early failure never leaves old audio
+    # 1. Purge ALL stale blind & raw WAVs BEFORE validation/transcription so early failure never leaves old audio
     for stale_blind in blind_dir.glob(f"{sample_label}_candidate_*.wav"):
         stale_blind.unlink(missing_ok=True)
     for var_name, _ in variants:
         (raw_dir / f"{var_name}.wav").unlink(missing_ok=True)
 
     # 2. Validate RVC checkpoint upfront when require_rvc=True (default for real listening evaluation)
+    strict_chain = bool(require_rvc)
     rvc_ckpt_str = str(rvc_checkpoint_path or "").strip()
     if require_rvc:
         ckpt_p = Path(rvc_ckpt_str).expanduser() if rvc_ckpt_str else None
@@ -235,6 +328,21 @@ def run_three_way_eval(
         clip_vocal = _slice_audio_segment(vocal_path, raw_dir / "input_clip.wav", start_sec, end_sec)
     else:
         clip_vocal = Path(vocal_path).expanduser().resolve()
+
+    clip_dur_sec = _validate_audio_duration(clip_vocal, "输入干声")
+
+    # 3. If --ace-ref was explicitly provided, enforce strict 4-way existence, readability & duration alignment!
+    ace_ref_resolved: Path | None = None
+    ace_dur_sec: float | None = None
+    if ace_ref_path is not None and str(ace_ref_path).strip():
+        ace_ref_resolved = Path(ace_ref_path).expanduser().resolve()
+        ace_dur_sec = _validate_audio_duration(ace_ref_resolved, "ACE 参考音频 (--ace-ref)")
+        dur_tol = max(2.0, clip_dur_sec * 0.15)
+        if abs(ace_dur_sec - clip_dur_sec) > dur_tol:
+            raise ValueError(
+                f"ACE 参考音频时长与输入干声明显不匹配：输入干声 {clip_dur_sec:.2f}s，ACE 参考 {ace_dur_sec:.2f}s"
+                f"（相差 {abs(ace_dur_sec - clip_dur_sec):.2f}s > 允许误差 ±{dur_tol:.2f}s）。"
+            )
 
     t_tr0 = time.perf_counter()
     tr_res = run_transcribe_score_pipeline(
@@ -263,6 +371,9 @@ def run_three_way_eval(
         backends: list[str] = []
         rvc_applied = False
         rvc_backends: list[str] = []
+        rvc_device = ""
+        rvc_precision = ""
+        peak_vram_gb = 0.0
         f0_backends: list[str] = []
         feature_backends: list[str] = []
         try:
@@ -277,6 +388,7 @@ def run_three_way_eval(
                     "rvc_checkpoint_path": rvc_ckpt_str,
                     "rvc_index_path": rvc_index_path,
                     "require_rvc": require_rvc,
+                    "require_real_svs": strict_chain,
                     "index_rate": index_rate,
                     "protect": protect,
                     "rms_mix_rate": rms_mix_rate,
@@ -287,12 +399,21 @@ def run_three_way_eval(
             backends = list(res.get("svs_backends") or [])
             rvc_applied = bool(res.get("rvc_applied", False))
             rvc_backends = list(res.get("rvc_backends") or [])
+            rvc_device = str(res.get("rvc_device") or "")
+            rvc_precision = str(res.get("rvc_precision") or "")
+            peak_vram_gb = round(float(res.get("peak_vram_gb") or 0.0), 3)
             f0_backends = list(res.get("f0_backends") or [])
             feature_backends = list(res.get("feature_backends") or [])
-            if require_rvc and (
-                not rvc_applied or any(b in ("bypass_no_rvc", "test_fallback_bypass") for b in rvc_backends)
-            ):
-                err = f"未经过真实 RVC 目标音色推理（rvc_applied={rvc_applied}, rvc_backends={rvc_backends}）"
+
+            chain_err = _validate_variant_chain(
+                var_name,
+                svs_backends=backends,
+                rvc_applied=rvc_applied,
+                rvc_backends=rvc_backends,
+                strict_chain=strict_chain,
+            )
+            if chain_err:
+                err = chain_err
                 out_wav.unlink(missing_ok=True)
         except Exception as exc:
             err = str(exc)
@@ -307,28 +428,36 @@ def run_three_way_eval(
             "backends": backends,
             "rvc_applied": rvc_applied,
             "rvc_backends": rvc_backends,
+            "rvc_device": rvc_device,
+            "rvc_precision": rvc_precision,
+            "peak_vram_gb": peak_vram_gb,
             "f0_backends": f0_backends,
             "feature_backends": feature_backends,
             "error": err or ("" if var_ok else f"渲染未产出有效音频文件: {out_wav.name}"),
         }
 
-    if ace_ref_path and Path(ace_ref_path).is_file():
+    if ace_ref_resolved is not None:
         variant_records["ace_ref"] = {
             "ok": True,
             "action": "ace_ref",
-            "raw_path": str(Path(ace_ref_path).expanduser().resolve()),
+            "raw_path": str(ace_ref_resolved),
             "elapsed_sec": 0.0,
+            "duration_sec": round(float(ace_dur_sec or 0.0), 3),
             "backends": ["external_ace_ref"],
-            "rvc_applied": False,
-            "rvc_backends": ["external_reference"],
+            "rvc_applied": True,
+            "rvc_backends": ["external_ace_rvc_reference"],
+            "rvc_device": "external",
+            "rvc_precision": "external",
+            "peak_vram_gb": 0.0,
             "f0_backends": [],
             "feature_backends": [],
             "error": "",
         }
 
-    # 3. Build strictly LUFS-verified randomized blind listening samples
+    # 4. Build strictly LUFS- & peak-verified randomized blind listening samples
     playable = [k for k, v in variant_records.items() if v.get("ok") and v.get("raw_path")]
-    rng = random.Random(seed)
+    effective_seed = int(seed) if seed is not None else secrets.randbits(32)
+    rng = random.Random(effective_seed)
     shuffled = list(playable)
     rng.shuffle(shuffled)
 
@@ -347,17 +476,22 @@ def run_three_way_eval(
             variant_records[var_name]["loudness_info"] = lm
         except Exception as exc:
             variant_records[var_name]["ok"] = False
-            variant_records[var_name]["error"] = f"等响校准失败: {exc}"
+            variant_records[var_name]["error"] = f"等响/峰值校准失败: {exc}"
             loudness_errors.append(f"{var_name}: {exc}")
 
-    core_names = [name for name, _ in variants]
-    succeeded_variants = [k for k in core_names if variant_records[k]["ok"]]
-    failed_variants = [k for k in core_names if not variant_records[k]["ok"]]
-    overall_ok = (len(succeeded_variants) == len(core_names)) and (len(loudness_errors) == 0)
+    expected_variants = [name for name, _ in variants] + (["ace_ref"] if ace_ref_resolved is not None else [])
+    succeeded_variants = [k for k in expected_variants if variant_records[k]["ok"]]
+    failed_variants = [k for k in expected_variants if not variant_records[k]["ok"]]
+    overall_ok = (len(succeeded_variants) == len(expected_variants)) and (len(loudness_errors) == 0)
 
     summary = {
         "ok": overall_ok,
+        "mode": "four_way" if ace_ref_resolved is not None else "three_way",
         "require_rvc": require_rvc,
+        "strict_chain": strict_chain,
+        "blind_seed": effective_seed,
+        "seed_mode": "explicit" if seed is not None else "random",
+        "expected_variants": expected_variants,
         "succeeded_variants": succeeded_variants,
         "failed_variants": failed_variants,
         "loudness_errors": loudness_errors,
@@ -367,6 +501,8 @@ def run_three_way_eval(
         "gpu": _gpu_info(),
         "sample_label": sample_label,
         "vocal_path": str(clip_vocal),
+        "vocal_duration_sec": round(clip_dur_sec, 3),
+        "ace_ref_path": str(ace_ref_resolved) if ace_ref_resolved is not None else "",
         "rvc_checkpoint_path": rvc_ckpt_str,
         "transpose_semitones": transpose_semitones,
         "rvc_params": {"index_rate": index_rate, "protect": protect, "rms_mix_rate": rms_mix_rate},
@@ -378,18 +514,19 @@ def run_three_way_eval(
     (out_dir / "eval_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Write Markdown listening sheet matching Notion 05
+    way_label = "四路" if ace_ref_resolved is not None else "三路"
     md_lines = [
-        f"# M1-03 三版同曲对照听测记录 · {sample_label}",
+        f"# M1-03 {way_label}同曲对照听测记录 · {sample_label}",
         "",
-        f"- 运行状态：{'✅ 三路全部生成并通过 EBU R128 等响复测' if overall_ok else f'❌ 部分或全部失败（失败项: {failed_variants}）'}",
-        f"- 强制 RVC 校验：`{require_rvc}`（权重：`{rvc_ckpt_str or '无'}`）",
-        f"- 测试日期：{summary['created_at']}",
-        f"- 代码提交：`{summary['git_commit']}`",
+        f"- 运行状态：{'✅ 全部生成并通过 EBU R128 等响与 -1.0 dBFS 峰值复测' if overall_ok else f'❌ 部分或全部失败（失败项: {failed_variants}）'}",
+        f"- 评测模式：`{summary['mode']}` | 严格链路/RVC 校验：`{strict_chain}`（权重：`{rvc_ckpt_str or '无'}`）",
+        f"- 盲听随机种子：`{effective_seed}`（`{summary['seed_mode']}`）",
+        f"- 测试日期：{summary['created_at']} | 代码提交：`{summary['git_commit']}`",
         f"- 运行环境：{summary['platform']} / GPU: `{summary['gpu']['name']}` ({summary['gpu']['total_vram_gb']} GB)",
-        f"- 移调：`{transpose_semitones}` 半音 | RVC 参数：index={index_rate}, protect={protect}, rms={rms_mix_rate}",
+        f"- 素材时长：`{clip_dur_sec:.2f}s` | 移调：`{transpose_semitones}` 半音 | RVC 参数：index={index_rate}, protect={protect}, rms={rms_mix_rate}",
         f"- 扒谱耗时：{transcribe_sec}s（共 {summary['phrase_count']} 句）",
         "",
-        "## 盲听文件（严格 EBU R128 -16.0 LUFS 复测通过，答案见 eval_summary.json）",
+        "## 盲听文件（严格 EBU R128 -16.0 ± 0.5 LUFS 且峰值 ≤ -1.0 dBFS 复测通过，答案见 eval_summary.json）",
         "",
         "| 盲听编号 | 文件路径 | 时长 (s) | 实测 LUFS | 偏差 (dB) | 峰值 (dBFS) | 错词/吞字 | 接缝 | 音色自然度 | 总体评价（更好/持平/更差） |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -402,30 +539,36 @@ def run_three_way_eval(
         )
     md_lines += [
         "",
-        "## 各模式运行耗时与实际推理后端",
+        "## 各模式运行耗时、设备精度、峰值显存与实际推理后端",
         "",
-        "| 模式 | 状态 | 耗时 (s) | SVS 后端 | RVC 后端 | F0 / 特征后端 | 异常 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| 模式 | 状态 | 耗时 (s) | SVS 后端 | RVC 后端 | 设备 / 精度 | 峰值显存 (GB) | F0 / 特征后端 | 异常 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for var_name, rec in variant_records.items():
         f0_feat = ", ".join(rec.get("f0_backends", []) + rec.get("feature_backends", [])) or "—"
+        dev_prec = (
+            f"{rec.get('rvc_device') or '—'} / {rec.get('rvc_precision') or '—'}"
+            if (rec.get("rvc_device") or rec.get("rvc_precision"))
+            else "—"
+        )
+        vram_str = f"{float(rec.get('peak_vram_gb') or 0.0):.3f}"
         md_lines.append(
             f"| `{var_name}` | {'成功' if rec['ok'] else '失败'} | {rec['elapsed_sec']} | "
             f"{', '.join(rec['backends']) or '—'} | {', '.join(rec.get('rvc_backends') or []) or '—'} | "
-            f"{f0_feat} | {rec['error'] or '无'} |"
+            f"{dev_prec} | {vram_str} | {f0_feat} | {rec['error'] or '无'} |"
         )
     (out_dir / "listening_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return summary
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="VCA-Studio V3 M1-03 Three-Way Listening Eval Harness")
+    parser = argparse.ArgumentParser(description="VCA-Studio V3 M1-03 Three-Way / Four-Way Listening Eval Harness")
     parser.add_argument("--vocal", required=True, help="Input dry vocal WAV path")
     parser.add_argument("--out-dir", required=True, help="Output directory for raw, blind WAVs and report")
     parser.add_argument("--rvc-ckpt", default="", help="Target singer RVC v2 .pth checkpoint path (required by default)")
     parser.add_argument("--rvc-index", default="", help="Optional FAISS .index path")
     parser.add_argument("--lyrics", default="", help="Optional lyrics text file path")
-    parser.add_argument("--ace-ref", default="", help="Optional ACE reference WAV path (already RVC-converted or raw control)")
+    parser.add_argument("--ace-ref", default="", help="Optional ACE+RVC reference WAV path (enables strict 4-way eval)")
     parser.add_argument("--transpose", type=int, default=0, help="Target vocal transpose in semitones")
     parser.add_argument("--index-rate", type=float, default=0.70)
     parser.add_argument("--protect", type=float, default=0.33)
@@ -434,17 +577,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", type=float, default=None, help="Optional slice end (sec)")
     parser.add_argument("--models-cache-dir", default="")
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional integer seed for reproducible blind ordering (default: random per run).",
+    )
     parser.add_argument("--label", default="clip_01")
     parser.add_argument(
         "--allow-no-rvc",
         action="store_true",
-        help="Allow running without an RVC .pth checkpoint (for dry-run/unit-test only; NOT for real listening eval).",
+        help="Allow running without real RVC/SoulX chain enforcement (for dry-run/unit-test only; NOT for real listening eval).",
     )
     parser.add_argument(
         "--allow-partial",
         action="store_true",
-        help="Return exit code 0 if at least 1 core variant succeeds (default requires all 3 variants).",
+        help="Return exit code 0 if at least 1 expected variant succeeds (default requires all expected variants).",
     )
     args = parser.parse_args(argv)
 
@@ -460,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
             rvc_checkpoint_path=args.rvc_ckpt,
             rvc_index_path=args.rvc_index,
             lyrics_text=lyrics_text,
-            ace_ref_path=Path(args.ace_ref) if args.ace_ref else None,
+            ace_ref_path=Path(args.ace_ref) if str(args.ace_ref).strip() else None,
             transpose_semitones=args.transpose,
             index_rate=args.index_rate,
             protect=args.protect,
@@ -483,8 +631,10 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(
             {
                 "ok": cli_ok,
-                "all_three_succeeded": summary["ok"],
+                "mode": summary["mode"],
+                "all_expected_succeeded": summary["ok"],
                 "require_rvc": summary["require_rvc"],
+                "blind_seed": summary["blind_seed"],
                 "out_dir": args.out_dir,
                 "succeeded_variants": summary["succeeded_variants"],
                 "failed_variants": summary["failed_variants"],
@@ -494,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not cli_ok:
         print(
-            f"[ERROR] M1-03 三路盲听生成失败：成功={summary['succeeded_variants']}，失败={summary['failed_variants']}",
+            f"[ERROR] M1-03 盲听生成失败（mode={summary['mode']}）：成功={summary['succeeded_variants']}，失败={summary['failed_variants']}",
             file=sys.stderr,
         )
         return 1

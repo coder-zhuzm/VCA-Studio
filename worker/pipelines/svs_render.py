@@ -1118,7 +1118,8 @@ def run_svs_render_pipeline(
                         f0_reference=f0_ref,
                     )
                 except Exception as exc:
-                    if not _allow_test_fallback():
+                    allow_svs_fallback = _allow_test_fallback() and not bool(payload.get("require_real_svs", False))
+                    if not allow_svs_fallback:
                         if fallback_to_keep_direct and ref_audio is not None:
                             for idx, phrase, cache_wav, action, sha, eff_params in svs_render_items:
                                 pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
@@ -1128,7 +1129,7 @@ def run_svs_render_pipeline(
                             raise RuntimeError(f"SoulX-Singer 歌声合成失败: {exc}") from exc
                     else:
                         soulx_results = None
-            elif not _allow_test_fallback():
+            elif not (_allow_test_fallback() and not bool(payload.get("require_real_svs", False))):
                 err_msg = "未检测到 SoulX-Singer 外置代码或权重，请先运行 scripts/setup_soulx_singer.ps1 完成部署。"
                 if fallback_to_keep_direct and ref_audio is not None:
                     for idx, phrase, _, _, _, _ in svs_render_items:
@@ -1144,7 +1145,7 @@ def run_svs_render_pipeline(
                 if not (soulx_results and idx in soulx_results)
                 and str(phrase.get("id") or f"phr_{idx + 1:03d}") not in skipped_reasons
             ]
-            if missing_items and not _allow_test_fallback():
+            if missing_items and not (_allow_test_fallback() and not bool(payload.get("require_real_svs", False))):
                 raise RuntimeError(f"SoulX-Singer 未能合成全部目标乐句（缺失 {len(missing_items)} 句）。")
 
             use_batch_win_tts = sys.platform == "win32" and bool(missing_items)
@@ -1240,6 +1241,9 @@ def run_svs_render_pipeline(
     f0_backends_used: set[str] = set()
     feature_backends_used: set[str] = set()
     rvc_applied = False
+    rvc_device = ""
+    rvc_precision = ""
+    peak_vram_gb = 0.0
 
     if pending_items:
         if not has_rvc:
@@ -1276,6 +1280,7 @@ def run_svs_render_pipeline(
             from worker.pipelines.rvc_core.infer import (
                 _apply_protect_blend,
                 _synthesize_with_rvc_v2_net,
+                describe_rvc_backend,
                 match_rms_envelope,
             )
 
@@ -1336,6 +1341,9 @@ def run_svs_render_pipeline(
 
             dev = select_device(device)
             use_fp16 = str(dev).startswith("cuda")
+            rvc_meta = describe_rvc_backend(dev, use_fp16)
+            rvc_device = rvc_meta["device"]
+            rvc_precision = rvc_meta["precision"]
             ckpt = torch.load(rvc_ckpt, map_location="cpu", weights_only=False)
             for i_item, ((idx, phrase, cache_wav, guide_wav, action, sha, backend_name, eff_params), f0, orig_f50, blend_f50) in enumerate(
                 zip(pending_items, f0_list, orig_feats_list, blended_feats_list)
@@ -1352,11 +1360,12 @@ def run_svs_render_pipeline(
                 f0_100 = f0[: len(feats_100)]
 
                 if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
-                    synth, model_sr, rvc_backend_name = _synthesize_with_rvc_v2_net(
+                    synth, model_sr, phrase_peak_vram_gb = _synthesize_with_rvc_v2_net(
                         ckpt, feats_100, f0_100, device=dev, use_fp16=use_fp16
                     )
+                    peak_vram_gb = max(peak_vram_gb, float(phrase_peak_vram_gb or 0.0))
                     rvc_applied = True
-                    rvc_b = str(rvc_backend_name or "rvc_v2")
+                    rvc_b = rvc_meta["backend"]
                     rvc_backends_used.add(rvc_b)
                     if model_sr != TARGET_SR:
                         gcd = int(np.gcd(model_sr, TARGET_SR))
@@ -1388,6 +1397,9 @@ def run_svs_render_pipeline(
                     "wav_path": str(cache_wav),
                     "backend": backend_name,
                     "rvc_backend": rvc_b,
+                    "rvc_device": rvc_device,
+                    "rvc_precision": rvc_precision,
+                    "peak_vram_gb": round(peak_vram_gb, 3),
                     "start": float(phrase["start"]),
                     "end": float(phrase["end"]),
                 }
@@ -1427,6 +1439,9 @@ def run_svs_render_pipeline(
         "svs_backends": sorted(backends_used),
         "rvc_applied": rvc_applied,
         "rvc_backends": sorted(rvc_backends_used),
+        "rvc_device": rvc_device,
+        "rvc_precision": rvc_precision,
+        "peak_vram_gb": round(peak_vram_gb, 3),
         "f0_backends": sorted(f0_backends_used),
         "feature_backends": sorted(feature_backends_used),
     }

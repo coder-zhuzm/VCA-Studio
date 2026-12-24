@@ -109,18 +109,19 @@ python scripts/import_offline_bundle.py --bundle vca_offline_pack.zip --cache-di
 1. **自动化回归基线（已通过）**：
    - `pytest -q tests/`（含真实 `LocalSubprocessDispatcher` 端到端集成测试、V2 旧库迁移测试、并发显存互斥测试、离线护栏测试与干净主唱零误报测试）
    - `npm --prefix web run build`（TypeScript + Vite 生产构建 0 error）
-2. **M1-03 三路等响盲听（待 Windows 实机执行）**：
-   - 准备 3 类真实样本（清晰慢歌 / 轻混响或和声 / 快嘴难句），运行：
+2. **M1-03 三路 / 四路等响盲听（待 Windows 实机执行）**：
+   - 准备 3 类真实样本（清晰慢歌 / 和声混响较重 / 快嘴或粤语难句，各 20～30s），可选附加 `--ace-ref`（ACE 精修 + RVC 成品参考，启用严格四路完整性与时长校验），运行：
      ```powershell
      .\.venv\Scripts\python.exe scripts\eval_m1_three_way.py `
-       --vocal path\to\lead_dry.wav `
+       --vocal path\to\lead_dry_25s.wav `
        --rvc-ckpt D:\VCA_External\vca_data\models\<id>\model.pth `
        --rvc-index D:\VCA_External\vca_data\models\<id>\added.index `
        --lyrics path\to\lyrics.txt `
+       --ace-ref path\to\ace_rvc_ref_25s.wav `
        --out-dir D:\VCA_External\eval_m1\clip_01 `
        --label clip_01
      ```
-   - 工具自动清理历史残余音频并输出 `-16 LUFS` 随机盲测切片与 `listening_report.md`（若任一路失败将返回非零退出码）。
+   - 正式模式默认严格校验四路链路（A 原干声→RVC、B SoulX Melody→RVC、C SoulX Score→RVC、D ACE 参考），禁止测试降级后端冒充正式推理；默认随机打乱盲听顺序（传 `--seed <int>` 可复现）；写盘回读必须同时满足 **`-16.0 ± 0.5 LUFS`** 与 **峰值 `≤ -1.0 dBFS`**，并在 `eval_summary.json` / `listening_report.md` 真实记录推理后端、设备精度与峰值显存（任一项失败即返回非零退出码）。
 3. **M4-02 8 GB 整曲与断网实机验收（待 Windows 实机执行）**：
    - 使用旧 V2 工程**副本**在物理断网下启动，确认旧工程/歌手模型可正常读取且零隐式外网请求。
    - 连续排队 3 首歌曲（取消第 2 首），记录三段分离、RVC 48k、SoulX F0 局部精修的**峰值显存（目标 `<= 7.5 GB`）**、**单位分钟耗时**、**磁盘增量**、**人工听审耗时**与**误报/漏报统计**。

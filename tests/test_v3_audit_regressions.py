@@ -554,13 +554,23 @@ def test_p1_eval_m1_enforces_rvc_checkpoint_and_records_actual_backends(
     assert s_bypass["ok"] is False
     assert all(not v["ok"] for v in s_bypass["variants"].values())
 
-    # 3. Real RVC backend reported -> succeeds and records backends in summary & report
+    # 3. Real RVC + true per-route SVS backends reported -> succeeds and records device/precision/VRAM/backends
     def _real_rvc(payload: dict[str, Any]) -> dict[str, Any]:
+        actions = payload.get("phrase_actions") or {}
+        act = next(iter(actions.values()), "keep_direct")
+        svs_b = (
+            "orig_lead_dry_hybrid"
+            if act == "keep_direct"
+            else ("soulx_singer_melody" if act == "resing_f0" else "soulx_singer")
+        )
         _write_wav(Path(payload["output_vocal_path"]), _sine(330.0, 1.0, sr), sr)
         return {
-            "svs_backends": ["soulx_singer_melody"],
+            "svs_backends": [svs_b],
             "rvc_applied": True,
-            "rvc_backends": ["rvc_v2_cuda_fp16"],
+            "rvc_backends": ["rvc_v2_nsf_hifigan_cuda_fp16"],
+            "rvc_device": "cuda:0",
+            "rvc_precision": "fp16",
+            "peak_vram_gb": 2.415,
             "f0_backends": ["rmvpe_cuda"],
             "feature_backends": ["contentvec_cuda"],
         }
@@ -572,10 +582,16 @@ def test_p1_eval_m1_enforces_rvc_checkpoint_and_records_actual_backends(
     assert rc_ok == 0
     s_ok = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
     assert s_ok["ok"] is True
+    assert s_ok["mode"] == "three_way"
     assert s_ok["variants"]["f0_melody"]["rvc_applied"] is True
-    assert s_ok["variants"]["f0_melody"]["rvc_backends"] == ["rvc_v2_cuda_fp16"]
+    assert s_ok["variants"]["f0_melody"]["rvc_backends"] == ["rvc_v2_nsf_hifigan_cuda_fp16"]
+    assert s_ok["variants"]["f0_melody"]["rvc_device"] == "cuda:0"
+    assert s_ok["variants"]["f0_melody"]["rvc_precision"] == "fp16"
+    assert s_ok["variants"]["f0_melody"]["peak_vram_gb"] == pytest.approx(2.415, abs=1e-3)
     report_txt = (out_dir / "listening_report.md").read_text(encoding="utf-8")
-    assert "rvc_v2_cuda_fp16" in report_txt
+    assert "rvc_v2_nsf_hifigan_cuda_fp16" in report_txt
+    assert "cuda:0 / fp16" in report_txt
+    assert "2.415" in report_txt
     assert "rmvpe_cuda" in report_txt
 
 
@@ -639,3 +655,324 @@ def test_p2_architecture_doc_api_routes_match_real_v3_router(tmp_path: Path) -> 
             f"Documented V3 route {clean_p!r} not found in real FastAPI OpenAPI paths: {sorted(real_http_paths)}"
         )
     assert "/ws/v3/covers" in real_ws_paths
+
+
+def test_p1_01_svs_render_separates_rvc_backend_name_from_peak_vram_gb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-01: _synthesize_with_rvc_v2_net returns (wav, sr, peak_vram_gb); svs_render must NOT log float VRAM as backend name."""
+    import torch
+    from worker.pipelines.rvc_core import infer as rvc_infer
+    from worker.pipelines.svs_render import run_svs_render_pipeline
+
+    assert rvc_infer.describe_rvc_backend("cuda:0", True) == {
+        "device": "cuda:0",
+        "precision": "fp16",
+        "backend": "rvc_v2_nsf_hifigan_cuda_fp16",
+    }
+    assert rvc_infer.describe_rvc_backend("cpu", True) == {
+        "device": "cpu",
+        "precision": "fp32",
+        "backend": "rvc_v2_nsf_hifigan_cpu_fp32",
+    }
+
+    sr = 48000
+    ref_wav = _write_wav(tmp_path / "lead_dry.wav", _sine(330.0, 1.0, sr), sr)
+    ckpt_path = tmp_path / "singer_v2.pth"
+    torch.save({"weight": {"dummy": torch.zeros(1)}, "config": [48000]}, str(ckpt_path))
+
+    # Stub ONLY _synthesize_with_rvc_v2_net with its REAL 3-tuple return type: (ndarray, int, float peak_vram_gb)
+    def _fake_synth_net(_ckpt: Any, feats_100: np.ndarray, _f0_100: np.ndarray, **_kw: Any) -> tuple[np.ndarray, int, float]:
+        n_samples = max(480, int(len(feats_100) * 480))
+        return _sine(330.0, n_samples / float(sr), sr), 48000, 2.345
+
+    monkeypatch.setattr(rvc_infer, "_synthesize_with_rvc_v2_net", _fake_synth_net)
+    monkeypatch.setenv("VCA_ALLOW_TEST_FALLBACK", "1")  # only for RMVPE/ContentVec on CPU-only devbox without real weights
+
+    score = {
+        "transpose_vocal_semitones": 0,
+        "f0_reference": {"hop_sec": 0.01, "start_offset_sec": 0.0, "hz": [330.0] * 100},
+        "phrases": [
+            {
+                "id": "phr_001",
+                "start": 0.0,
+                "end": 1.0,
+                "orig_lyrics": "晚风轻吹",
+                "new_lyrics": "晚风轻吹",
+                "dirty": True,
+                "notes": [{"start": 0.0, "end": 1.0, "midi": 64, "char": "晚", "type": "lyric"}],
+            }
+        ],
+    }
+
+    out_wav = tmp_path / "out_direct.wav"
+    res = run_svs_render_pipeline(
+        {
+            "score": score,
+            "phrase_actions": {"phr_001": "keep_direct"},
+            "cache_dir": str(tmp_path / "cache"),
+            "output_vocal_path": str(out_wav),
+            "reference_vocal_path": str(ref_wav),
+            "model_id": "singer_v2",
+            "rvc_checkpoint_path": str(ckpt_path),
+            "require_rvc": True,
+            "device": "cpu",
+        }
+    )
+
+    assert res["rvc_applied"] is True
+    assert res["rvc_device"] == "cpu"
+    assert res["rvc_precision"] == "fp32"
+    assert res["rvc_backends"] == ["rvc_v2_nsf_hifigan_cpu_fp32"]
+    assert "2.345" not in res["rvc_backends"]
+    assert res["peak_vram_gb"] == pytest.approx(2.345, abs=1e-3)
+    assert res["candidate_manifest"]["phr_001"]["rvc_backend"] == "rvc_v2_nsf_hifigan_cpu_fp32"
+    assert res["candidate_manifest"]["phr_001"]["peak_vram_gb"] == pytest.approx(2.345, abs=1e-3)
+
+
+def test_p1_02_four_way_ace_validation_strict_chain_and_random_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-02: Enforce 4-way ACE validation (missing/corrupt/duration mismatch), ban fallback SVS, and randomize seed by default."""
+    sr = 48000
+    vocal = _write_wav(tmp_path / "dry_2s.wav", _sine(261.63, 2.0, sr), sr)
+    fake_pth = tmp_path / "singer.pth"
+    fake_pth.write_bytes(b"weights")
+
+    def _valid_four_way_render(payload: dict[str, Any]) -> dict[str, Any]:
+        actions = payload.get("phrase_actions") or {}
+        act = next(iter(actions.values()), "keep_direct")
+        svs_b = (
+            "orig_lead_dry_hybrid"
+            if act == "keep_direct"
+            else ("soulx_singer_melody" if act == "resing_f0" else "soulx_singer")
+        )
+        _write_wav(Path(payload["output_vocal_path"]), _sine(330.0, 2.0, sr), sr)
+        return {
+            "svs_backends": [svs_b],
+            "rvc_applied": True,
+            "rvc_backends": ["rvc_v2_nsf_hifigan_cuda_fp16"],
+            "rvc_device": "cuda:0",
+            "rvc_precision": "fp16",
+            "peak_vram_gb": 2.1,
+            "f0_backends": ["rmvpe_cuda"],
+            "feature_backends": ["contentvec_cuda"],
+        }
+
+    monkeypatch.setattr(eval_m1_three_way, "run_svs_render_pipeline", _valid_four_way_render)
+
+    # 1. Non-existent --ace-ref MUST fail with exit code 1
+    rc_missing_ace = eval_m1_three_way.main(
+        [
+            "--vocal",
+            str(vocal),
+            "--out-dir",
+            str(tmp_path / "out_missing_ace"),
+            "--rvc-ckpt",
+            str(fake_pth),
+            "--ace-ref",
+            str(tmp_path / "does_not_exist.wav"),
+            "--lyrics",
+            "晚风",
+        ]
+    )
+    assert rc_missing_ace == 1
+
+    # 2. Corrupted --ace-ref MUST fail with exit code 1
+    corrupt_ace = tmp_path / "corrupt_ace.wav"
+    corrupt_ace.write_bytes(b"not-a-valid-wav-file")
+    rc_corrupt_ace = eval_m1_three_way.main(
+        [
+            "--vocal",
+            str(vocal),
+            "--out-dir",
+            str(tmp_path / "out_corrupt_ace"),
+            "--rvc-ckpt",
+            str(fake_pth),
+            "--ace-ref",
+            str(corrupt_ace),
+            "--lyrics",
+            "晚风",
+        ]
+    )
+    assert rc_corrupt_ace == 1
+
+    # 3. Duration-mismatched --ace-ref (2.0s dry vs 6.0s ACE, analogous to 25s vs 65s) MUST fail with exit code 1
+    long_ace = _write_wav(tmp_path / "long_ace_6s.wav", _sine(330.0, 6.0, sr), sr)
+    rc_mismatch = eval_m1_three_way.main(
+        [
+            "--vocal",
+            str(vocal),
+            "--out-dir",
+            str(tmp_path / "out_mismatch_ace"),
+            "--rvc-ckpt",
+            str(fake_pth),
+            "--ace-ref",
+            str(long_ace),
+            "--lyrics",
+            "晚风",
+        ]
+    )
+    assert rc_mismatch == 1
+
+    # 4. Valid matching-duration --ace-ref succeeds in 4-way mode; default seed is random, explicit --seed is reproducible
+    good_ace = _write_wav(tmp_path / "good_ace_2s.wav", _sine(349.23, 2.05, sr), sr)
+    out_r1 = tmp_path / "out_4way_r1"
+    out_r2 = tmp_path / "out_4way_r2"
+    assert (
+        eval_m1_three_way.main(
+            ["--vocal", str(vocal), "--out-dir", str(out_r1), "--rvc-ckpt", str(fake_pth), "--ace-ref", str(good_ace), "--lyrics", "晚风"]
+        )
+        == 0
+    )
+    assert (
+        eval_m1_three_way.main(
+            ["--vocal", str(vocal), "--out-dir", str(out_r2), "--rvc-ckpt", str(fake_pth), "--ace-ref", str(good_ace), "--lyrics", "晚风"]
+        )
+        == 0
+    )
+    s_r1 = json.loads((out_r1 / "eval_summary.json").read_text(encoding="utf-8"))
+    s_r2 = json.loads((out_r2 / "eval_summary.json").read_text(encoding="utf-8"))
+    assert s_r1["mode"] == "four_way"
+    assert len(s_r1["blind_key"]) == 4
+    assert set(s_r1["expected_variants"]) == {"direct", "f0_melody", "midi_score", "ace_ref"}
+    assert s_r1["seed_mode"] == "random"
+    assert s_r1["blind_seed"] != s_r2["blind_seed"]
+
+    # Explicit --seed reproduces identical blind order
+    out_s1 = tmp_path / "out_seed_1"
+    out_s2 = tmp_path / "out_seed_2"
+    assert (
+        eval_m1_three_way.main(
+            ["--vocal", str(vocal), "--out-dir", str(out_s1), "--rvc-ckpt", str(fake_pth), "--ace-ref", str(good_ace), "--lyrics", "晚风", "--seed", "777"]
+        )
+        == 0
+    )
+    assert (
+        eval_m1_three_way.main(
+            ["--vocal", str(vocal), "--out-dir", str(out_s2), "--rvc-ckpt", str(fake_pth), "--ace-ref", str(good_ace), "--lyrics", "晚风", "--seed", "777"]
+        )
+        == 0
+    )
+    j1 = json.loads((out_s1 / "eval_summary.json").read_text(encoding="utf-8"))
+    j2 = json.loads((out_s2 / "eval_summary.json").read_text(encoding="utf-8"))
+    assert j1["seed_mode"] == "explicit" and j1["blind_seed"] == 777
+    assert [v["variant"] for v in j1["blind_key"].values()] == [v["variant"] for v in j2["blind_key"].values()]
+
+    # 5. Test-fallback guide vocal through real RVC MUST be rejected for B/C in formal mode!
+    def _fallback_svs_through_rvc(payload: dict[str, Any]) -> dict[str, Any]:
+        actions = payload.get("phrase_actions") or {}
+        act = next(iter(actions.values()), "keep_direct")
+        svs_b = (
+            "orig_lead_dry_hybrid"
+            if act == "keep_direct"
+            else ("f0_guide_fallback" if act == "resing_f0" else "formant_guide_synth")
+        )
+        _write_wav(Path(payload["output_vocal_path"]), _sine(330.0, 2.0, sr), sr)
+        return {
+            "svs_backends": [svs_b],
+            "rvc_applied": True,
+            "rvc_backends": ["rvc_v2_nsf_hifigan_cuda_fp16"],
+            "rvc_device": "cuda:0",
+            "rvc_precision": "fp16",
+            "peak_vram_gb": 2.1,
+            "f0_backends": ["rmvpe_cuda"],
+            "feature_backends": ["contentvec_cuda"],
+        }
+
+    monkeypatch.setattr(eval_m1_three_way, "run_svs_render_pipeline", _fallback_svs_through_rvc)
+    out_fb = tmp_path / "out_reject_fallback"
+    rc_fb = eval_m1_three_way.main(
+        ["--vocal", str(vocal), "--out-dir", str(out_fb), "--rvc-ckpt", str(fake_pth), "--lyrics", "晚风"]
+    )
+    assert rc_fb == 1
+    s_fb = json.loads((out_fb / "eval_summary.json").read_text(encoding="utf-8"))
+    assert s_fb["ok"] is False
+    assert s_fb["succeeded_variants"] == ["direct"]
+    assert set(s_fb["failed_variants"]) == {"f0_melody", "midi_score"}
+    assert "禁止测试降级冒充" in s_fb["variants"]["f0_melody"]["error"]
+    assert "禁止测试降级冒充" in s_fb["variants"]["midi_score"]["error"]
+
+
+def test_p1_02_svs_render_require_real_svs_blocks_fallback_even_with_env_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-02: require_real_svs=True forbids SoulX synthetic fallback even if VCA_ALLOW_TEST_FALLBACK=1 is set."""
+    from worker.pipelines.svs_render import run_svs_render_pipeline
+
+    monkeypatch.setenv("VCA_ALLOW_TEST_FALLBACK", "1")
+    monkeypatch.setenv("VCA_DISABLE_SOULX", "1")
+    sr = 48000
+    ref_wav = _write_wav(tmp_path / "lead.wav", _sine(330.0, 1.0, sr), sr)
+    score = {
+        "transpose_vocal_semitones": 0,
+        "f0_reference": {"hop_sec": 0.01, "start_offset_sec": 0.0, "hz": [330.0] * 100},
+        "phrases": [
+            {
+                "id": "phr_001",
+                "start": 0.0,
+                "end": 1.0,
+                "orig_lyrics": "晚风",
+                "new_lyrics": "晚风",
+                "dirty": True,
+                "notes": [{"start": 0.0, "end": 1.0, "midi": 64, "char": "晚", "type": "lyric"}],
+            }
+        ],
+    }
+    with pytest.raises(FileNotFoundError, match="SoulX-Singer"):
+        run_svs_render_pipeline(
+            {
+                "score": score,
+                "phrase_actions": {"phr_001": "resing_f0"},
+                "cache_dir": str(tmp_path / "cache"),
+                "output_vocal_path": str(tmp_path / "out.wav"),
+                "reference_vocal_path": str(ref_wav),
+                "require_real_svs": True,
+            }
+        )
+
+
+def test_p2_01_loudness_match_enforces_peak_ceiling_when_input_already_at_target_lufs(tmp_path: Path) -> None:
+    """P2-01: Even when input is ALREADY at -16.0 LUFS with -0.09 dBFS peaks, limiter MUST run and output MUST satisfy both LUFS and peak <= -1.0 dBFS."""
+    import pyloudnorm as pyln
+
+    sr = 48000
+    dur = 2.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    base = (0.20 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+
+    # First calibrate base to exactly -16.0 LUFS, then inject sharp -0.09 dBFS transients that barely move integrated LUFS
+    meter = pyln.Meter(sr)
+    cur_lufs = float(meter.integrated_loudness(base.astype(np.float64)))
+    sig = (base * float(10.0 ** ((-16.0 - cur_lufs) / 20.0))).astype(np.float32)
+    sig[sr // 4] = 0.9897  # -0.09 dBFS transient spike!
+    sig[sr] = -0.9897
+    # Fine-check input integrated LUFS is already within ±0.05 dB of -16.0 LUFS
+    in_lufs = float(meter.integrated_loudness(sig.astype(np.float64)))
+    assert abs(in_lufs - (-16.0)) <= 0.06
+    in_peak_dbfs = float(20.0 * np.log10(np.max(np.abs(sig))))
+    assert in_peak_dbfs > -0.2  # ~ -0.09 dBFS, well above -1.0 dBFS ceiling!
+
+    in_path = _write_wav(tmp_path / "already_16lufs_hot_peak.wav", sig, sr)
+    out_path = tmp_path / "calibrated_out.wav"
+
+    lm = eval_m1_three_way.loudness_match_wav(in_path, out_path, target_lufs=-16.0, peak_ceiling_dbfs=-1.0)
+    assert lm["limiter_engaged"] is True
+    assert lm["lufs_ok"] is True
+    assert lm["peak_ok"] is True
+    assert lm["loudness_matched"] is True
+    assert abs(lm["actual_lufs"] - (-16.0)) <= 0.5
+    assert lm["peak_dbfs"] <= -1.0
+
+    # Independent disk verification of PCM_16 output
+    written, w_sr = sf.read(str(out_path), dtype="float32")
+    disk_peak_dbfs = float(20.0 * np.log10(np.max(np.abs(written)) + 1e-12))
+    disk_lufs = float(pyln.Meter(w_sr).integrated_loudness(written.astype(np.float64)))
+    assert disk_peak_dbfs <= -1.0
+    assert abs(disk_lufs - (-16.0)) <= 0.5
+
+    # Impossible constraint (ceiling -20 dBFS cannot achieve -16 LUFS) MUST delete output and raise RuntimeError
+    impossible_out = tmp_path / "impossible_out.wav"
+    with pytest.raises(RuntimeError):
+        eval_m1_three_way.loudness_match_wav(in_path, impossible_out, target_lufs=-16.0, peak_ceiling_dbfs=-20.0)
+    assert not impossible_out.exists()
