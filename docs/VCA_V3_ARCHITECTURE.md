@@ -76,6 +76,8 @@
 | `GET /api/v3/covers/{cover_id}/audio/{slot}` | HTTP Range 流式播放指定槽位音频（`direct_a` / `active_export` / `lead_dry` / 候选句） |
 | `GET /api/v3/covers/{cover_id}/peaks` | 获取主唱轨峰值波形数组供 WaveSurfer 快速渲染 |
 | `GET / PUT /api/v3/models/{model_id}/preset` | 读取或保存按歌手模型记忆的推理参数预设 |
+| `POST /api/v3/separation_models?model_id=all` | 资源面板显式安装。带请求头 `X-VCA-Install: 1`，支持 `all` 或单项资源 ID，严格离线或已有下载时返回 409 |
+| `GET /api/v3/separation_models` | 查询当前下载状态、文件序号、总数、文件名、已下载字节和可选总字节。任务状态为 `idle`、`running`、`done` 或 `failed` |
 | `GET /api/v3/offline_status` | 零联网检查三层离线资源就绪度、缺失文件明细与开源许可声明 |
 | `PUT /api/v3/offline_mode?enabled=true\|false` | 切换全局离线模式（与 `/api/settings` 同步） |
 | `WS /ws/v3/covers` | 实时推送所有 V3 翻唱任务的阶段进度与状态变更 |
@@ -84,13 +86,25 @@
 
 ## 5. 三层离线能力矩阵与离线包导入
 
-离线体检严格核对与 Worker 加载器 100% 一致的真实文件路径：
+离线体检根据 Worker 所需的文件和依赖配置判断资源是否就绪。实际推理效果需用本机权重验证。
 
 | 层级 | 必需文件（相对 `models_cache`） | 备选 / 说明 |
 | :--- | :--- | :--- |
 | **`direct_rvc`（干声直换）** | `rmvpe/rmvpe.pt`<br/>`hubert/contentvec/config.json`<br/>`hubert/contentvec/pytorch_model.bin` | 权重也支持 `hubert/contentvec/model.safetensors` |
-| **`full_song_separation`（整曲分离）** | `audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt`<br/>`audio_separator/mel_band_roformer_karaoke_aufr33_viperx.ckpt`<br/>`audio_separator/dereverb_mel_band_roformer_anvuew.ckpt` | 阶段 1 备选 `mel_band_roformer_kim_ft_unwa.ckpt`；阶段 3 备选 `UVR-DeEcho-DeReverb.pth`（与 `separate.py` 完全一致） |
+| **`full_song_separation`（整曲分离）** | `audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt`<br/>`audio_separator/mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt`<br/>`audio_separator/dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt` | 阶段 1 备选 `mel_band_roformer_kim_ft_unwa.ckpt`；阶段 3 备选 `UVR-DeEcho-DeReverb.pth`（与 `separate.py` 完全一致） |
 | **`auto_refine`（自动精修）** | `SoulX-Singer/cli/inference.py` + `phone_set.json` + `example/audio/zh_prompt.{mp3,wav}` + `zh_prompt.json`<br/>`soulx_singer/model.pt` + `config.yaml` | 可选：`whisper/`（`model.bin` + `config.json`）、`some/*.ckpt`（**CC BY-NC-SA 4.0 非商业**）、`sofa/*.ckpt` |
+
+整曲分离安装器使用固定的下载地址和 [audio-separator 发布的 SHA-256 清单](https://github.com/nomadkaraoke/python-audio-separator/blob/main/audio_separator/model-checksums.json)。只写入通过校验的文件，保留已有资源。下载失败可重试，已完成的文件会复用。切至严格离线后，安装器在下一次读取检查时停止，不继续请求后续文件。
+
+本地包还需要 `audio_separator/download_checks.json` 和与权重对应的配置文件。默认三组配置如下。
+
+| 资源 ID | 配置文件 |
+| --- | --- |
+| `bs_roformer_main` | `model_bs_roformer_ep_317_sdr_12.9755.yaml` |
+| `mel_roformer_karaoke` | `mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956_config.yaml` |
+| `mel_roformer_dereverb` | `dereverb_mel_band_roformer_anvuew.yaml` |
+
+备用 Kim 模型需要 `config_mel_band_roformer_kim_ft_unwa.yaml`。备用 UVR 去混响模型需要 `vr_model_data.json` 和 `mdx_model_data.json`。
 
 ```bash
 # 零联网体检

@@ -19,6 +19,8 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from app.db.repo import SQLiteRepo, utc_now
+from app.services.offline_manifest import inspect_offline_capabilities, is_offline_mode
+from app.services.separation_install import MODELS, SeparationInstaller
 from app.services.v3_cover_orchestrator import (
     DEFAULT_V3_PRESET,
     V3CoverOrchestrator,
@@ -669,10 +671,36 @@ def register_v3_routes(
         saved = repo.save_v3_model_preset(model_id, merged)
         return {"ok": True, "preset": saved}
 
+    installer = SeparationInstaller(dirs["models_cache"], lambda: is_offline_mode(repo.get_settings()))
+
+    @router.get("/separation_models")
+    def get_separation_install() -> dict[str, Any]:
+        return installer.snapshot()
+
+    @router.post("/separation_models", status_code=202)
+    def install_separation_models(request: Request, model_id: str = "all") -> dict[str, Any]:
+        # This local service also exposes legacy CORS routes. Reject cross-site downloads.
+        origin = request.headers.get("origin")
+        if origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+            raise HTTPException(403, "请在本机工作台发起下载。")
+        if request.headers.get("x-vca-install") != "1":
+            raise HTTPException(400, "缺少安装确认。")
+        if model_id != "all" and model_id not in MODELS:
+            raise HTTPException(400, "不支持该模型。")
+        if is_offline_mode(repo.get_settings()):
+            raise HTTPException(409, "严格离线模式禁止下载。")
+        status = inspect_offline_capabilities(models_cache_dir=dirs["models_cache"])
+        ids = [r["id"] for r in status["resources"] if r["id"] in MODELS
+               and not r["present"] and model_id in ("all", r["id"])]
+        if not ids:
+            return {"state": "done"}
+        try:
+            return installer.start(ids)
+        except (PermissionError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @router.get("/offline_status")
     def api_v3_offline_status() -> dict[str, Any]:
-        from app.services.offline_manifest import inspect_offline_capabilities
-
         settings = repo.get_settings()
         return {
             "ok": True,
@@ -685,8 +713,6 @@ def register_v3_routes(
     @router.put("/offline_mode")
     def api_v3_set_offline_mode(enabled: bool = Query(...)) -> dict[str, Any]:
         repo.set_setting("offline_mode", bool(enabled))
-        from app.services.offline_manifest import inspect_offline_capabilities
-
         return {
             "ok": True,
             **inspect_offline_capabilities(

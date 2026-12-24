@@ -508,6 +508,13 @@ def test_p1_offline_manifest_matches_separate_default_models_strictly(tmp_path: 
     (sep1 / "UVR-MDX-NET-Inst_HQ_3.onnx").write_bytes(b"wrong-fallback")
     (sep1 / DEFAULT_MODELS["karaoke"]).write_bytes(b"karaoke")
     (sep1 / DEFAULT_MODELS["dereverb"]).write_bytes(b"dereverb")
+    (sep1 / "download_checks.json").write_text(json.dumps({
+        "roformer_download_list": {"BS": {DEFAULT_MODELS["main_vocal"]: "model_bs_roformer_ep_317_sdr_12.9755.yaml"}}
+    }))
+    for name in ("config_mel_band_roformer_kim_ft_unwa.yaml",
+                 "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956_config.yaml",
+                 "dereverb_mel_band_roformer_anvuew.yaml"):
+        (sep1 / name).write_text("model: {}")
     st1 = inspect_offline_capabilities(models_cache_dir=c1, offline_mode=True)
     assert st1["tiers"]["full_song_separation"]["ready"] is False
 

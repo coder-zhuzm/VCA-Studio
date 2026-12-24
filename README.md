@@ -75,6 +75,10 @@ flowchart LR
 | **2. 整曲分离 (`full_song_separation`)** | `BS-Roformer` + `Mel-Band Karaoke` + `Mel-Band DeReverb` | 仍可直接拖入干声完成翻唱 |
 | **3. 自动精修 (`auto_refine`)** | `SoulX-Singer/model.pt`（可选 `Whisper` / `SOME` / `SOFA`） | 自动降级交付完整直出版本 **A** |
 
+**首次使用整曲分离**　打开右上角「设置 → 本机离线能力与资源清单」。在允许联网时关闭「严格离线模式」，点「一键安装缺失项」，也可逐项点击「安装」。下载仅涉及整曲分离的三个公开模型、对应配置和模型目录，不上传音频。干声直换可跳过这一步。
+
+安装过程中可关闭弹窗。完成后面板会自动刷新，确认「整曲分离」已就绪后可重新开启严格离线。若校验失败，按提示检查原文件后重试。严格离线环境可使用 `scripts/import_offline_bundle.py` 导入本地包，保留 `audio_separator` 下的配置和 `download_checks.json`。
+
 ### 5. 完整保留 V2 专业工作台与 48kHz 训练中心
 顶部导航栏可随时无缝切换至完整保留的 V2 页面，且 V3 数据库表（`v3_covers` / `v3_model_presets` / `v3_stem_mappings`）与工程输出目录（`projects/<id>/v3/`）均为**纯增量设计**，100% 兼容并保护旧 V2 工程与歌手模型：
 - **V2 改词与混音工作台 (`/workbench`)**：字幕式任意增减字排音、Scale Lock 汉字音高编辑、ACE Studio UTF-8 `.mid` 双向互通、Rubberband 无损移调 + Pedalboard 棚级人声链 + Pyloudnorm（`-10.5 / -14.0 LUFS`）自动母带。

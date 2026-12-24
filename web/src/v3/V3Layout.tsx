@@ -3,6 +3,7 @@ import {
   ArrowLeftRight,
   AudioLines,
   CheckCircle2,
+  Download,
   Layers,
   ListMusic,
   Settings,
@@ -14,7 +15,7 @@ import {
 import { MotionConfig } from 'motion/react'
 import React, { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { subscribeV3Covers } from '../api/v3'
+import { type SeparationInstall, subscribeV3Covers, v3Api } from '../api/v3'
 import { V3Switch } from './components/ui'
 import { cn } from './lib/cn'
 import { useV3Store } from './store/useV3Store'
@@ -34,6 +35,47 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
   } = useV3Store()
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [togglingOffline, setTogglingOffline] = useState(false)
+  const [install, setInstall] = useState<SeparationInstall>({ state: 'idle' })
+  const [starting, setStarting] = useState(false)
+  const [notice, setNotice] = useState('')
+  const busy = starting || install.state === 'running'
+  const needsModels = offlineStatus && !offlineStatus.tiers.full_song_separation?.ready
+
+  // On reopen, reconnect to the existing job instead of starting another download.
+  useEffect(() => {
+    if (!settingsOpen || starting) return
+    let stale = false
+    let timer: number | undefined
+    const poll = async () => {
+      try {
+        const status = await v3Api.separationInstall()
+        if (stale) return
+        setInstall(status)
+        if (status.state === 'running') timer = window.setTimeout(poll, 650)
+        else await loadOfflineStatus()
+      } catch {
+        if (!stale) timer = window.setTimeout(poll, 2500)
+      }
+    }
+    void poll()
+    return () => {
+      stale = true
+      window.clearTimeout(timer)
+    }
+  }, [settingsOpen, starting, loadOfflineStatus])
+
+  async function installModels(id: string) {
+    if (busy || offlineStatus?.offline_mode) return
+    setNotice('')
+    setStarting(true)
+    try {
+      setInstall(await v3Api.installSeparation(id))
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '启动下载失败，请重试。')
+    } finally {
+      setStarting(false)
+    }
+  }
 
   useEffect(() => {
     void loadModels()
@@ -72,6 +114,8 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
   ]
 
   const isOffline = Boolean(offlineStatus?.offline_mode)
+  const disabled = busy || isOffline || togglingOffline
+  const percent = Math.min(100, Math.round(((install.received ?? 0) / (install.size || 1)) * 100))
 
   return (
     <MotionConfig reducedMotion="user">
@@ -170,14 +214,14 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
             <Dialog.Content className="vca-v3-root fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[min(640px,92vw)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-[#293045] bg-[#14171f] p-6 shadow-2xl">
               <div className="flex items-start justify-between">
                 <div>
-                  <Dialog.Title className="text-base font-semibold text-white">
+                  <Dialog.Title className="m-0 text-base font-semibold text-white">
                     本机离线能力与资源清单
                   </Dialog.Title>
                   <Dialog.Description className="mt-1 text-xs text-[#8b94ab]">
                     模型备齐后核心流程完全断网运行，不依赖登录、云端推理或付费 API。
                   </Dialog.Description>
                 </div>
-                <Dialog.Close className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[#8b94ab] hover:bg-[#222736] hover:text-white">
+                <Dialog.Close aria-label="关闭资源清单" className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[#8b94ab] hover:bg-[#222736] hover:text-white">
                   <X className="h-4 w-4" />
                 </Dialog.Close>
               </div>
@@ -194,12 +238,16 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
                   </div>
                 </div>
                 <V3Switch
+                  label="严格离线模式"
                   checked={isOffline}
                   disabled={togglingOffline}
                   onCheckedChange={async (checked) => {
                     setTogglingOffline(true)
                     try {
                       await toggleOfflineMode(checked)
+                      setNotice('')
+                    } catch (err) {
+                      setNotice(err instanceof Error ? err.message : '切换离线模式失败')
                     } finally {
                       setTogglingOffline(false)
                     }
@@ -232,6 +280,49 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
                       </div>
                     )
                   })}
+                </div>
+              )}
+
+              {(needsModels || busy || notice) && (
+                <div className="mt-4 rounded-xl border border-[#303957] bg-[#171c2c] px-4 py-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0 text-xs leading-5 text-[#aab6d3]" role="status">
+                      <div className="font-medium text-white">
+                        {busy ? '正在安装整曲分离资源' : '整曲分离模型'}
+                      </div>
+                      {busy ? (
+                        <div className="truncate" title={install.filename}>
+                          {starting ? '准备下载…' : `${install.index}/${install.total} · ${install.filename}`}
+                        </div>
+                      ) : isOffline ? (
+                        '请先关闭严格离线模式，或导入本地资源包。'
+                      ) : (
+                        '联网补齐权重和配置，不上传音频。干声直换无需安装。'
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => void installModels('all')}
+                      className="v3-primary-btn inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 py-2 text-xs"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {busy ? (install.size ? `${percent}%` : '安装中…') : install.state === 'failed' ? '重试安装' : '一键安装缺失项'}
+                    </button>
+                  </div>
+                  {busy && (
+                    <progress
+                      aria-label="当前模型文件下载进度"
+                      className="mt-2 block h-1.5 w-full accent-[#818cf8]"
+                      value={install.size ? percent : undefined}
+                      max={100}
+                    />
+                  )}
+                  {(notice || (!busy && install.error)) && (
+                    <div role="alert" className="mt-2 text-xs break-all text-[#fda4af]">
+                      {notice || install.error}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -271,14 +362,26 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
                           </div>
                           <div className="mt-0.5 text-[11px] text-[#7c859c]">{res.note}</div>
                         </div>
-                        <span
-                          className={cn(
-                            'shrink-0 text-[11px] font-medium',
-                            res.present ? 'text-[#34d399]' : res.required ? 'text-[#f59e0b]' : 'text-[#64748b]',
-                          )}
-                        >
-                          {res.present ? '已就绪' : '未安装'}
-                        </span>
+                        {res.tier === 'full_song_separation' && !res.present && !isOffline ? (
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            aria-label={`安装${res.name}`}
+                            className="v3-ghost-btn shrink-0 cursor-pointer rounded-lg px-3 py-1.5 text-xs"
+                            onClick={() => void installModels(res.id)}
+                          >
+                            安装
+                          </button>
+                        ) : (
+                          <span
+                            className={cn(
+                              'shrink-0 text-[11px] font-medium',
+                              res.present ? 'text-[#34d399]' : res.required ? 'text-[#f59e0b]' : 'text-[#64748b]',
+                            )}
+                          >
+                            {res.present ? '已就绪' : '未安装'}
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>

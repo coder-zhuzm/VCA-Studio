@@ -24,8 +24,8 @@ ProgressCallback = Callable[[str, float, str, str], None]
 DEFAULT_MODELS = {
     "main_vocal": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
     "main_vocal_fallback": "mel_band_roformer_kim_ft_unwa.ckpt",
-    "karaoke": "mel_band_roformer_karaoke_aufr33_viperx.ckpt",
-    "dereverb": "dereverb_mel_band_roformer_anvuew.ckpt",
+    "karaoke": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
+    "dereverb": "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
     "dereverb_fallback": "UVR-DeEcho-DeReverb.pth",
 }
 

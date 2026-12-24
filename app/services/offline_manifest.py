@@ -7,8 +7,8 @@ Separates offline readiness into three clear tiers matching exact worker loader 
      - hubert/contentvec/pytorch_model.bin (or model.safetensors)
   2. full_song_separation: Full song -> 3-stage stems
      - audio_separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt (or mel_band_roformer_kim_ft_unwa.ckpt)
-     - audio_separator/mel_band_roformer_karaoke_aufr33_viperx.ckpt
-     - audio_separator/dereverb_mel_band_roformer_anvuew.ckpt (or UVR-DeEcho-DeReverb.pth)
+     - audio_separator/mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt
+     - audio_separator/dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt (or UVR-DeEcho-DeReverb.pth)
   3. auto_refine: Phrase diagnostics + SoulX-Singer F0/MIDI local resing
      - SoulX-Singer full runtime contract (matching worker/pipelines/soulx_bridge.py:
        cli/inference.py, soulxsinger/utils/phoneme/phone_set.json,
@@ -22,6 +22,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
+
+from app.services.separation_install import CATALOG, MODELS, valid_catalog
 
 RESOURCE_MANIFEST: list[dict[str, Any]] = [
     {
@@ -72,7 +74,7 @@ RESOURCE_MANIFEST: list[dict[str, Any]] = [
         "id": "mel_roformer_karaoke",
         "tier": "full_song_separation",
         "name": "Mel-Band Karaoke 去和声模型",
-        "rel_path": "audio_separator/mel_band_roformer_karaoke_aufr33_viperx.ckpt",
+        "rel_path": "audio_separator/mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
         "alt_rel_paths": [],
         "required": True,
         "license": "MIT",
@@ -83,7 +85,7 @@ RESOURCE_MANIFEST: list[dict[str, Any]] = [
         "id": "mel_roformer_dereverb",
         "tier": "full_song_separation",
         "name": "Mel-Band DeReverb 去混响模型",
-        "rel_path": "audio_separator/dereverb_mel_band_roformer_anvuew.ckpt",
+        "rel_path": "audio_separator/dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
         "alt_rel_paths": ["audio_separator/UVR-DeEcho-DeReverb.pth"],
         "required": True,
         "license": "MIT",
@@ -237,6 +239,20 @@ def _check_resource_present(cache_root: Path, item: dict[str, Any]) -> tuple[boo
         if not has_ckpt:
             return False, [f"{item['rel_path']}/*.ckpt"]
         return True, []
+
+    if rid in MODELS:
+        folder = cache_root / "audio_separator"
+        weight, yaml = MODELS[rid]
+        groups = [(weight, yaml)]
+        if rid == "bs_roformer_main":
+            groups.append(("mel_band_roformer_kim_ft_unwa.ckpt", "config_mel_band_roformer_kim_ft_unwa.yaml"))
+        elif rid == "mel_roformer_dereverb":
+            groups.append(("UVR-DeEcho-DeReverb.pth", "vr_model_data.json", "mdx_model_data.json"))
+        missing = min(([f"audio_separator/{name}" for name in group if not _is_nonempty_file(folder / name)]
+                       for group in groups), key=len)
+        if not valid_catalog(folder / CATALOG):
+            missing.append(f"audio_separator/{CATALOG}")
+        return not missing, missing
 
     candidates = [item["rel_path"], *(item.get("alt_rel_paths") or [])]
     for rel in candidates:

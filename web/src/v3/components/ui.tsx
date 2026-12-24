@@ -18,15 +18,18 @@ export function V3Switch({
   onCheckedChange,
   disabled,
   id,
+  label,
 }: {
   checked: boolean
   onCheckedChange: (checked: boolean) => void
   disabled?: boolean
   id?: string
+  label?: string
 }) {
   return (
     <SwitchPrimitive.Root
       id={id}
+      aria-label={label}
       checked={checked}
       disabled={disabled}
       onCheckedChange={onCheckedChange}

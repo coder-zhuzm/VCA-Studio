@@ -19,7 +19,6 @@
   --v3-emerald: #10b981;
   --v3-rose: #f43f5e;
 
-  min-height: 100vh;
   background-color: var(--v3-bg);
   color: var(--v3-text);
   font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
@@ -32,9 +31,41 @@
   box-sizing: border-box;
 }
 
+/* Keep the native button reset below utilities. No global preflight. */
+@layer theme {
+  :where(.vca-v3-root button) {
+    background-color: transparent;
+    background-image: none;
+    padding: 0;
+    border: 0 solid currentColor;
+    color: inherit;
+    font: inherit;
+  }
+}
 .vca-v3-root button {
+  -webkit-appearance: none;
+  appearance: none;
   font-family: inherit;
 }
+.vca-v3-root button.bg-white { color: #0e1015; }
+.vca-v3-root button.text-xs { font-size: 0.75rem; line-height: 1rem; }
+.vca-v3-root button.text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+.vca-v3-root button:focus-visible {
+  outline: 2px solid #9ba5ff;
+  outline-offset: 2px;
+}
+.vca-v3-root button[role="switch"] {
+  padding: 0;
+  border: 1px solid #48536b;
+  background-color: #252d40;
+}
+.vca-v3-root button[role="switch"][aria-checked="true"] {
+  background-color: #6370f8;
+  border-color: #808bff;
+}
+/* Dialog.Content and DropdownMenu.Content share the root class. */
+.vca-v3-root.min-h-screen { min-height: 100vh; }
+.vca-v3-root[role="dialog"] { max-height: 85vh; overflow-y: auto; }
 
 .v3-card {
   background: var(--v3-surface);

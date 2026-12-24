@@ -1,4 +1,4 @@
-"""VCA-Studio V2 metadata, cross-platform paths, and subprocess helpers."""
+"""VCA-Studio V3 metadata, cross-platform paths, and subprocess helpers."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "VCA-Studio"
-APP_TITLE = "VCA-Studio V2"
+APP_TITLE = "VCA-Studio V3"
 APP_VERSION = "2.0.0"
 DATA_DIR_NAME = ".vca_studio"
 

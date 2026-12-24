@@ -1,4 +1,4 @@
-"""VCA-Studio V2 local launcher (FastAPI + Browser or pywebview shell)."""
+"""VCA-Studio V3 local launcher (FastAPI + Browser or pywebview shell)."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def _wait_server_ready(url: str, timeout_sec: float = 15.0) -> bool:
 
 def main(argv: list[str] | None = None) -> None:
     _ensure_stdio_for_windowless()
-    parser = argparse.ArgumentParser(description="Launch VCA-Studio V2 control plane")
+    parser = argparse.ArgumentParser(description="Launch VCA-Studio V3 control plane")
     parser.add_argument("--host", default=config.SERVER_HOST)
     parser.add_argument("--port", type=int, default=config.SERVER_PORT)
     parser.add_argument("--browser", action="store_true", help="Open UI in system browser")

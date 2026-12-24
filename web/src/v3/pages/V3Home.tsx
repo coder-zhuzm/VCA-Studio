@@ -660,7 +660,7 @@ export function V3Home() {
         <Collapsible.Root open={advancedOpen} onOpenChange={setAdvancedOpen}>
           <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t border-[#1e2331] pt-5">
             <div className="flex items-center gap-3.5">
-              <V3Switch id="v3-auto-refine" checked={autoRefine} onCheckedChange={setAutoRefine} />
+              <V3Switch label="自动精修" id="v3-auto-refine" checked={autoRefine} onCheckedChange={setAutoRefine} />
               <label htmlFor="v3-auto-refine" className="cursor-pointer">
                 <div className="text-sm font-medium text-white">自动精修</div>
                 <div className="text-xs text-[#7c859c]">

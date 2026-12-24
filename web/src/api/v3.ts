@@ -162,6 +162,16 @@ export interface V3UploadResponse {
   peaks?: { peaks: number[]; duration_sec: number; sample_rate: number } | null
 }
 
+export interface SeparationInstall {
+  state: 'idle' | 'running' | 'done' | 'failed'
+  index?: number
+  total?: number
+  filename?: string
+  received?: number
+  size?: number
+  error?: string
+}
+
 export interface V3OfflineStatus {
   offline_mode: boolean
   models_cache_dir: string
@@ -316,6 +326,14 @@ export const v3Api = {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ preset }),
+    }),
+
+  separationInstall: () => reqJson<SeparationInstall>('/api/v3/separation_models'),
+
+  installSeparation: (id: string) =>
+    reqJson<SeparationInstall>(`/api/v3/separation_models?model_id=${encodeURIComponent(id)}`, {
+      method: 'POST',
+      headers: { 'X-VCA-Install': '1' },
     }),
 
   getOfflineStatus: () => reqJson<{ ok: boolean } & V3OfflineStatus>('/api/v3/offline_status'),
