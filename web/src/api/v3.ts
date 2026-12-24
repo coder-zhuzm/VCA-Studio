@@ -162,8 +162,20 @@ export interface V3UploadResponse {
   peaks?: { peaks: number[]; duration_sec: number; sample_rate: number } | null
 }
 
+export type DownloadSource = 'auto' | 'cn' | 'direct'
+
 export interface SeparationInstall {
-  state: 'idle' | 'running' | 'done' | 'failed'
+  state: 'idle' | 'running' | 'paused' | 'done' | 'failed'
+  phase?: 'probing' | 'connecting' | 'downloading' | 'verifying'
+  source?: DownloadSource
+  threads?: number
+  model_id?: string
+  active_source?: string
+  workers?: number
+  speed_bps?: number
+  resumed?: number
+  eta_seconds?: number
+  pausing?: boolean
   index?: number
   total?: number
   filename?: string
@@ -330,8 +342,16 @@ export const v3Api = {
 
   separationInstall: () => reqJson<SeparationInstall>('/api/v3/separation_models'),
 
-  installSeparation: (id: string) =>
-    reqJson<SeparationInstall>(`/api/v3/separation_models?model_id=${encodeURIComponent(id)}`, {
+  installSeparation: (id: string, source: DownloadSource, threads: number) => {
+    const params = new URLSearchParams({ model_id: id, source, threads: String(threads) })
+    return reqJson<SeparationInstall>(`/api/v3/separation_models?${params}`, {
+      method: 'POST',
+      headers: { 'X-VCA-Install': '1' },
+    })
+  },
+
+  pauseSeparation: () =>
+    reqJson<SeparationInstall>('/api/v3/separation_models/pause', {
       method: 'POST',
       headers: { 'X-VCA-Install': '1' },
     }),

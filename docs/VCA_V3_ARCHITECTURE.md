@@ -76,8 +76,9 @@
 | `GET /api/v3/covers/{cover_id}/audio/{slot}` | HTTP Range 流式播放指定槽位音频（`direct_a` / `active_export` / `lead_dry` / 候选句） |
 | `GET /api/v3/covers/{cover_id}/peaks` | 获取主唱轨峰值波形数组供 WaveSurfer 快速渲染 |
 | `GET / PUT /api/v3/models/{model_id}/preset` | 读取或保存按歌手模型记忆的推理参数预设 |
-| `POST /api/v3/separation_models?model_id=all` | 资源面板显式安装。带请求头 `X-VCA-Install: 1`，支持 `all` 或单项资源 ID，严格离线或已有下载时返回 409 |
-| `GET /api/v3/separation_models` | 查询当前下载状态、文件序号、总数、文件名、已下载字节和可选总字节。任务状态为 `idle`、`running`、`done` 或 `failed` |
+| `POST /api/v3/separation_models?model_id=all` | 资源面板显式安装。带请求头 `X-VCA-Install: 1`，支持 `all` 或单项资源 ID。可选 `source=auto / cn / direct` 和 `threads=1..8`（默认 4）。严格离线或已有下载时返回 409 |
+| `GET /api/v3/separation_models` | 查询当前下载状态、文件序号、总数、文件名、已下载和总字节、实际来源、分片并发数、复用字节数、速度与当前文件预计剩余秒数。任务状态为 `idle`、`running`、`paused`、`done` 或 `failed` |
+| `POST /api/v3/separation_models/pause` | 同样要求本机请求与安装确认头。异步停止，等状态为 `paused` 后重新发起安装即可继续 |
 | `GET /api/v3/offline_status` | 零联网检查三层离线资源就绪度、缺失文件明细与开源许可声明 |
 | `PUT /api/v3/offline_mode?enabled=true\|false` | 切换全局离线模式（与 `/api/settings` 同步） |
 | `WS /ws/v3/covers` | 实时推送所有 V3 翻唱任务的阶段进度与状态变更 |
@@ -95,6 +96,10 @@
 | **`auto_refine`（自动精修）** | `SoulX-Singer/cli/inference.py` + `phone_set.json` + `example/audio/zh_prompt.{mp3,wav}` + `zh_prompt.json`<br/>`soulx_singer/model.pt` + `config.yaml` | 可选：`whisper/`（`model.bin` + `config.json`）、`some/*.ckpt`（**CC BY-NC-SA 4.0 非商业**）、`sofa/*.ckpt` |
 
 整曲分离安装器使用固定的下载地址和 [audio-separator 发布的 SHA-256 清单](https://github.com/nomadkaraoke/python-audio-separator/blob/main/audio_separator/model-checksums.json)。只写入通过校验的文件，保留已有资源。下载失败可重试，已完成的文件会复用。切至严格离线后，安装器在下一次读取检查时停止，不继续请求后续文件。
+
+- `auto` 与 `cn` 包含第三方 HF-Mirror 和 GH-Proxy，`direct` 只请求 GitHub 源站及其重定向。目录与配置体积小，按顺序下载。大模型在 `auto` 且线程数大于 1 时并发试读 64 KiB，优先选择最先返回完整有效分片的源。`cn` 先试国内镜像，失败再试源站。
+- 大模型用 4 MiB 分片，校验 HTTP 206 范围与总长度。网络中断时按分片已有字节重试一次，失败换源。忽略 Range 并返回 200 的服务器使用完整单流下载，不拼接旧分片。
+- 可续传数据保存在 `audio_separator/.vca-parts-<SHA256>-<文件大小>-<分片大小>/`，独立于线程数和下载源。重新点击安装时读回断点，合并阶段需额外预留一个模型文件的磁盘空间。校验失败会丢弃损坏分片，成功后原子发布并清理该文件的断点。
 
 本地包还需要 `audio_separator/download_checks.json` 和与权重对应的配置文件。默认三组配置如下。
 

@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Callable
 from urllib.request import urlopen
+
+from .range_download import Download, Paused
 
 # audio-separator needs download_checks.json even for a fully cached Roformer.
 CATALOG = "download_checks.json"
@@ -36,6 +37,25 @@ MODELS = {
 }
 
 
+# Only fixed, public resources may pass through third-party mirrors.
+HF_PATHS = {
+    MODELS["bs_roformer_main"][0]: "Pragmaticl/music-source-separation-training-model/resolve/main/",
+    MODELS["mel_roformer_karaoke"][0]: "Sucial/MSST-WebUI/resolve/main/All_Models/vocal_models/model_",
+    MODELS["mel_roformer_dereverb"][0]: "anvuew/dereverb_mel_band_roformer/resolve/main/",
+}
+
+
+def sources_for(name: str, mode: str) -> list[tuple[str, str]]:
+    urls = [CATALOG_URL] if name == CATALOG else [MIRROR + name, UVR + name]
+    direct = [("GitHub" if i == 0 else "GitHub UVR", url) for i, url in enumerate(urls)]
+    if mode == "direct":
+        return direct
+    mirrors = [("GH-Proxy", "https://gh-proxy.org/" + urls[0])]
+    if name in HF_PATHS:
+        mirrors.insert(0, ("HF-Mirror", "https://hf-mirror.com/" + HF_PATHS[name] + name))
+    return mirrors + direct
+
+
 def valid_catalog(path: Path) -> bool:
     try:
         with path.open(encoding="utf-8") as f:
@@ -54,11 +74,29 @@ class SeparationInstaller:
         self.folder = cache / "audio_separator"
         self.offline = offline
         self._lock = threading.Lock()
+        self._pause = threading.Event()
         self._state = {"state": "idle"}
 
     def snapshot(self) -> dict:
         with self._lock:
-            return self._state.copy()
+            status = self._state.copy()
+        if time.monotonic() - status.pop("speed_time", 0) > 3 or status["state"] != "running":
+            status["speed_bps"] = 0
+        if status.get("speed_bps") and status.get("size"):
+            status["eta_seconds"] = round((status["size"] - status["received"]) / status["speed_bps"])
+        return status
+
+    def pause(self):
+        with self._lock:
+            if self._state["state"] == "running":
+                self._pause.set()
+                self._state["pausing"] = True
+        return self.snapshot()
+
+    def _check(self):
+        if self._pause.is_set():
+            raise Paused()
+        self._online()
 
     def _update(self, **fields):
         with self._lock:
@@ -68,7 +106,9 @@ class SeparationInstaller:
         if self.offline():
             raise PermissionError("严格离线模式已启用，已停止下载。")
 
-    def start(self, ids: list[str]) -> dict:
+    def start(self, ids: list[str], source="auto", threads=4) -> dict:
+        if source not in ("auto", "cn", "direct") or not 1 <= threads <= 8:
+            raise ValueError("下载设置无效。")
         if not ids or any(key not in MODELS for key in ids):
             raise ValueError("请选择缺失的整曲分离模型。")
         self._online()
@@ -79,8 +119,10 @@ class SeparationInstaller:
         with self._lock:
             if self._state["state"] == "running":
                 raise RuntimeError("已有模型正在下载。")
-            self._state = {"state": "running", "total": len(files), "index": 1, "filename": CATALOG}
-            thread = threading.Thread(target=self._run, args=(files,), daemon=True, name="vca-separation-install")
+            self._pause.clear()
+            self._state = {"state": "running", "source": source, "threads": threads,
+                           "model_id": ids[0] if len(ids) == 1 else "all", "total": len(files), "index": 1, "filename": CATALOG}
+            thread = threading.Thread(target=self._run, args=(files, source, threads), daemon=True, name="vca-separation-install")
             try:
                 thread.start()
             except RuntimeError:
@@ -88,7 +130,7 @@ class SeparationInstaller:
                 raise
             return self._state.copy()
 
-    def _run(self, files):
+    def _run(self, files, source, threads):
         try:
             self._online()
             override = os.getenv("AUDIO_SEPARATOR_MODEL_DIR")
@@ -96,8 +138,9 @@ class SeparationInstaller:
                 raise ValueError("AUDIO_SEPARATOR_MODEL_DIR 与应用缓存目录不同，请先统一目录。")
             self.folder.mkdir(exist_ok=True, parents=True)
             for i, name in enumerate(files, 1):
-                self._online()
-                self._update(index=i, filename=name, received=0, size=0)
+                self._check()
+                self._update(index=i, filename=name, received=0, size=0, resumed=0, workers=0,
+                             speed_bps=0, active_source="", phase="verifying")
                 path = self.folder / name
                 if path.exists():
                     if name == CATALOG:
@@ -108,48 +151,10 @@ class SeparationInstaller:
                     if not good:
                         raise ValueError(f"现有文件校验失败，已保留原文件。请移出后重试：{path}")
                     continue
-                urls = [CATALOG_URL] if name == CATALOG else [MIRROR + name, UVR + name]
-                for url in urls:
-                    self._online()
-                    try:
-                        self._download(url, path)
-                        break
-                    except PermissionError:
-                        raise
-                    except (OSError, ValueError):
-                        if url == urls[-1]:
-                            raise
-            self._update(state="done")
+                download = Download(path, SHA256[name], threads, urlopen, self._check, self._update)
+                download.run(sources_for(name, source), auto=source == "auto")
+            self._update(state="done", pausing=False)
+        except Paused:
+            self._update(state="paused", pausing=False)
         except Exception as exc:
-            self._update(state="failed", error=str(exc)[:400])
-
-    def _download(self, url, path):
-        digest = hashlib.sha256()
-        received = 0
-        # Stage beside the destination. A crash or connection error cannot expose a partial model.
-        with tempfile.TemporaryDirectory(prefix=".vca-install-", dir=self.folder) as tmp:
-            staged = Path(tmp) / "payload.part"
-            with urlopen(url, timeout=30) as response, staged.open("xb") as out:
-                size = int(response.headers.get("Content-Length") or 0)
-                self._update(size=size, received=0)
-                check_at = 0.0
-                while True:
-                    if time.monotonic() >= check_at:
-                        self._online()
-                        check_at = time.monotonic() + 0.25
-                    part = response.read(256 * 1024)
-                    if not part:
-                        break
-                    received += len(part)
-                    if received > (2 * 1024**3 if path.suffix == ".ckpt" else 4 * 1024**2):
-                        raise ValueError("下载文件异常过大。")
-                    digest.update(part)
-                    out.write(part)
-                    self._update(received=received)
-            if digest.hexdigest() != SHA256[path.name]:
-                raise ValueError(f"{path.name} 校验失败，请检查网络后重试。")
-            self._online()
-            if os.name == "nt":
-                staged.rename(path)  # Windows rename refuses to replace an existing file.
-            else:
-                os.link(staged, path)
+            self._update(state="failed", pausing=False, error=str(exc)[:400])

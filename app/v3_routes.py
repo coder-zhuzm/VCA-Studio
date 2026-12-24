@@ -12,7 +12,7 @@ import shutil
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
@@ -677,14 +677,26 @@ def register_v3_routes(
     def get_separation_install() -> dict[str, Any]:
         return installer.snapshot()
 
-    @router.post("/separation_models", status_code=202)
-    def install_separation_models(request: Request, model_id: str = "all") -> dict[str, Any]:
+    def require_local_install(request: Request) -> None:
         # This local service also exposes legacy CORS routes. Reject cross-site downloads.
         origin = request.headers.get("origin")
         if origin and origin != f"{request.url.scheme}://{request.url.netloc}":
             raise HTTPException(403, "请在本机工作台发起下载。")
         if request.headers.get("x-vca-install") != "1":
             raise HTTPException(400, "缺少安装确认。")
+
+    @router.post("/separation_models/pause")
+    def pause_separation_install(request: Request) -> dict[str, Any]:
+        require_local_install(request)
+        return installer.pause()
+
+    @router.post("/separation_models", status_code=202)
+    def install_separation_models(
+        request: Request, model_id: str = "all",
+        source: Literal["auto", "cn", "direct"] = "auto",
+        threads: int = Query(4, ge=1, le=8),
+    ) -> dict[str, Any]:
+        require_local_install(request)
         if model_id != "all" and model_id not in MODELS:
             raise HTTPException(400, "不支持该模型。")
         if is_offline_mode(repo.get_settings()):
@@ -695,7 +707,7 @@ def register_v3_routes(
         if not ids:
             return {"state": "done"}
         try:
-            return installer.start(ids)
+            return installer.start(ids, source, threads)
         except (PermissionError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from exc
 

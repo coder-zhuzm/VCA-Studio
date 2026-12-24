@@ -15,11 +15,30 @@ import {
 import { MotionConfig } from 'motion/react'
 import React, { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { type SeparationInstall, subscribeV3Covers, v3Api } from '../api/v3'
+import { type DownloadSource, type SeparationInstall, subscribeV3Covers, v3Api } from '../api/v3'
 import { V3Switch } from './components/ui'
 import { cn } from './lib/cn'
 import { useV3Store } from './store/useV3Store'
 import './styles/v3.css'
+
+function fileSize(bytes: number) {
+  return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MiB` : `${Math.round(bytes / 1024)} KiB`
+}
+
+function transferStatus(job: SeparationInstall) {
+  if (job.pausing) return '正在暂停…'
+  if (job.phase === 'probing') return '正在测速，选择下载源…'
+  if (job.phase === 'verifying') return '正在校验文件…'
+  const source = job.active_source || '下载源'
+  if (job.phase !== 'downloading') return `正在连接 ${source}…`
+  const eta = job.eta_seconds
+  const remaining = eta == null ? '' : eta < 60 ? `约 ${eta} 秒` : `约 ${Math.ceil(eta / 60)} 分钟`
+  return [
+    source, `${job.workers} 线程`, job.speed_bps ? `${fileSize(job.speed_bps)}/s` : '测速中',
+    job.size ? `${fileSize(job.received ?? 0)} / ${fileSize(job.size)}` : fileSize(job.received ?? 0),
+    remaining,
+  ].filter(Boolean).join(' · ')
+}
 
 export function V3Layout({ children }: { children: React.ReactNode }) {
   const location = useLocation()
@@ -36,6 +55,8 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [togglingOffline, setTogglingOffline] = useState(false)
   const [install, setInstall] = useState<SeparationInstall>({ state: 'idle' })
+  const [source, setSource] = useState<DownloadSource>('auto')
+  const [threads, setThreads] = useState(4)
   const [starting, setStarting] = useState(false)
   const [notice, setNotice] = useState('')
   const busy = starting || install.state === 'running'
@@ -51,7 +72,11 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
         const status = await v3Api.separationInstall()
         if (stale) return
         setInstall(status)
-        if (status.state === 'running') timer = window.setTimeout(poll, 650)
+        if (status.state === 'running') {
+          if (status.source) setSource(status.source)
+          if (status.threads) setThreads(status.threads)
+          timer = window.setTimeout(poll, 650)
+        }
         else await loadOfflineStatus()
       } catch {
         if (!stale) timer = window.setTimeout(poll, 2500)
@@ -69,9 +94,21 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
     setNotice('')
     setStarting(true)
     try {
-      setInstall(await v3Api.installSeparation(id))
+      setInstall(await v3Api.installSeparation(id, source, threads))
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '启动下载失败，请重试。')
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  async function pauseInstall() {
+    setStarting(true)
+    setNotice('')
+    try {
+      setInstall(await v3Api.pauseSeparation())
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '暂停失败，请重试。')
     } finally {
       setStarting(false)
     }
@@ -115,6 +152,8 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
 
   const isOffline = Boolean(offlineStatus?.offline_mode)
   const disabled = busy || isOffline || togglingOffline
+  const paused = install.state === 'paused'
+  const retry = paused || install.state === 'failed'
   const percent = Math.min(100, Math.round(((install.received ?? 0) / (install.size || 1)) * 100))
 
   return (
@@ -288,7 +327,7 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0 text-xs leading-5 text-[#aab6d3]" role="status">
                       <div className="font-medium text-white">
-                        {busy ? '正在安装整曲分离资源' : '整曲分离模型'}
+                        {busy ? '正在安装整曲分离资源' : paused ? '整曲分离下载已暂停' : '整曲分离模型'}
                       </div>
                       {busy ? (
                         <div className="truncate" title={install.filename}>
@@ -297,19 +336,41 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
                       ) : isOffline ? (
                         '请先关闭严格离线模式，或导入本地资源包。'
                       ) : (
-                        '联网补齐权重和配置，不上传音频。干声直换无需安装。'
+                        retry ? '继续安装将复用已保存的分片，可切换源或线程数。' :
+                          '仅下载公开模型和配置，支持断点续传。干声直换可跳过。'
                       )}
                     </div>
                     <button
                       type="button"
-                      disabled={disabled}
-                      onClick={() => void installModels('all')}
+                      disabled={busy ? starting || install.pausing : disabled}
+                      onClick={() => busy ? void pauseInstall() : void installModels(retry ? install.model_id ?? 'all' : 'all')}
                       className="v3-primary-btn inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 py-2 text-xs"
                     >
-                      <Download className="h-3.5 w-3.5" />
-                      {busy ? (install.size ? `${percent}%` : '安装中…') : install.state === 'failed' ? '重试安装' : '一键安装缺失项'}
+                      {!busy && <Download className="h-3.5 w-3.5" />}
+                      {busy ? (install.pausing ? '暂停中…' : '暂停') : paused ? '继续安装' : retry ? '重试安装' : '一键安装缺失项'}
                     </button>
                   </div>
+                  {!busy && !isOffline && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#aab6d3]">
+                      <select aria-label="下载源" value={source} onChange={e => setSource(e.target.value as DownloadSource)}
+                        className="rounded-lg border border-[#38415d] bg-[#10131a] px-2 py-1.5 text-white">
+                        <option value="auto">自动测速</option>
+                        <option value="cn">国内镜像优先</option>
+                        <option value="direct">仅 GitHub 源站</option>
+                      </select>
+                      <select aria-label="下载线程数" value={threads} onChange={e => setThreads(Number(e.target.value))}
+                        className="rounded-lg border border-[#38415d] bg-[#10131a] px-2 py-1.5 text-white">
+                        {[1, 2, 4, 8].map(n => <option value={n} key={n}>{n} 线程</option>)}
+                      </select>
+                      <span className="text-[11px]">{source === 'direct' ? '不使用第三方镜像' : '含第三方镜像 HF-Mirror / GH-Proxy'}</span>
+                    </div>
+                  )}
+                  {busy && (
+                    <div className="mt-2 flex justify-between gap-2 text-[11px] text-[#bdc9ec] tabular-nums">
+                      <span>{transferStatus(install)}{install.resumed ? ` · 续传自 ${fileSize(install.resumed)}` : ''}</span>
+                      {Boolean(install.size) && <span>{percent}%</span>}
+                    </div>
+                  )}
                   {busy && (
                     <progress
                       aria-label="当前模型文件下载进度"
