@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import json
 import platform
 import random
@@ -40,6 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from vca_candidate import measure_true_peak_dbtp
 from vca_trace import build_audio_checkpoint, is_diagnostics_trace_enabled, localize_first_fault
 from worker.pipelines.svs_render import TARGET_SR, run_svs_render_pipeline
 from worker.pipelines.transcribe_score import run_transcribe_score_pipeline
@@ -80,10 +82,35 @@ def _gpu_info() -> dict[str, Any]:
                 "cuda": True,
                 "name": str(props.name),
                 "total_vram_gb": round(props.total_memory / (1024**3), 2),
+                "total_vram_mib": round(props.total_memory / (1024**2), 1),
             }
     except Exception:
         pass
-    return {"cuda": False, "name": "CPU", "total_vram_gb": 0.0}
+    return {"cuda": False, "name": "CPU", "total_vram_gb": 0.0, "total_vram_mib": 0.0}
+
+
+def _sample_device_vram_used_mib() -> float | None:
+    """Sample whole-GPU used VRAM in MiB (distinct from process-allocated peak VRAM)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info(0)
+            return round((total_b - free_b) / (1024**2), 1)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if out:
+            return round(float(out.splitlines()[0].strip()), 1)
+    except Exception:
+        pass
+    return None
 
 
 def _soft_peak_limit(samples: np.ndarray, *, knee: float = 0.84, ceiling: float = 0.888) -> tuple[np.ndarray, bool]:
@@ -489,21 +516,45 @@ def run_three_way_eval(
         blind_wav = blind_dir / f"{sample_label}_{code}.wav"
         try:
             lm = loudness_match_wav(Path(variant_records[var_name]["raw_path"]), blind_wav, target_lufs=-16.0)
+            tp_rb = measure_true_peak_dbtp(blind_wav, target_dbtp=-1.0)
             blind_map[code] = {
                 "variant": var_name,
                 "blind_wav": str(blind_wav),
                 **lm,
+                "true_peak_readback": tp_rb,
             }
             variant_records[var_name]["loudness_info"] = lm
+            variant_records[var_name]["true_peak_readback"] = tp_rb
         except Exception as exc:
             variant_records[var_name]["ok"] = False
             variant_records[var_name]["error"] = f"等响/峰值校准失败: {exc}"
             loudness_errors.append(f"{var_name}: {exc}")
 
+    # Record per-variant speed (sec / audio minute) and dual VRAM metrics (process allocated vs whole GPU)
+    audio_minutes = max(1e-6, clip_dur_sec / 60.0)
+    device_vram_mib = _sample_device_vram_used_mib()
+    max_proc_vram_mib = 0.0
+    for rec in variant_records.values():
+        proc_mib = round(float(rec.get("peak_vram_gb") or 0.0) * 1024.0, 1)
+        rec["process_peak_vram_mib"] = proc_mib
+        rec["device_vram_used_mib"] = device_vram_mib
+        rec["sec_per_audio_min"] = round(float(rec.get("elapsed_sec") or 0.0) / audio_minutes, 2)
+        if proc_mib > max_proc_vram_mib:
+            max_proc_vram_mib = proc_mib
+
     expected_variants = [name for name, _ in variants] + (["ace_ref"] if ace_ref_resolved is not None else [])
     succeeded_variants = [k for k in expected_variants if variant_records[k]["ok"]]
     failed_variants = [k for k in expected_variants if not variant_records[k]["ok"]]
     overall_ok = (len(succeeded_variants) == len(expected_variants)) and (len(loudness_errors) == 0)
+
+    # Write strictly anonymous blind-listening sheets inside `blind/` (ZERO method/model/backend/path leaks!)
+    blind_sheet_paths = write_anonymous_blind_sheet(blind_dir=blind_dir, sample_label=sample_label, blind_map=blind_map)
+
+    disk_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
+    vram_target_mib = 7680.0
+    vram_within_target: bool | None = (
+        bool(device_vram_mib <= vram_target_mib) if device_vram_mib is not None else None
+    )
 
     summary = {
         "ok": overall_ok,
@@ -520,6 +571,14 @@ def run_three_way_eval(
         "git_commit": _git_short_rev(),
         "platform": platform.platform(),
         "gpu": _gpu_info(),
+        "vram_metrics": {
+            "process_allocated_peak_mib": max_proc_vram_mib,
+            "device_used_mib": device_vram_mib,
+            "target_device_mib": vram_target_mib,
+            "within_target": vram_within_target,
+            "note": "整卡显存与进程分配峰值分开记录；CPU 环境记 null 不代填 GPU 结论。",
+        },
+        "disk_overhead_mb": round(disk_bytes / (1024**2), 3),
         "sample_label": sample_label,
         "vocal_path": str(clip_vocal),
         "vocal_duration_sec": round(clip_dur_sec, 3),
@@ -531,6 +590,7 @@ def run_three_way_eval(
         "phrase_count": len(base_score.get("phrases") or []),
         "variants": variant_records,
         "blind_key": blind_map,
+        "anonymous_blind_sheets": blind_sheet_paths,
     }
     (out_dir / "eval_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     if trace_enabled:
@@ -547,7 +607,7 @@ def run_three_way_eval(
             encoding="utf-8",
         )
 
-    # Write Markdown listening sheet matching Notion 05
+    # Write Markdown listening sheet matching Notion 05 (kept outside `blind/` for evaluator only)
     way_label = "四路" if ace_ref_resolved is not None else "三路"
     md_lines = [
         f"# M1-03 {way_label}同曲对照听测记录 · {sample_label}",
@@ -555,28 +615,36 @@ def run_three_way_eval(
         f"- 运行状态：{'✅ 全部生成并通过 EBU R128 等响与 -1.0 dBFS 峰值复测' if overall_ok else f'❌ 部分或全部失败（失败项: {failed_variants}）'}",
         f"- 评测模式：`{summary['mode']}` | 严格链路/RVC 校验：`{strict_chain}`（权重：`{rvc_ckpt_str or '无'}`）",
         f"- 盲听随机种子：`{effective_seed}`（`{summary['seed_mode']}`）",
+        f"- 匿名盲听包目录：`blind/`（仅含匿名 WAV 与空白评分表，已隐藏映射/模型/后端/路径）",
         f"- 测试日期：{summary['created_at']} | 代码提交：`{summary['git_commit']}`",
         f"- 运行环境：{summary['platform']} / GPU: `{summary['gpu']['name']}` ({summary['gpu']['total_vram_gb']} GB)",
+        f"- 显存口径：进程分配峰值 `{max_proc_vram_mib} MiB` | 整卡已用 `{device_vram_mib if device_vram_mib is not None else 'N/A (CPU)'} MiB`（目标 ≤ 7680 MiB） | 磁盘增量 `{summary['disk_overhead_mb']} MB`",
         f"- 素材时长：`{clip_dur_sec:.2f}s` | 移调：`{transpose_semitones}` 半音 | RVC 参数：index={index_rate}, protect={protect}, rms={rms_mix_rate}",
         f"- 扒谱耗时：{transcribe_sec}s（共 {summary['phrase_count']} 句）",
         "",
         "## 盲听文件（严格 EBU R128 -16.0 ± 0.5 LUFS 且峰值 ≤ -1.0 dBFS 复测通过，答案见 eval_summary.json）",
         "",
-        "| 盲听编号 | 文件路径 | 时长 (s) | 实测 LUFS | 偏差 (dB) | 峰值 (dBFS) | 错词/吞字 | 接缝 | 音色自然度 | 总体评价（更好/持平/更差） |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 盲听编号 | 文件名 | 时长 (s) | 实测 LUFS | 偏差 (dB) | 峰值 (dBFS) | 真峰值 (dBTP / 工具) | 错词/吞字 | 接缝 | 音色自然度 | 总体评价（更好/持平/更差） |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for code, info in blind_map.items():
+        tp = info.get("true_peak_readback") or {}
+        tp_str = (
+            f"{tp['true_peak_dbtp']:.2f} ({tp.get('tool')})"
+            if tp.get("verified") and tp.get("true_peak_dbtp") is not None
+            else str(tp.get("status") or "未验证")
+        )
         md_lines.append(
             f"| `{code}` | `{Path(info['blind_wav']).name}` | {info['duration_sec']} | "
-            f"{info['actual_lufs']:.2f} | {info['lufs_error_db']:+.3f} | {info['peak_dbfs']:.2f} | "
+            f"{info['actual_lufs']:.2f} | {info['lufs_error_db']:+.3f} | {info['peak_dbfs']:.2f} | {tp_str} | "
             "待填 | 待填 | 待填 | 待填 |"
         )
     md_lines += [
         "",
         "## 各模式运行耗时、设备精度、峰值显存与实际推理后端",
         "",
-        "| 模式 | 状态 | 耗时 (s) | SVS 后端 | RVC 后端 | 设备 / 精度 | 峰值显存 (GB) | F0 / 特征后端 | 异常 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 模式 | 状态 | 耗时 (s) | 每分钟音频耗时 (s/min) | SVS 后端 | RVC 后端 | 设备 / 精度 | 进程峰值显存 (MiB) | F0 / 特征后端 | 异常 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for var_name, rec in variant_records.items():
         f0_feat = ", ".join(rec.get("f0_backends", []) + rec.get("feature_backends", [])) or "—"
@@ -585,14 +653,177 @@ def run_three_way_eval(
             if (rec.get("rvc_device") or rec.get("rvc_precision"))
             else "—"
         )
-        vram_str = f"{float(rec.get('peak_vram_gb') or 0.0):.3f}"
+        vram_str = f"{float(rec.get('process_peak_vram_mib') or 0.0):.1f}"
         md_lines.append(
-            f"| `{var_name}` | {'成功' if rec['ok'] else '失败'} | {rec['elapsed_sec']} | "
+            f"| `{var_name}` | {'成功' if rec['ok'] else '失败'} | {rec['elapsed_sec']} | {rec.get('sec_per_audio_min', 0.0)} | "
             f"{', '.join(rec['backends']) or '—'} | {', '.join(rec.get('rvc_backends') or []) or '—'} | "
             f"{dev_prec} | {vram_str} | {f0_feat} | {rec['error'] or '无'} |"
         )
     (out_dir / "listening_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return summary
+
+
+def write_anonymous_blind_sheet(
+    *,
+    blind_dir: Path,
+    sample_label: str,
+    blind_map: dict[str, dict[str, Any]],
+) -> dict[str, str]:
+    """Write listener-safe blank blind-scoring sheets inside `blind/`.
+
+    Strictly excludes variant names, backend identifiers, model names, seeds, and host file paths.
+    """
+    blind_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = blind_dir / f"{sample_label}_blind_sheet.csv"
+    md_path = blind_dir / f"{sample_label}_blind_sheet.md"
+
+    headers = [
+        "sample_label",
+        "blind_id",
+        "audio_filename",
+        "duration_sec",
+        "dictation_transcript",
+        "lyric_errors",
+        "pitch_naturalness_1_5",
+        "seam_or_artifacts",
+        "overall_verdict",
+        "listener_notes",
+    ]
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(headers)
+        for code, info in blind_map.items():
+            writer.writerow(
+                [
+                    sample_label,
+                    code,
+                    Path(str(info.get("blind_wav") or "")).name,
+                    info.get("duration_sec", ""),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                ]
+            )
+
+    lines = [
+        f"# 匿名盲听空白评分表 · {sample_label}",
+        "",
+        "> 盲听规则：先盲听并填写听写文本，再核对确认歌词。本表已隐藏方法、模型、后端与本地绝对路径。",
+        "",
+        "| 匿名编号 | 音频文件 | 时长 (s) | 听写文本 | 错/漏/多字 | 音高自然度 (1-5) | 接缝/异音 | 总体评价（更好/持平/更差/不可评） | 备注 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for code, info in blind_map.items():
+        fname = Path(str(info.get("blind_wav") or "")).name
+        lines.append(f"| `{code}` | `{fname}` | {info.get('duration_sec', '')} | | | | | | |")
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"csv": str(csv_path), "md": str(md_path)}
+
+
+def aggregate_q12_release_gate(
+    records: list[dict[str, Any]],
+    *,
+    safety_checks: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Aggregate Q12 blind-test & holdout records into an honest release-gate matrix.
+
+    Enforces Section 6 rules:
+      - Zero-tolerance safety gate: any non-zero violation stops release immediately.
+      - Always reports valid denominator alongside total attempted (never hides failures/fallbacks).
+      - Recommends enabling a scenario ONLY when holdout valid controls exist, improvements > regressions,
+        zero new severe dropouts or lyric errors, and review time did not increase.
+    """
+    safety = {
+        "a_overwritten": int((safety_checks or {}).get("a_overwritten", 0)),
+        "bad_b_adopted": int((safety_checks or {}).get("bad_b_adopted", 0)),
+        "wrong_export_version": int((safety_checks or {}).get("wrong_export_version", 0)),
+        "unconfirmed_lyrics_auto_resung": int((safety_checks or {}).get("unconfirmed_lyrics_auto_resung", 0)),
+    }
+    safety_violations = [k for k, v in safety.items() if v > 0]
+    safety_passed = len(safety_violations) == 0
+
+    outcome_counts = {
+        "better_than_a": 0,
+        "tied_with_a": 0,
+        "worse_than_a": 0,
+        "unrateable": 0,
+        "not_generated": 0,
+        "fallback_to_a": 0,
+    }
+    failures: list[dict[str, Any]] = []
+    by_scenario: dict[str, list[dict[str, Any]]] = {}
+
+    for rec in records:
+        verdict = str(rec.get("verdict") or "unrateable")
+        if verdict in outcome_counts:
+            outcome_counts[verdict] += 1
+        else:
+            outcome_counts["unrateable"] += 1
+        scenario = str(rec.get("scenario") or "unspecified")
+        by_scenario.setdefault(scenario, []).append(rec)
+        if verdict in ("worse_than_a", "not_generated", "unrateable") or rec.get("new_severe_dropout") or rec.get("new_lyric_error"):
+            failures.append(
+                {
+                    "sample_id": str(rec.get("sample_id") or ""),
+                    "scenario": scenario,
+                    "verdict": verdict,
+                    "reason": str(rec.get("failure_reason") or rec.get("notes") or verdict),
+                }
+            )
+
+    valid_denominator = (
+        outcome_counts["better_than_a"]
+        + outcome_counts["tied_with_a"]
+        + outcome_counts["worse_than_a"]
+    )
+    release_matrix: dict[str, dict[str, Any]] = {}
+    for scenario, items in sorted(by_scenario.items()):
+        holdout = [x for x in items if str(x.get("split") or "holdout") == "holdout"]
+        h_better = sum(1 for x in holdout if x.get("verdict") == "better_than_a")
+        h_tied = sum(1 for x in holdout if x.get("verdict") == "tied_with_a")
+        h_worse = sum(1 for x in holdout if x.get("verdict") == "worse_than_a")
+        h_valid = h_better + h_tied + h_worse
+        severe_dropout = any(bool(x.get("new_severe_dropout")) for x in holdout)
+        lyric_err = any(bool(x.get("new_lyric_error")) for x in holdout)
+        review_slower = any(bool(x.get("review_time_increased")) for x in holdout)
+
+        if not safety_passed:
+            decision = "blocked_safety_violation"
+        elif h_valid == 0:
+            decision = "blocked_insufficient_evidence"
+        elif severe_dropout or lyric_err or review_slower or h_better <= h_worse:
+            decision = "keep_manual_only"
+        else:
+            decision = "recommend_enable"
+
+        release_matrix[scenario] = {
+            "total_records": len(items),
+            "holdout_valid_denominator": h_valid,
+            "holdout_better": h_better,
+            "holdout_tied": h_tied,
+            "holdout_worse": h_worse,
+            "severe_dropout_detected": severe_dropout,
+            "new_lyric_error_detected": lyric_err,
+            "review_time_increased": review_slower,
+            "decision": decision,
+        }
+
+    return {
+        "safety_passed": safety_passed,
+        "safety_checks": safety,
+        "safety_violations": safety_violations,
+        "total_attempted": len(records),
+        "valid_denominator": valid_denominator,
+        "outcomes": outcome_counts,
+        "failures": failures,
+        "release_matrix": release_matrix,
+        "can_merge_main": bool(safety_passed and valid_denominator > 0 and all(
+            m["decision"] in ("recommend_enable", "keep_manual_only") for m in release_matrix.values()
+        )),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

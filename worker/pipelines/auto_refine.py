@@ -348,6 +348,9 @@ def run_v3_local_refine_pipeline(
                 )
                 continue
         if act == "keep_direct":
+            if route.get("reason"):
+                skipped_reasons[pid] = str(route["reason"])
+                d["candidate_ready"] = False
             continue
         # Q06: Route ONLY dereverb-damaged phrases to pre-dereverb lead_raw (never altering full-song A)
         if str(d.get("preferred_source") or "") == "lead_raw" and lead_raw_path and Path(lead_raw_path).is_file():
