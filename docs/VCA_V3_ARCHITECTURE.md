@@ -155,16 +155,16 @@ python scripts/import_offline_bundle.py --bundle vca_offline_pack.zip --cache-di
 
 | 任务 | 核心增量与落盘位置 | 关键接口 / 开关 |
 | :--- | :--- | :--- |
-| **Q01 逐句诊断追踪** | `vca_trace.py` 默认关闭的检查点追踪（`lead_raw` / `lead_dry` / `direct_a` / `guide_pre_rvc` / `post_rvc_b` / `export_readback`）与首错阶段定位 `localize_first_fault` | `GET / PUT /api/v3/diagnostics_trace`、`POST /api/v3/covers/{id}/trace/playback` |
-| **Q02 take_id 版本绑定** | 候选内容摘要、区间、歌词/乐谱快照按 `take_id` 独立留档；`decisions` / `undo` 与 `projects.score_json` 同 SQLite 事务提交，409 冲突零副作用 | `GET /api/v3/covers/{id}/audio/candidate?phrase_id=...&take_id=...` |
+| **Q01 逐句诊断追踪** | `vca_trace.py` 默认关闭的检查点追踪（`lead_raw` / `lead_dry` / `direct_a` / `guide_pre_rvc` / `post_rvc_b` / `export_readback`）与首错阶段定位 `localize_first_fault` | `GET / PUT /api/v3/diagnostics_trace`、`POST /api/v3/covers/{cover_id}/trace/playback` |
+| **Q02 take_id 版本绑定** | 候选内容摘要、区间、歌词/乐谱快照按 `take_id` 独立留档；`decisions` / `undo` 与 `projects.score_json` 同 SQLite 事务提交，409 冲突零副作用 | `GET /api/v3/covers/{cover_id}/audio/{slot}`（`slot=candidate` + `phrase_id` & `take_id`） |
 | **Q03 统一候选质检** | `vca_candidate.py` `evaluate_candidate` 统一自动/手动/试听/采用/导出门禁，导唱预检提前终止、单句失败隔离，冻结 50ms / 连续 6 帧或 60% 失声基线 | 复用 `resing_phrase` / `decisions` / `export`（统一返回结构化错误码与中文恢复动作） |
-| **Q04 歌词音素安全** | `score_reflow.py` 改词容量预检（防截字/越句）、未知语种/音素护栏、非确认歌词降级保护 | `POST /api/v3/covers/{id}/lyrics_preflight` |
+| **Q04 歌词音素安全** | `score_reflow.py` 改词容量预检（防截字/越句）、未知语种/音素护栏、非确认歌词降级保护 | `POST /api/v3/covers/{cover_id}/lyrics_preflight` |
 | **Q05 音高复核与唱腔保护** | 统一绝对时间与单次移调记录，独立可离线 F0 复核器，保护颤音/滑音/换气/有意八度跳进，零检索保持零，RVC 重试需改善证据 | `worker/pipelines/phrase_diagnostics.py` / `rvc_core/` |
 | **Q06 去混响损伤与按句换源** | `separate.py` / `phrase_diagnostics.py` 延迟与电平对齐后比较 `lead_raw` 与 `lead_dry`，仅问题句备选换源且绝不用全曲混音替代，换源缓存键独立 | `worker/pipelines/separate.py` / `auto_refine.py` |
 | **Q07 决策表串行路由** | `plan_phrase_repair_route` 串行回退、跨重启自动尝试上限（单句 ≤2 / 全曲 ≤6）、结构化 `attempt_history`、`.cancelled` 短路与 OOM `release_vram()` | `worker/pipelines/auto_refine.py` / `v3_cover_orchestrator.py` |
-| **Q08 异音检测与真峰值回读** | `detect_audio_artifacts` 拆分源削波/模型尖刺/接缝爆音/持续窄带啸叫（仅标注不自动陷波）/监听回授；`measure_true_peak_dbtp` 优先 `ffmpeg ebur128` 次选 4× SciPy ITU-R BS.1770（无表计标 `未验证`） | `POST /api/v3/covers/{id}/export`（`export_mode`: `vocal_pcm` \| `master_mix`） |
-| **Q09 精修台四分类与回退** | `classify_cover_phrases` 按 `待补词 / 待试听 / 保留 A / 已采用` 归类；精修台默认仅显示需判断句、展示拒收原因、仅试听等响开关、B→A 全场景回退与 409 自动刷新 | `GET /api/v3/covers/{id}`（含 `review_buckets`、`phrase_review_meta`、`active_export_version`） |
-| **Q10 本地精修曲库（独立开关）** | 增量 SQLite 表 `v3_song_library` / `v3_song_library_versions` / `v3_song_voice_runs`；换音色复用干轨与人工校对跳过分离与识词，独立存储目标音色输出，支持文件变更/缺失检测、重定位与回退 | `GET / PUT /api/v3/library/enabled`、`/api/v3/library*` |
+| **Q08 异音检测与真峰值回读** | `detect_audio_artifacts` 拆分源削波/模型尖刺/接缝爆音/持续窄带啸叫（仅标注不自动陷波）/监听回授；`measure_true_peak_dbtp` 优先 `ffmpeg ebur128` 次选 4× SciPy ITU-R BS.1770（无表计标 `未验证`） | `POST /api/v3/covers/{cover_id}/export`（`export_mode`: `vocal_pcm` \| `master_mix`） |
+| **Q09 精修台四分类与回退** | `classify_cover_phrases` 按 `待补词 / 待试听 / 保留 A / 已采用` 归类；精修台默认仅显示需判断句、展示拒收原因、仅试听等响开关、B→A 全场景回退与 409 自动刷新 | `GET /api/v3/covers/{cover_id}`（含 `review_buckets`、`phrase_review_meta`、`active_export_version`） |
+| **Q10 本地精修曲库（独立开关）** | 增量 SQLite 表 `v3_song_library` / `v3_song_library_versions` / `v3_song_voice_runs`；换音色复用干轨与人工校对跳过分离与识词，独立存储目标音色输出，支持文件变更/缺失检测、重定位与回退 | `GET / PUT /api/v3/library/enabled`、`GET / POST /api/v3/library`、`POST /api/v3/library/{song_id}/create_cover` |
 | **Q11 限定区间改词（独立开关）** | `plan_bounded_lyric_edit` 与 `reflow_bounded_phrase_selection` 支持单句内选区与显式含淡化边界；`v3_audio_splice.py` 保留原 PCM 位深（16/24/32/float）与双声道并校验区间外逐采样一致 | `GET / PUT /api/v3/bounded_edit/enabled`、`lyrics_preflight` / `resing_phrase`（`edit_start` / `edit_end`） |
 
 ### 7.2 Q12 Windows RTX 2060 SUPER 8 GB 实机验收与放行步骤

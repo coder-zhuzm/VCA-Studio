@@ -653,7 +653,7 @@ def run_three_way_eval(
             if (rec.get("rvc_device") or rec.get("rvc_precision"))
             else "—"
         )
-        vram_str = f"{float(rec.get('process_peak_vram_mib') or 0.0):.1f}"
+        vram_str = f"{float(rec.get('peak_vram_gb') or 0.0):.3f} GB ({float(rec.get('process_peak_vram_mib') or 0.0):.1f} MiB)"
         md_lines.append(
             f"| `{var_name}` | {'成功' if rec['ok'] else '失败'} | {rec['elapsed_sec']} | {rec.get('sec_per_audio_min', 0.0)} | "
             f"{', '.join(rec['backends']) or '—'} | {', '.join(rec.get('rvc_backends') or []) or '—'} | "
