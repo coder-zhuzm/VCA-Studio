@@ -1006,7 +1006,7 @@ export function V3Review() {
                         {ph.lyrics || `（待补词）乐句 ${ph.index + 1}`}
                       </div>
                       {ph.rejection_reason && (
-                        <div className="mt-1 truncate text-[11px] text-[#fbbf24]">
+                        <div className="mt-1 truncate text-[11px] leading-4 text-[#fbbf24]">
                           {ph.rejection_reason}
                         </div>
                       )}
