@@ -48,6 +48,14 @@ def run_v3_local_refine_pipeline(
     candidates_dir = Path(str(payload.get("candidates_dir") or (Path(payload.get("work_dir", ".")) / "candidates"))).expanduser().resolve()
     candidates_dir.mkdir(parents=True, exist_ok=True)
     lead_raw_path = str(payload.get("lead_raw_path") or "")
+    full_mix_path = str(payload.get("full_mix_path") or "")
+    if lead_raw_path and full_mix_path:
+        try:
+            if Path(lead_raw_path).expanduser().resolve() == Path(full_mix_path).expanduser().resolve():
+                lead_raw_path = ""
+        except Exception:
+            if lead_raw_path.strip() == full_mix_path.strip():
+                lead_raw_path = ""
     reference_vocal_path = str(payload.get("reference_vocal_path") or "")
     direct_vocal_a_path = str(payload.get("direct_vocal_a_path") or "")
     preset = dict(payload.get("preset") or {})
@@ -133,6 +141,12 @@ def run_v3_local_refine_pipeline(
                 continue
         if act == "keep_direct":
             continue
+        # Q06: Route ONLY dereverb-damaged phrases to pre-dereverb lead_raw (never altering full-song A)
+        if str(d.get("preferred_source") or "") == "lead_raw" and lead_raw_path and Path(lead_raw_path).is_file():
+            phrase["reference_vocal_override"] = lead_raw_path
+            phrase["source_tag"] = "lead_raw"
+            if isinstance(d.get("source_comparison"), dict):
+                phrase["source_alignment"] = d["source_comparison"]
         if act == "rvc_retry":
             # Tune protect & index_rate specifically for post-RVC swallowing recovery
             phrase["rvc_params_override"] = retry_params(preset)

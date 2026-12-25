@@ -1075,8 +1075,13 @@ def run_svs_render_pipeline(
             "rms_mix_rate": float(phrase_override_params.get("rms_mix_rate", rvc_params["rms_mix_rate"])),
         }
 
-        use_orig_hybrid = (ref_audio is not None) and (action in _DIRECT_ACTIONS)
-        source_mode = "orig_lead_dry" if use_orig_hybrid else action
+        phrase_ref_override = str(phrase.get("reference_vocal_override") or "").strip()
+        has_phrase_override = bool(phrase_ref_override and Path(phrase_ref_override).is_file())
+        eff_ref_digest = _file_content_digest(phrase_ref_override) if has_phrase_override else ref_digest
+        phrase_source_tag = str(phrase.get("source_tag") or ("lead_raw" if has_phrase_override else "lead_dry"))
+
+        use_orig_hybrid = ((ref_audio is not None) or has_phrase_override) and (action in _DIRECT_ACTIONS)
+        source_mode = f"orig_{phrase_source_tag}" if use_orig_hybrid else action
         f0_slice = _extract_phrase_f0_slice(score, p_start, p_end) if action == "resing_f0" else None
 
         sha = compute_phrase_cache_key(
@@ -1088,7 +1093,7 @@ def run_svs_render_pipeline(
             guide_ver=guide_ver,
             source_mode=source_mode,
             phrase_action=action,
-            reference_vocal_digest=ref_digest,
+            reference_vocal_digest=eff_ref_digest,
             rvc_checkpoint_digest=ckpt_digest,
             rvc_index_digest=idx_digest,
             prompt_sample_digest=prompt_digest,
@@ -1121,6 +1126,7 @@ def run_svs_render_pipeline(
                 "cache_key": sha,
                 "wav_path": str(cache_wav),
                 "backend": "cache_hit",
+                "source_tag": phrase_source_tag,
                 "start": p_start,
                 "end": p_end,
             }
@@ -1145,12 +1151,36 @@ def run_svs_render_pipeline(
     pending_items: list[tuple[int, dict[str, Any], Path, np.ndarray, str, str, str, dict[str, Any]]] = []
     phrase_octave_shifts: dict[int, int] = {}
     orig_phrase_indices: set[int] = set()
-    if to_render:
-        orig_render_items = [item for item in to_render if (ref_audio is not None and item[3] in _DIRECT_ACTIONS)]
-        svs_render_items = [item for item in to_render if not (ref_audio is not None and item[3] in _DIRECT_ACTIONS)]
+    alt_ref_cache: dict[str, np.ndarray] = {}
 
-        # Hybrid preservation (B-06) + clean_local / rvc_retry direct paths
-        if orig_render_items and ref_audio is not None:
+    def _load_alt_ref(path_s: str) -> np.ndarray | None:
+        if path_s in alt_ref_cache:
+            return alt_ref_cache[path_s]
+        p = Path(path_s)
+        if not p.is_file():
+            return None
+        w, w_sr = sf.read(str(p), dtype="float32")
+        if w.ndim > 1:
+            w = np.mean(w, axis=1)
+        if w_sr != TARGET_SR:
+            gcd = int(np.gcd(w_sr, TARGET_SR))
+            w = signal.resample_poly(w, TARGET_SR // gcd, w_sr // gcd).astype(np.float32)
+        alt_ref_cache[path_s] = w.astype(np.float32)
+        return alt_ref_cache[path_s]
+
+    if to_render:
+        orig_render_items = [
+            item
+            for item in to_render
+            if (
+                (ref_audio is not None or bool(str(item[1].get("reference_vocal_override") or "").strip()))
+                and item[3] in _DIRECT_ACTIONS
+            )
+        ]
+        svs_render_items = [item for item in to_render if item not in orig_render_items]
+
+        # Hybrid preservation (B-06) + clean_local / rvc_retry direct paths (with Q06 per-phrase source override)
+        if orig_render_items:
             if progress_cb:
                 progress_cb(
                     "svs_guide",
@@ -1161,17 +1191,29 @@ def run_svs_render_pipeline(
             for idx, phrase, cache_wav, action, sha, eff_params in orig_render_items:
                 p_start = float(phrase.get("start") or 0.0)
                 p_end = float(phrase.get("end") or (p_start + 1.0))
-                orig_seg = _slice_reference_vocal(ref_audio, TARGET_SR, p_start, p_end)
+                p_override = str(phrase.get("reference_vocal_override") or "").strip()
+                src_tag = str(phrase.get("source_tag") or ("lead_raw" if p_override else "lead_dry"))
+                active_ref = _load_alt_ref(p_override) if p_override else ref_audio
+                if active_ref is None:
+                    active_ref = ref_audio
+                assert active_ref is not None
+                align_meta = phrase.get("source_alignment") if isinstance(phrase.get("source_alignment"), dict) else {}
+                lag_sec = float(align_meta.get("lag_ms") or 0.0) / 1000.0 if p_override else 0.0
+                orig_seg = _slice_reference_vocal(active_ref, TARGET_SR, max(0.0, p_start + lag_sec), max(0.1, p_end + lag_sec))
+                if p_override and align_meta.get("gain_scale"):
+                    g = float(np.clip(float(align_meta["gain_scale"]), 0.25, 4.0))
+                    orig_seg = np.clip(orig_seg * g, -0.98, 0.98).astype(np.float32)
                 if action == "clean_local":
                     orig_seg = _apply_local_edge_cleanup(orig_seg, TARGET_SR)
-                    backend_name = "orig_lead_dry_clean_local"
+                    backend_name = f"orig_{src_tag}_clean_local"
                 elif action == "rvc_retry":
-                    backend_name = "orig_lead_dry_rvc_retry"
+                    backend_name = f"orig_{src_tag}_rvc_retry"
                 else:
-                    backend_name = "orig_lead_dry_hybrid"
+                    backend_name = f"orig_{src_tag}_hybrid"
                 orig_phrase_indices.add(idx)
                 backends_used.add(backend_name)
                 tr = _ensure_phrase_trace(phrase, action)
+                tr["source_tag"] = src_tag
                 tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
                     "pre_rvc_guide", reason="direct_path_no_guide", backend=backend_name
                 )
@@ -1421,6 +1463,7 @@ def run_svs_render_pipeline(
                     "wav_path": str(cache_wav),
                     "backend": backend_name,
                     "rvc_backend": "bypass_no_rvc",
+                    "source_tag": str(phrase.get("source_tag") or ("lead_raw" if phrase.get("reference_vocal_override") else "lead_dry")),
                     "start": float(phrase["start"]),
                     "end": float(phrase["end"]),
                 }
@@ -1586,6 +1629,7 @@ def run_svs_render_pipeline(
                         "rvc_device": rvc_device,
                         "rvc_precision": rvc_precision,
                         "peak_vram_gb": round(peak_vram_gb, 3),
+                        "source_tag": str(phrase.get("source_tag") or ("lead_raw" if phrase.get("reference_vocal_override") else "lead_dry")),
                         "start": p_start_f,
                         "end": p_end_f,
                         "pitch_timeline": pitch_timeline,

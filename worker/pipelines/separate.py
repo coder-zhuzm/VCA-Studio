@@ -658,18 +658,49 @@ def run_karaoke_and_dereverb(
     return result
 
 
+def should_skip_separation(payload: dict[str, Any]) -> tuple[bool, str]:
+    """Return `(True, reason)` when input is already a pure dry vocal or verified guide vocal."""
+    if bool(payload.get("skip_separation")):
+        return True, "skip_separation_flag"
+    if bool(payload.get("verified_guide")):
+        return True, "verified_guide"
+    mode = str(payload.get("input_mode") or "").strip().lower()
+    if mode in ("dry_vocal", "verified_guide"):
+        return True, mode
+    return False, ""
+
+
 def run_separate_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
     separator_factory: Any = None,
 ) -> dict[str, Any]:
-    """Execute full 3-stage serial separation pipeline."""
+    """Execute full 3-stage serial separation pipeline (or skip cleanly for dry/verified-guide inputs)."""
     input_path = Path(str(payload["input_path"])).expanduser().resolve()
     if not input_path.is_file():
         raise FileNotFoundError(f"输入音频不存在: {input_path}")
 
     output_dir = Path(str(payload.get("output_dir") or (Path(payload.get("work_dir", ".")) / "stems"))).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    skip_sep, skip_reason = should_skip_separation(payload)
+    if skip_sep:
+        lead_dry = output_dir / "lead_dry.wav"
+        if input_path.suffix.lower() == ".wav":
+            shutil.copy2(input_path, lead_dry)
+        else:
+            wav, sr = sf.read(str(input_path), dtype="float32")
+            sf.write(str(lead_dry), wav, sr, subtype="PCM_16")
+        if progress_cb:
+            progress_cb("separate_done", 100.0, f"已跳过分离（输入类型: {skip_reason}）", "info")
+        return {
+            "lead_dry": str(lead_dry),
+            "skipped_separation": True,
+            "skip_reason": skip_reason,
+            "models_used": {},
+            "stem_diagnostics": {"skipped": True, "reason": skip_reason},
+        }
+
     model_dir = _resolve_model_dir(payload)
     stem_overrides = payload.get("stem_overrides") or payload.get("model_stem_mapping") or None
     offline_mode = _is_offline_mode(bool(payload.get("offline_mode", False)))

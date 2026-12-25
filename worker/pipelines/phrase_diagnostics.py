@@ -417,6 +417,275 @@ def _measure_harmony_bleed(
     }
 
 
+def _same_file_path(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+    except Exception:
+        return str(a).strip() == str(b).strip()
+
+
+def compare_lead_sources_for_phrase(
+    *,
+    lead_dry_seg: np.ndarray,
+    lead_raw_seg: np.ndarray,
+    sr: int,
+    backing_harm_seg: np.ndarray | None = None,
+    f0_hz: np.ndarray | None = None,
+    hop_sec: float = 0.01,
+    start_sec: float = 0.0,
+    end_sec: float = 0.0,
+    start_offset_sec: float = 0.0,
+    max_lag_ms: float = 30.0,
+    min_align_corr: float = 0.45,
+) -> dict[str, Any]:
+    """Compare `lead_raw` vs `lead_dry` for a single phrase ONLY when dereverb caused onset/tail loss.
+
+    Steps (Q06):
+      1. Align relative delay (within ±max_lag_ms) via normalized cross-correlation; abort & fall back
+         to `lead_dry` if alignment correlation is uncertain (`< min_align_corr`).
+      2. Align RMS level on the shared voiced body (active in `lead_dry`).
+      3. Detect dereverb-induced onset/tail/consonant loss (shared silences/intentional pauses are ignored).
+      4. Reject `lead_raw` if backing harmony bleed or uncontrollable reverb wash is present.
+    """
+    dry = np.asarray(lead_dry_seg, dtype=np.float64).ravel()
+    raw = np.asarray(lead_raw_seg, dtype=np.float64).ravel()
+    n = min(len(dry), len(raw))
+    if n < max(512, int(sr * 0.12)) or sr <= 0:
+        return {
+            "status": "skipped_too_short",
+            "alignment_confident": False,
+            "align_corr": 0.0,
+            "lag_samples": 0,
+            "lag_ms": 0.0,
+            "gain_scale": 1.0,
+            "dereverb_damage_detected": False,
+            "damage_region": "",
+            "bleed_controllable": True,
+            "reverb_controllable": True,
+            "use_alt_source": False,
+            "preferred_source": "lead_dry",
+            "rejected_reason": "too_short",
+        }
+
+    dry = dry[:n]
+    raw = raw[:n]
+    dry_rms = float(np.sqrt(np.mean(dry * dry) + 1e-12))
+    raw_rms = float(np.sqrt(np.mean(raw * raw) + 1e-12))
+    if dry_rms < 1e-4 or raw_rms < 1e-4:
+        return {
+            "status": "skipped_silent",
+            "alignment_confident": False,
+            "align_corr": 0.0,
+            "lag_samples": 0,
+            "lag_ms": 0.0,
+            "gain_scale": 1.0,
+            "dereverb_damage_detected": False,
+            "damage_region": "",
+            "bleed_controllable": True,
+            "reverb_controllable": True,
+            "use_alt_source": False,
+            "preferred_source": "lead_dry",
+            "rejected_reason": "silent_segment",
+        }
+
+    # 1. Delay alignment via FFT normalized cross-correlation over ±max_lag_ms
+    # Use the active body of `dry` as template so missing head/tail in dry doesn't dilute correlation!
+    max_lag = min(n // 4, max(1, int(round(sr * max_lag_ms / 1000.0))))
+    win_env = max(1, int(round(sr * 0.02)))
+    dry_env = np.sqrt(np.convolve(dry * dry, np.ones(win_env) / win_env, mode="same") + 1e-12)
+    dry_peak_env = float(np.max(dry_env))
+    active_mask = dry_env > max(0.008, dry_peak_env * 0.25)
+    if int(np.sum(active_mask)) < max(256, int(sr * 0.08)):
+        active_mask = np.ones(n, dtype=bool)
+
+    d_tpl = np.where(active_mask, dry - float(np.mean(dry[active_mask])), 0.0)
+    r_sig = raw - float(np.mean(raw))
+    n_fft = 1 << int(np.ceil(np.log2(2 * n)))
+    # Positive lag k means raw is delayed by +k samples relative to dry: raw[t + k] ~= dry[t]
+    xc = np.fft.irfft(np.fft.rfft(r_sig, n=n_fft) * np.conj(np.fft.rfft(d_tpl, n=n_fft)), n=n_fft)
+    d_energy = float(np.sum(d_tpl * d_tpl) + 1e-12)
+
+    best_lag = 0
+    best_corr = -1.0
+    # Vectorized local denominator energy for accurate normalized correlation across lags
+    r_sq_cumsum = np.concatenate([[0.0], np.cumsum(r_sig * r_sig)])
+    active_idx = np.where(active_mask)[0]
+    a_start, a_end = int(active_idx[0]), int(active_idx[-1]) + 1
+    for lag in range(-max_lag, max_lag + 1):
+        val = float(xc[lag % n_fft])
+        r0 = max(0, a_start + lag)
+        r1 = min(n, a_end + lag)
+        if r1 <= r0:
+            continue
+        r_energy = float(r_sq_cumsum[r1] - r_sq_cumsum[r0] + 1e-12)
+        corr = abs(val) / float(np.sqrt(d_energy * r_energy))
+        if corr > best_corr:
+            best_corr = corr
+            best_lag = lag
+
+    best_corr = min(1.0, max(0.0, best_corr))
+    lag_ms = round(float(best_lag) * 1000.0 / float(sr), 2)
+    if best_corr < min_align_corr:
+        return {
+            "status": "alignment_uncertain",
+            "alignment_confident": False,
+            "align_corr": round(best_corr, 4),
+            "lag_samples": int(best_lag),
+            "lag_ms": lag_ms,
+            "gain_scale": 1.0,
+            "dereverb_damage_detected": False,
+            "damage_region": "",
+            "bleed_controllable": True,
+            "reverb_controllable": True,
+            "use_alt_source": False,
+            "preferred_source": "lead_dry",
+            "rejected_reason": "alignment_uncertain",
+        }
+
+    # Shift raw by -best_lag so aligned_raw[t] aligns sample-for-sample with dry[t]
+    aligned_raw = np.zeros(n, dtype=np.float64)
+    if best_lag > 0:
+        aligned_raw[: n - best_lag] = raw[best_lag:]
+    elif best_lag < 0:
+        aligned_raw[-best_lag:] = raw[: n + best_lag]
+    else:
+        aligned_raw[:] = raw
+
+    # 2. Level alignment on the shared active body
+    body_dry_rms = float(np.sqrt(np.mean(dry[active_mask] ** 2) + 1e-12))
+    body_raw_rms = float(np.sqrt(np.mean(aligned_raw[active_mask] ** 2) + 1e-12))
+    gain_scale = float(np.clip(body_dry_rms / max(body_raw_rms, 1e-6), 0.15, 6.0))
+    aligned_raw = (aligned_raw * gain_scale).astype(np.float32)
+    dry_f32 = dry.astype(np.float32)
+
+    # 3. Detect dereverb-induced onset / tail / consonant loss (ignoring shared intentional pauses!)
+    head_n = min(n // 3, max(int(sr * 0.12), int(round(n * 0.18))))
+    tail_n = min(n // 3, max(int(sr * 0.14), int(round(n * 0.20))))
+
+    raw_head_rms = _rms(aligned_raw[:head_n])
+    dry_head_rms = _rms(dry_f32[:head_n])
+    raw_tail_rms = _rms(aligned_raw[-tail_n:])
+    dry_tail_rms = _rms(dry_f32[-tail_n:])
+    raw_hf = _band_energy_ratio(aligned_raw, sr, 2500.0, 8000.0)
+    dry_hf = _band_energy_ratio(dry_f32, sr, 2500.0, 8000.0)
+
+    onset_lost = (raw_head_rms >= max(0.02, body_dry_rms * 0.25)) and (dry_head_rms < raw_head_rms * 0.45)
+    tail_lost = (raw_tail_rms >= max(0.02, body_dry_rms * 0.25)) and (dry_tail_rms < raw_tail_rms * 0.45)
+    consonant_lost = (raw_hf >= 0.06) and (dry_hf < raw_hf * 0.45)
+
+    damage_regions: list[str] = []
+    if onset_lost:
+        damage_regions.append("onset")
+    if tail_lost:
+        damage_regions.append("tail")
+    if consonant_lost:
+        damage_regions.append("consonant")
+    dereverb_damage = bool(damage_regions)
+
+    if not dereverb_damage:
+        return {
+            "status": "no_dereverb_damage",
+            "alignment_confident": True,
+            "align_corr": round(best_corr, 4),
+            "lag_samples": int(best_lag),
+            "lag_ms": lag_ms,
+            "gain_scale": round(gain_scale, 4),
+            "dereverb_damage_detected": False,
+            "damage_region": "",
+            "bleed_controllable": True,
+            "reverb_controllable": True,
+            "use_alt_source": False,
+            "preferred_source": "lead_dry",
+            "rejected_reason": "",
+        }
+
+    # 4. Check harmony bleed inside aligned_raw
+    bleed_controllable = True
+    bleed_info: dict[str, float | bool] = {"bleed_detected": False, "bleed_corr": 0.0, "spec_bleed_ratio": 0.0}
+    if backing_harm_seg is not None and len(backing_harm_seg) > 0:
+        h_seg = np.asarray(backing_harm_seg, dtype=np.float32).ravel()
+        if len(h_seg) != len(aligned_raw):
+            x_old = np.linspace(0.0, 1.0, len(h_seg), endpoint=False)
+            x_new = np.linspace(0.0, 1.0, len(aligned_raw), endpoint=False)
+            h_seg = np.interp(x_new, x_old, h_seg).astype(np.float32)
+        if _rms(h_seg) >= 0.02:
+            bleed_info = _measure_harmony_bleed(
+                aligned_raw,
+                h_seg,
+                sr,
+                f0_hz if f0_hz is not None else np.zeros(0, dtype=np.float64),
+                hop_sec,
+                start_sec,
+                end_sec,
+                start_offset_sec,
+            )
+            if bool(bleed_info["bleed_detected"]):
+                bleed_controllable = False
+
+    if not bleed_controllable:
+        return {
+            "status": "rejected_harmony_bleed",
+            "alignment_confident": True,
+            "align_corr": round(best_corr, 4),
+            "lag_samples": int(best_lag),
+            "lag_ms": lag_ms,
+            "gain_scale": round(gain_scale, 4),
+            "dereverb_damage_detected": True,
+            "damage_region": "+".join(damage_regions),
+            "bleed_controllable": False,
+            "bleed_corr": float(bleed_info["bleed_corr"]),
+            "reverb_controllable": True,
+            "use_alt_source": False,
+            "preferred_source": "lead_dry",
+            "rejected_reason": "harmony_bleed",
+        }
+
+    # 5. Check reverb excess in the shared body (excluding damaged head/tail)
+    reverb_controllable = True
+    mid_raw = aligned_raw[head_n : max(head_n + 1, n - tail_n)]
+    mid_dry = dry_f32[head_n : max(head_n + 1, n - tail_n)]
+    if len(mid_raw) >= int(sr * 0.1):
+        diff_rms = _rms(mid_raw - mid_dry)
+        mid_dry_rms = _rms(mid_dry)
+        if mid_dry_rms > 0.01 and (diff_rms / mid_dry_rms) > 1.25:
+            reverb_controllable = False
+
+    if not reverb_controllable:
+        return {
+            "status": "rejected_excessive_reverb",
+            "alignment_confident": True,
+            "align_corr": round(best_corr, 4),
+            "lag_samples": int(best_lag),
+            "lag_ms": lag_ms,
+            "gain_scale": round(gain_scale, 4),
+            "dereverb_damage_detected": True,
+            "damage_region": "+".join(damage_regions),
+            "bleed_controllable": True,
+            "reverb_controllable": False,
+            "use_alt_source": False,
+            "preferred_source": "lead_dry",
+            "rejected_reason": "excessive_reverb",
+        }
+
+    return {
+        "status": "alt_source_recommended",
+        "alignment_confident": True,
+        "align_corr": round(best_corr, 4),
+        "lag_samples": int(best_lag),
+        "lag_ms": lag_ms,
+        "gain_scale": round(gain_scale, 4),
+        "dereverb_damage_detected": True,
+        "damage_region": "+".join(damage_regions),
+        "bleed_controllable": True,
+        "reverb_controllable": True,
+        "use_alt_source": True,
+        "preferred_source": "lead_raw",
+        "rejected_reason": "",
+    }
+
+
 def diagnose_cover_phrases(
     *,
     score: dict[str, Any],
@@ -425,6 +694,7 @@ def diagnose_cover_phrases(
     raw_lead_path: str = "",
     backing_harmonies_path: str = "",
     reference_singer_sample_path: str = "",
+    full_mix_path: str = "",
 ) -> list[dict[str, Any]]:
     """Evaluate every phrase in `score` and return prioritized, explainable diagnostics."""
     phrases = score.get("phrases") or []
@@ -434,7 +704,8 @@ def diagnose_cover_phrases(
     src_wav, src_sr = _load_mono(source_vocal_path)
     dir_wav, dir_sr = _load_mono(direct_vocal_path)
     harm_wav, harm_sr = _load_mono(backing_harmonies_path)
-    raw_wav, raw_sr = _load_mono(raw_lead_path)
+    raw_rejected_full_mix = bool(raw_lead_path and full_mix_path and _same_file_path(raw_lead_path, full_mix_path))
+    raw_wav, raw_sr = (None, 48000) if raw_rejected_full_mix else _load_mono(raw_lead_path)
 
     f0_ref = score.get("f0_reference") or {}
     f0_hz = np.asarray(f0_ref.get("hz") or [], dtype=np.float64)
@@ -626,7 +897,49 @@ def diagnose_cover_phrases(
                 suggested_action = "resing_f0"
                 reason = "原干声低频偏闷且辅音清晰度偏低，旋律可信，建议按原 F0 局部重唱"
 
-        # 5. Inter-phrase residual noise / reverb tail (guarded against soft_onset)
+        # 5. Q06: Dereverb onset/tail damage comparison (lead_raw vs lead_dry, aligned in delay & level)
+        source_comparison: dict[str, Any] = {
+            "status": "rejected_full_mix" if raw_rejected_full_mix else "skipped_missing_raw",
+            "use_alt_source": False,
+            "preferred_source": "lead_dry",
+        }
+        preferred_source = "lead_dry"
+        if not raw_rejected_full_mix and raw_wav is not None and src_wav is not None and len(raw_seg) > 0 and len(src_seg) > 0:
+            aligned_raw_for_cmp = raw_seg
+            if raw_sr != src_sr:
+                x_old = np.linspace(0.0, 1.0, len(raw_seg), endpoint=False)
+                x_new = np.linspace(0.0, 1.0, len(src_seg), endpoint=False)
+                aligned_raw_for_cmp = np.interp(x_new, x_old, raw_seg).astype(np.float32)
+            aligned_harm_for_cmp = harm_seg if (harm_wav is not None and len(harm_seg) > 0) else None
+            if aligned_harm_for_cmp is not None and harm_sr != src_sr:
+                x_old = np.linspace(0.0, 1.0, len(aligned_harm_for_cmp), endpoint=False)
+                x_new = np.linspace(0.0, 1.0, len(src_seg), endpoint=False)
+                aligned_harm_for_cmp = np.interp(x_new, x_old, aligned_harm_for_cmp).astype(np.float32)
+            source_comparison = compare_lead_sources_for_phrase(
+                lead_dry_seg=src_seg,
+                lead_raw_seg=aligned_raw_for_cmp,
+                sr=src_sr,
+                backing_harm_seg=aligned_harm_for_cmp,
+                f0_hz=f0_hz,
+                hop_sec=f0_hop,
+                start_sec=p_start,
+                end_sec=p_end,
+                start_offset_sec=f0_offset,
+            )
+            if not flagged and bool(source_comparison.get("use_alt_source")):
+                issue_type = "dereverb_damage"
+                severity = "medium"
+                priority = 70
+                flagged = True
+                suggested_action = "rvc_retry"
+                preferred_source = "lead_raw"
+                dmg_reg = str(source_comparison.get("damage_region") or "onset/tail")
+                reason = (
+                    f"检测到去混响导致局部字头/尾音受损（区域: {dmg_reg}，延迟对齐 {source_comparison.get('lag_ms', 0.0):+.1f}ms），"
+                    "前级 lead_raw 串音与混响可控，建议仅对该句使用 lead_raw 生成候选 B（整首 A 不变）"
+                )
+
+        # 6. Inter-phrase residual noise / reverb tail (guarded against soft_onset)
         if not flagged and raw_wav is not None and src_wav is not None and "soft_onset" not in fp_risks:
             raw_rms = _rms(raw_seg)
             if raw_rms > src_rms * 1.45 and (raw_rms - src_rms) > 0.03:
@@ -671,6 +984,7 @@ def diagnose_cover_phrases(
             "cent_error_p90": pitch_metrics.get("cent_error_p90"),
             "voiced_miss_rate": pitch_metrics.get("voiced_miss_rate"),
             "octave_jump_rate": pitch_metrics.get("octave_jump_rate", 0.0),
+            "preferred_source": preferred_source,
         }
         if lyric_eval is not None and not lyric_eval["ok"]:
             metrics["lyric_gate_code"] = str(lyric_eval.get("code") or "")
@@ -693,6 +1007,8 @@ def diagnose_cover_phrases(
                 "severity": severity,
                 "priority": priority,
                 "suggested_action": suggested_action,
+                "preferred_source": preferred_source,
+                "source_comparison": source_comparison,
                 "flagged": flagged,
                 "false_positive_risks": fp_risks,
                 "candidate_ready": False,
@@ -718,6 +1034,7 @@ def run_v3_diagnose_pipeline(
         raw_lead_path=str(payload.get("raw_lead_path") or ""),
         backing_harmonies_path=str(payload.get("backing_harmonies_path") or ""),
         reference_singer_sample_path=str(payload.get("reference_singer_sample_path") or ""),
+        full_mix_path=str(payload.get("full_mix_path") or ""),
     )
     flagged_cnt = sum(1 for d in diagnostics if d.get("flagged"))
     if progress_cb:

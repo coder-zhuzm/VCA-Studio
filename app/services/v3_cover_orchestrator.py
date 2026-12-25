@@ -68,6 +68,34 @@ def make_initial_stages(auto_refine: bool = True) -> dict[str, dict[str, Any]]:
     return stages
 
 
+def resolve_local_dry_vocal(
+    cover: dict[str, Any],
+    artifacts: dict[str, Any] | None = None,
+    proj: dict[str, Any] | None = None,
+) -> str:
+    """Resolve the local dry vocal path without EVER falling back to a full-song mix."""
+    art = artifacts if isinstance(artifacts, dict) else (cover.get("artifacts") or {})
+    for cand in (
+        art.get("lead_dry"),
+        ((proj or {}).get("stems") or {}).get("lead_dry"),
+    ):
+        if cand and Path(str(cand)).is_file():
+            return str(cand)
+
+    eff_mode = str(
+        art.get("effective_input_mode")
+        or cover.get("detected_input_mode")
+        or cover.get("input_mode")
+        or ""
+    ).strip().lower()
+    if eff_mode in ("dry_vocal", "verified_guide"):
+        src = str(cover.get("source_audio_path") or "")
+        if src and Path(src).is_file():
+            return src
+    # Q06 hard rule: NEVER substitute a full-song mix as local dry vocal!
+    return ""
+
+
 def detect_audio_input_mode(audio_path: Path | str) -> dict[str, Any]:
     """Heuristically classify an input audio file as `dry_vocal` or `full_song`.
 
@@ -737,8 +765,10 @@ class V3CoverOrchestrator:
             if not src.is_file():
                 raise FileNotFoundError(f"输入音频文件不存在: {src}")
 
-            eff_mode = cover["input_mode"]
-            if eff_mode == "auto":
+            eff_mode = str(cover.get("input_mode") or "auto").strip().lower()
+            if bool(preset.get("verified_guide")) or bool(artifacts.get("verified_guide")):
+                eff_mode = "verified_guide"
+            elif eff_mode == "auto":
                 eff_mode = cover.get("detected_input_mode") or detect_audio_input_mode(src)["detected_mode"]
 
             proj_stems: dict[str, str] = {}
@@ -747,7 +777,7 @@ class V3CoverOrchestrator:
                 proj_stems["instrumental"] = str(Path(cover["accompaniment_path"]).expanduser().resolve())
                 out_artifacts["instrumental"] = proj_stems["instrumental"]
 
-            if eff_mode == "dry_vocal":
+            if eff_mode in ("dry_vocal", "verified_guide"):
                 lead_dry = stems_dir / "lead_dry.wav"
                 if src.suffix.lower() == ".wav":
                     _atomic_copy(src, lead_dry)
@@ -758,7 +788,9 @@ class V3CoverOrchestrator:
                     os.replace(str(tmp), str(lead_dry))
                 proj_stems["lead_dry"] = str(lead_dry)
                 out_artifacts["lead_dry"] = str(lead_dry)
-                progress_cb("prepare", 100.0, "干声素材已就绪（跳过分离）")
+                out_artifacts["skipped_separation"] = True
+                label = "已校对导唱" if eff_mode == "verified_guide" else "干声素材"
+                progress_cb("prepare", 100.0, f"{label}已就绪（跳过分离）")
                 return {"output_path": str(lead_dry), "artifacts": out_artifacts, "project_stems": proj_stems}
 
             saved_mappings = self.repo.list_v3_stem_mappings()
@@ -783,9 +815,9 @@ class V3CoverOrchestrator:
             return {"output_path": sep_res["lead_dry"], "artifacts": out_artifacts, "project_stems": proj_stems}
 
         if stage == "base_convert":
-            lead_dry = artifacts.get("lead_dry") or ((proj or {}).get("stems") or {}).get("lead_dry") or cover["source_audio_path"]
+            lead_dry = resolve_local_dry_vocal(cover, artifacts, proj)
             if not lead_dry or not Path(lead_dry).is_file():
-                raise FileNotFoundError("缺少干声输入，无法执行基础换声")
+                raise FileNotFoundError("缺少干声输入，无法执行基础换声（禁止使用全曲混音替代）")
 
             direct_a = v3_dir / "direct_vocal_a.wav"
             tmp_a = direct_a.with_suffix(".tmp.wav")
@@ -831,9 +863,13 @@ class V3CoverOrchestrator:
             }
 
         if stage == "phrase_check":
-            lead_dry = artifacts.get("lead_dry") or cover["source_audio_path"]
+            lead_dry = resolve_local_dry_vocal(cover, artifacts, proj)
+            if not lead_dry:
+                raise FileNotFoundError("缺少分离干声 lead_dry，无法执行逐句检查（禁止使用全曲混音替代）")
             direct_a = artifacts.get("direct_vocal_a") or ""
             score_path = proj_dir / "score.json"
+            eff_mode = str(artifacts.get("effective_input_mode") or cover.get("detected_input_mode") or cover.get("input_mode") or "").lower()
+            full_mix_path = str(cover.get("source_audio_path") or "") if eff_mode == "full_song" else ""
 
             tr_res = self._dispatch_worker_stage(
                 job_type="transcribe_score",
@@ -859,6 +895,7 @@ class V3CoverOrchestrator:
                     "direct_vocal_path": str(direct_a),
                     "raw_lead_path": str(artifacts.get("lead_raw") or ""),
                     "backing_harmonies_path": str(artifacts.get("backing_harmonies") or ""),
+                    "full_mix_path": full_mix_path,
                 },
                 work_dir=v3_dir / "work_diagnose",
                 progress_cb=progress_cb,
@@ -883,13 +920,17 @@ class V3CoverOrchestrator:
             model = self.repo.get_model(cover["model_id"]) if cover.get("model_id") else None
             score = (proj or {}).get("score") or {}
             diag_trace_on = is_diagnostics_trace_enabled(settings=self.repo.get_settings())
+            lead_dry = resolve_local_dry_vocal(cover, artifacts, proj)
+            eff_mode = str(artifacts.get("effective_input_mode") or cover.get("detected_input_mode") or cover.get("input_mode") or "").lower()
+            full_mix_path = str(cover.get("source_audio_path") or "") if eff_mode == "full_song" else ""
             ref_res = self._dispatch_worker_stage(
                 job_type="v3_local_refine",
                 payload={
                     "score": score,
                     "diagnostics": diagnostics,
                     "lead_raw_path": str(artifacts.get("lead_raw") or ""),
-                    "reference_vocal_path": str(artifacts.get("lead_dry") or cover["source_audio_path"]),
+                    "reference_vocal_path": lead_dry,
+                    "full_mix_path": full_mix_path,
                     "direct_vocal_a_path": str(artifacts.get("direct_vocal_a") or ""),
                     "candidates_dir": str(v3_dir / "candidates"),
                     "trace_dir": str(v3_dir / "trace"),
