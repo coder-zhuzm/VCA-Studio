@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +24,12 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from vca_trace import (
+    build_audio_checkpoint,
+    build_not_applicable_checkpoint,
+    is_diagnostics_trace_enabled,
+    save_local_trace_slice,
+)
 from worker.pipelines.rvc_core.infer import run_rvc_infer_pipeline
 from worker.vram_guard import VRAMGuard, select_device
 
@@ -947,6 +954,28 @@ def run_svs_render_pipeline(
     clips_for_stitch: list[tuple[float, float, Path]] = []
     candidate_manifest: dict[str, dict[str, Any]] = {}
     skipped_reasons: dict[str, str] = {}
+    diagnostics_trace = is_diagnostics_trace_enabled(payload.get("diagnostics_trace"))
+    trace_dir = Path(str(payload.get("trace_dir") or (cache_dir / "_trace"))).expanduser().resolve()
+    phrase_traces: dict[str, dict[str, Any]] = {}
+
+    def _ensure_phrase_trace(phrase_obj: dict[str, Any], action_name: str) -> dict[str, Any]:
+        pid_key = str(phrase_obj.get("id") or "")
+        tr = phrase_traces.get(pid_key)
+        if tr is None:
+            l_text = str(phrase_obj.get("new_lyrics") or phrase_obj.get("orig_lyrics") or "")
+            tr = {
+                "phrase_id": pid_key,
+                "action": action_name,
+                "start": float(phrase_obj.get("start") or 0.0),
+                "end": float(phrase_obj.get("end") or 0.0),
+                "lyrics": {
+                    "source": str(phrase_obj.get("lyrics_source") or ""),
+                    "text": l_text,
+                },
+                "checkpoints": {},
+            }
+            phrase_traces[pid_key] = tr
+        return tr
 
     reference_vocal_raw = str(payload.get("reference_vocal_path") or "").strip()
     ref_audio: np.ndarray | None = None
@@ -1055,6 +1084,19 @@ def run_svs_render_pipeline(
                 "start": p_start,
                 "end": p_end,
             }
+            tr = _ensure_phrase_trace(phrase, action)
+            tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
+                "pre_rvc_guide", reason="cache_hit", backend="cache_hit"
+            )
+            tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
+                "candidate_b",
+                wav_path=cache_wav,
+                start_sec=p_start,
+                end_sec=p_end,
+                backend="cache_hit",
+                elapsed_ms=0.0,
+                is_phrase_clip=True,
+            )
             clips_for_stitch.append((p_start, p_end, cache_wav))
             continue
 
@@ -1089,6 +1131,10 @@ def run_svs_render_pipeline(
                     backend_name = "orig_lead_dry_hybrid"
                 orig_phrase_indices.add(idx)
                 backends_used.add(backend_name)
+                tr = _ensure_phrase_trace(phrase, action)
+                tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
+                    "pre_rvc_guide", reason="direct_path_no_guide", backend=backend_name
+                )
                 pending_items.append((idx, phrase, cache_wav, orig_seg, action, sha, backend_name, eff_params))
 
         if svs_render_items:
@@ -1169,6 +1215,7 @@ def run_svs_render_pipeline(
                     pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
                     if pid in skipped_reasons:
                         continue
+                    t_guide0 = time.perf_counter()
                     guide_wav: np.ndarray | None = None
                     backend = ""
                     if soulx_results and idx in soulx_results:
@@ -1207,6 +1254,29 @@ def run_svs_render_pipeline(
                             models_cache_dir=models_cache_dir,
                             device=device,
                         )
+
+                    guide_elapsed_ms = round((time.perf_counter() - t_guide0) * 1000.0, 3)
+                    p_start = float(phrase.get("start") or 0.0)
+                    p_end = float(phrase.get("end") or (p_start + 1.0))
+                    slice_p = ""
+                    if diagnostics_trace:
+                        slice_p = save_local_trace_slice(
+                            guide_wav,
+                            TARGET_SR,
+                            trace_dir / f"{pid}_{sha}_pre_rvc_guide.wav",
+                        )
+                    tr = _ensure_phrase_trace(phrase, action)
+                    tr["checkpoints"]["pre_rvc_guide"] = build_audio_checkpoint(
+                        "pre_rvc_guide",
+                        samples=guide_wav,
+                        sample_rate=TARGET_SR,
+                        start_sec=p_start,
+                        end_sec=p_end,
+                        backend=backend,
+                        elapsed_ms=guide_elapsed_ms,
+                        is_phrase_clip=True,
+                        slice_path=slice_p,
+                    )
 
                     backends_used.add(backend)
                     pending_items.append((idx, phrase, cache_wav, guide_wav, action, sha, backend, eff_params))
@@ -1254,6 +1324,7 @@ def run_svs_render_pipeline(
         if not has_rvc:
             rvc_backends_used.add("bypass_no_rvc")
             for idx, phrase, cache_wav, guide_wav, action, sha, backend_name, _ in pending_items:
+                t_b0 = time.perf_counter()
                 out_g = guide_wav
                 shift_semi = float(transpose_vocal) if idx in orig_phrase_indices else -float(phrase_octave_shifts.get(idx, 0))
                 if abs(shift_semi) > 1e-4:
@@ -1262,6 +1333,7 @@ def run_svs_render_pipeline(
                     st_arr = np.stack([out_g, out_g], axis=0)
                     out_g = pitch_shift_audio(st_arr, TARGET_SR, shift_semi)[0][: len(guide_wav)]
                 _write_cache_wav_atomic(cache_wav, out_g)
+                b_elapsed_ms = round((time.perf_counter() - t_b0) * 1000.0, 3)
                 pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
                 if not candidate_only:
                     phrase["rendered_wav"] = str(cache_wav)
@@ -1276,6 +1348,16 @@ def run_svs_render_pipeline(
                     "start": float(phrase["start"]),
                     "end": float(phrase["end"]),
                 }
+                tr = _ensure_phrase_trace(phrase, action)
+                tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
+                    "candidate_b",
+                    wav_path=cache_wav,
+                    start_sec=float(phrase["start"]),
+                    end_sec=float(phrase["end"]),
+                    backend="bypass_no_rvc",
+                    elapsed_ms=b_elapsed_ms,
+                    is_phrase_clip=True,
+                )
                 rendered_count += 1
                 clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
         else:
@@ -1353,6 +1435,7 @@ def run_svs_render_pipeline(
             for i_item, ((idx, phrase, cache_wav, guide_wav, action, sha, backend_name, eff_params), f0, orig_f50, blend_f50) in enumerate(
                 zip(pending_items, f0_list, orig_feats_list, blended_feats_list)
             ):
+                t_rvc0 = time.perf_counter()
                 orig_f100 = np.repeat(orig_f50, 2, axis=0)
                 blend_f100 = np.repeat(blend_f50, 2, axis=0)
                 n_align = max(4, min(len(blend_f100), len(f0)))
@@ -1391,6 +1474,7 @@ def run_svs_render_pipeline(
                 if peak > 0.98:
                     synth = (synth / peak * 0.98).astype(np.float32)
                 _write_cache_wav_atomic(cache_wav, synth)
+                rvc_elapsed_ms = round((time.perf_counter() - t_rvc0) * 1000.0, 3)
                 pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
                 if not candidate_only:
                     phrase["rendered_wav"] = str(cache_wav)
@@ -1408,6 +1492,16 @@ def run_svs_render_pipeline(
                     "start": float(phrase["start"]),
                     "end": float(phrase["end"]),
                 }
+                tr = _ensure_phrase_trace(phrase, action)
+                tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
+                    "candidate_b",
+                    wav_path=cache_wav,
+                    start_sec=float(phrase["start"]),
+                    end_sec=float(phrase["end"]),
+                    backend=rvc_b,
+                    elapsed_ms=rvc_elapsed_ms,
+                    is_phrase_clip=True,
+                )
                 rendered_count += 1
                 clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
                 if progress_cb:
@@ -1438,6 +1532,7 @@ def run_svs_render_pipeline(
         "candidate_only": candidate_only,
         "candidate_manifest": candidate_manifest,
         "skipped_reasons": skipped_reasons,
+        "phrase_traces": phrase_traces,
         "score": score,
         "rendered_phrases": rendered_count,
         "cache_hits": cache_hits,

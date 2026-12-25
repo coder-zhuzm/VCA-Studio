@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from vca_candidate import RESING, check_candidate as _check_candidate_quality, lyric_error, retry_params
+from vca_trace import (
+    build_audio_checkpoint,
+    build_not_applicable_checkpoint,
+    is_diagnostics_trace_enabled,
+    localize_first_fault,
+)
 
 from worker.pipelines.svs_render import _has_soulx_backend, run_svs_render_pipeline
 
@@ -27,6 +33,7 @@ def run_v3_local_refine_pipeline(
     diagnostics = copy.deepcopy(payload.get("diagnostics") or [])
     candidates_dir = Path(str(payload.get("candidates_dir") or (Path(payload.get("work_dir", ".")) / "candidates"))).expanduser().resolve()
     candidates_dir.mkdir(parents=True, exist_ok=True)
+    lead_raw_path = str(payload.get("lead_raw_path") or "")
     reference_vocal_path = str(payload.get("reference_vocal_path") or "")
     direct_vocal_a_path = str(payload.get("direct_vocal_a_path") or "")
     preset = dict(payload.get("preset") or {})
@@ -36,6 +43,8 @@ def run_v3_local_refine_pipeline(
     model_version = str(payload.get("model_version") or "")
     rvc_ckpt = str(payload.get("rvc_checkpoint_path") or "")
     rvc_index = str(payload.get("rvc_index_path") or "")
+    diagnostics_trace = is_diagnostics_trace_enabled(payload.get("diagnostics_trace"))
+    trace_dir = str(payload.get("trace_dir") or (candidates_dir / "_trace"))
 
     flagged_diags = [d for d in diagnostics if d.get("flagged")]
     if not flagged_diags:
@@ -45,10 +54,45 @@ def run_v3_local_refine_pipeline(
             "candidate_manifest": {},
             "skipped_reasons": {},
             "diagnostics": diagnostics,
+            "phrase_traces": {},
             "direct_only_reason": "",
         }
 
     phrases_by_id = {str(p.get("id")): p for p in (score.get("phrases") or [])}
+    phrase_traces: dict[str, dict[str, Any]] = {}
+
+    def _init_trace(pid: str, phrase: dict[str, Any], diag_item: dict[str, Any], act: str) -> dict[str, Any]:
+        p_start = float(diag_item.get("start", phrase.get("start") or 0.0))
+        p_end = float(diag_item.get("end", phrase.get("end") or p_start))
+        l_text = str(phrase.get("new_lyrics") or phrase.get("orig_lyrics") or "")
+        cps: dict[str, Any] = {}
+        if lead_raw_path:
+            cps["lead_raw"] = build_audio_checkpoint(
+                "lead_raw", wav_path=lead_raw_path, start_sec=p_start, end_sec=p_end, backend="separate_raw"
+            )
+        else:
+            cps["lead_raw"] = build_not_applicable_checkpoint("lead_raw", reason="dry_input_no_raw_stem")
+        if reference_vocal_path:
+            cps["lead_dry"] = build_audio_checkpoint(
+                "lead_dry", wav_path=reference_vocal_path, start_sec=p_start, end_sec=p_end, backend="lead_dry"
+            )
+        if direct_vocal_a_path:
+            cps["direct_a"] = build_audio_checkpoint(
+                "direct_a", wav_path=direct_vocal_a_path, start_sec=p_start, end_sec=p_end, backend="direct_rvc_a"
+            )
+        tr = {
+            "phrase_id": pid,
+            "action": act,
+            "start": p_start,
+            "end": p_end,
+            "lyrics": {
+                "source": str(phrase.get("lyrics_source") or ""),
+                "text": l_text,
+            },
+            "checkpoints": cps,
+        }
+        phrase_traces[pid] = tr
+        return tr
 
     # Group flagged phrases by resolved action (1 candidate B max per phrase by default)
     action_groups: dict[str, list[dict[str, Any]]] = {}
@@ -60,9 +104,15 @@ def run_v3_local_refine_pipeline(
             continue
         # Respect explicit user_action over auto suggestion
         act = str(phrase.get("user_action") or d.get("suggested_action") or "keep_direct").strip().lower()
+        tr = _init_trace(pid, phrase, d, act)
         if act in RESING and (reason := lyric_error(phrase)):
             skipped_reasons[pid] = reason
             d["candidate_ready"] = False
+            tr["lyrics"]["error"] = reason
+            tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
+                "pre_rvc_guide", reason="blocked_by_lyrics"
+            )
+            tr.update(localize_first_fault(tr))
             continue
         if act == "keep_direct":
             continue
@@ -103,17 +153,25 @@ def run_v3_local_refine_pipeline(
                     "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
                     "models_cache_dir": models_cache_dir,
                     "device": device,
+                    "diagnostics_trace": diagnostics_trace,
+                    "trace_dir": trace_dir,
                 }
             )
             skipped_reasons.update(res.get("skipped_reasons") or {})
             raw_manifest = res.get("candidate_manifest") or {}
+            svs_traces = res.get("phrase_traces") or {}
             for d in items:
                 pid = str(d["phrase_id"])
+                tr = phrase_traces.get(pid)
+                if tr is not None and pid in svs_traces:
+                    tr["checkpoints"].update((svs_traces[pid] or {}).get("checkpoints") or {})
                 cand = raw_manifest.get(pid)
                 if not cand or pid in skipped_reasons:
                     d["candidate_ready"] = False
                     if pid not in skipped_reasons:
                         skipped_reasons[pid] = "未能生成有效候选，保留直出 A"
+                    if tr is not None:
+                        tr.update(localize_first_fault(tr))
                     continue
                 exp_dur = max(0.1, float(d.get("end", 0.0)) - float(d.get("start", 0.0)))
                 ok_q, q_reason = _check_candidate_quality(
@@ -122,14 +180,24 @@ def run_v3_local_refine_pipeline(
                 if ok_q:
                     candidate_manifest[pid] = cand
                     d["candidate_ready"] = True
+                    if tr is not None:
+                        tr["candidate_check"] = {"ok": True, "code": "ok", "message": ""}
+                        tr.update(localize_first_fault(tr))
                 else:
                     d["candidate_ready"] = False
                     skipped_reasons[pid] = q_reason
+                    if tr is not None:
+                        tr["candidate_check"] = {"ok": False, "code": "new_dropout", "message": q_reason}
+                        tr.update(localize_first_fault(tr))
         except Exception as exc:
             for d in items:
                 pid = str(d["phrase_id"])
                 d["candidate_ready"] = False
                 skipped_reasons[pid] = f"候选生成失败（保留直出 A）: {exc}"
+                tr = phrase_traces.get(pid)
+                if tr is not None:
+                    tr["candidate_check"] = {"ok": False, "code": "render_error", "message": str(exc)}
+                    tr.update(localize_first_fault(tr))
 
     if soulx_needed and not candidate_manifest and not _has_soulx_backend(models_cache_dir):
         if any("SoulX-Singer" in r for r in skipped_reasons.values()):
@@ -147,5 +215,6 @@ def run_v3_local_refine_pipeline(
         "candidate_manifest": candidate_manifest,
         "skipped_reasons": skipped_reasons,
         "diagnostics": diagnostics,
+        "phrase_traces": phrase_traces,
         "direct_only_reason": "SoulX-Singer 权重未就绪，已保留完整直出 A" if soulx_missing_only else "",
     }

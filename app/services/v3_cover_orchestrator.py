@@ -832,6 +832,8 @@ class V3CoverOrchestrator:
             }
 
         if stage == "local_refine":
+            from vca_trace import is_diagnostics_trace_enabled
+
             diagnostics = list(cover.get("diagnostics") or [])
             flagged = [d for d in diagnostics if d.get("flagged")]
             if not flagged:
@@ -840,14 +842,18 @@ class V3CoverOrchestrator:
 
             model = self.repo.get_model(cover["model_id"]) if cover.get("model_id") else None
             score = (proj or {}).get("score") or {}
+            diag_trace_on = is_diagnostics_trace_enabled(settings=self.repo.get_settings())
             ref_res = self._dispatch_worker_stage(
                 job_type="v3_local_refine",
                 payload={
                     "score": score,
                     "diagnostics": diagnostics,
+                    "lead_raw_path": str(artifacts.get("lead_raw") or ""),
                     "reference_vocal_path": str(artifacts.get("lead_dry") or cover["source_audio_path"]),
                     "direct_vocal_a_path": str(artifacts.get("direct_vocal_a") or ""),
                     "candidates_dir": str(v3_dir / "candidates"),
+                    "trace_dir": str(v3_dir / "trace"),
+                    "diagnostics_trace": diag_trace_on,
                     "model_id": str((model or {}).get("id") or ""),
                     "model_version": str((model or {}).get("updated_at") or ""),
                     "rvc_checkpoint_path": str((model or {}).get("checkpoint_path") or ""),
@@ -860,12 +866,17 @@ class V3CoverOrchestrator:
                 progress_cb=progress_cb,
                 cover_id=cover["id"],
             )
+            out_art: dict[str, Any] = {
+                "candidate_manifest": ref_res.get("candidate_manifest") or {},
+                "refine_skipped_reasons": ref_res.get("skipped_reasons") or {},
+            }
+            if ref_res.get("phrase_traces"):
+                merged_traces = dict(artifacts.get("phrase_traces") or {})
+                merged_traces.update(ref_res["phrase_traces"])
+                out_art["phrase_traces"] = merged_traces
             return {
                 "output_path": str(v3_dir / "candidates"),
-                "artifacts": {
-                    "candidate_manifest": ref_res.get("candidate_manifest") or {},
-                    "refine_skipped_reasons": ref_res.get("skipped_reasons") or {},
-                },
+                "artifacts": out_art,
                 "diagnostics": ref_res.get("diagnostics") or diagnostics,
                 "direct_only_reason": ref_res.get("direct_only_reason") or "",
             }

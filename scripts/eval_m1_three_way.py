@@ -40,6 +40,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from vca_trace import build_audio_checkpoint, is_diagnostics_trace_enabled, localize_first_fault
 from worker.pipelines.svs_render import TARGET_SR, run_svs_render_pipeline
 from worker.pipelines.transcribe_score import run_transcribe_score_pipeline
 
@@ -292,6 +293,7 @@ def run_three_way_eval(
     seed: int | None = None,
     sample_label: str = "clip_01",
     require_rvc: bool = True,
+    diagnostics_trace: bool = False,
 ) -> dict[str, Any]:
     """Run 3-way (or strict 4-way with `--ace-ref`) comparison using identical model, key, and RVC parameters."""
     out_dir = Path(out_dir).expanduser().resolve()
@@ -300,6 +302,8 @@ def run_three_way_eval(
     cache_dir = out_dir / "phrase_caches"
     raw_dir.mkdir(parents=True, exist_ok=True)
     blind_dir.mkdir(parents=True, exist_ok=True)
+    trace_enabled = is_diagnostics_trace_enabled(diagnostics_trace)
+    eval_phrase_traces: dict[str, dict[str, Any]] = {}
 
     variants = [
         ("direct", "keep_direct"),
@@ -394,6 +398,8 @@ def run_three_way_eval(
                     "rms_mix_rate": rms_mix_rate,
                     "models_cache_dir": models_cache_dir,
                     "device": device,
+                    "diagnostics_trace": trace_enabled,
+                    "trace_dir": str(out_dir / "trace" / var_name),
                 }
             )
             backends = list(res.get("svs_backends") or [])
@@ -404,6 +410,21 @@ def run_three_way_eval(
             peak_vram_gb = round(float(res.get("peak_vram_gb") or 0.0), 3)
             f0_backends = list(res.get("f0_backends") or [])
             feature_backends = list(res.get("feature_backends") or [])
+            if trace_enabled:
+                var_traces = copy.deepcopy(res.get("phrase_traces") or {})
+                for pid, tr in var_traces.items():
+                    p_s = float(tr.get("start") or 0.0)
+                    p_e = float(tr.get("end") or p_s)
+                    cps = tr.setdefault("checkpoints", {})
+                    cps["lead_dry"] = build_audio_checkpoint(
+                        "lead_dry", wav_path=clip_vocal, start_sec=p_s, end_sec=p_e, backend="input_clip"
+                    )
+                    if out_wav.is_file():
+                        cps["export_readback"] = build_audio_checkpoint(
+                            "export_readback", wav_path=out_wav, start_sec=p_s, end_sec=p_e, backend=var_name
+                        )
+                    tr.update(localize_first_fault(tr))
+                eval_phrase_traces[var_name] = var_traces
 
             chain_err = _validate_variant_chain(
                 var_name,
@@ -512,6 +533,19 @@ def run_three_way_eval(
         "blind_key": blind_map,
     }
     (out_dir / "eval_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    if trace_enabled:
+        (out_dir / "phrase_traces.json").write_text(
+            json.dumps(
+                {
+                    "sample_label": sample_label,
+                    "diagnostics_trace": True,
+                    "variants": eval_phrase_traces,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     # Write Markdown listening sheet matching Notion 05
     way_label = "四路" if ace_ref_resolved is not None else "三路"
@@ -594,6 +628,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Return exit code 0 if at least 1 expected variant succeeds (default requires all expected variants).",
     )
+    parser.add_argument(
+        "--trace-diagnostics",
+        action="store_true",
+        help="Opt-in phrase-level diagnostic checkpoints and local intermediate slices (default OFF).",
+    )
     args = parser.parse_args(argv)
 
     lyrics_text = ""
@@ -620,6 +659,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             sample_label=args.label,
             require_rvc=not args.allow_no_rvc,
+            diagnostics_trace=bool(args.trace_diagnostics),
         )
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from vca_candidate import RESING, check_candidate, lyric_error, retry_params
+from vca_trace import build_audio_checkpoint, is_diagnostics_trace_enabled, localize_first_fault
 
 from app.db.repo import SQLiteRepo, utc_now
 from app.services.offline_manifest import inspect_offline_capabilities, is_offline_mode
@@ -114,6 +115,15 @@ class V3ExportRequest(BaseModel):
 
 class V3ModelPresetRequest(BaseModel):
     preset: dict[str, Any] = Field(default_factory=dict)
+
+
+class V3PlaybackTraceRequest(BaseModel):
+    phrase_id: str
+    loaded_take_id: str = ""
+    http_status: int | None = None
+    media_error: str = ""
+    fallback_to_a: bool = False
+    fallback_reason: str = ""
 
 
 def _attach_cover_view_fields(repo: SQLiteRepo, cover: dict[str, Any], include_score: bool = False) -> dict[str, Any]:
@@ -467,6 +477,7 @@ def register_v3_routes(
         if req.action == "rvc_retry":
             preset.update(retry_params(preset))
 
+        diag_trace_on = is_diagnostics_trace_enabled(settings=repo.get_settings())
         try:
             res = orchestrator._dispatch_worker_stage(
                 job_type="svs_render",
@@ -488,6 +499,8 @@ def register_v3_routes(
                     "protect": float(preset.get("protect", 0.33)),
                     "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
                     "models_cache_dir": str(dirs["models_cache"]),
+                    "diagnostics_trace": diag_trace_on,
+                    "trace_dir": str(proj_dir / "v3" / "trace"),
                 },
                 work_dir=proj_dir / "v3" / f"work_resing_{req.phrase_id}",
                 progress_cb=lambda _s, _p, _m: None,
@@ -505,6 +518,26 @@ def register_v3_routes(
         manifest[req.phrase_id] = {**candidate, "take_id": attempt}
         artifacts["candidate_manifest"] = manifest
         (artifacts.get("refine_skipped_reasons") or {}).pop(req.phrase_id, None)
+        if res.get("phrase_traces") and req.phrase_id in res["phrase_traces"]:
+            p_traces = dict(artifacts.get("phrase_traces") or {})
+            tr = copy.deepcopy(res["phrase_traces"][req.phrase_id])
+            tr["take_id"] = attempt
+            p_start = float(target_phrase.get("start") or 0.0)
+            p_end = float(target_phrase.get("end") or p_start)
+            cps = tr.setdefault("checkpoints", {})
+            if artifacts.get("lead_dry"):
+                cps.setdefault(
+                    "lead_dry",
+                    build_audio_checkpoint("lead_dry", wav_path=artifacts["lead_dry"], start_sec=p_start, end_sec=p_end, backend="lead_dry"),
+                )
+            if artifacts.get("direct_vocal_a"):
+                cps.setdefault(
+                    "direct_a",
+                    build_audio_checkpoint("direct_a", wav_path=artifacts["direct_vocal_a"], start_sec=p_start, end_sec=p_end, backend="direct_rvc_a"),
+                )
+            tr.update(localize_first_fault(tr))
+            p_traces[req.phrase_id] = tr
+            artifacts["phrase_traces"] = p_traces
 
         # Ensure diagnostics contains an entry for this phrase so Review UI shows it immediately
         diagnostics = copy.deepcopy(cov.get("diagnostics") or [])
@@ -634,6 +667,29 @@ def register_v3_routes(
         export_versions.append(ver_entry)
         artifacts["export_versions"] = export_versions
         artifacts["active_export_path"] = str(out_path)
+        if is_diagnostics_trace_enabled(settings=repo.get_settings()) or artifacts.get("phrase_traces"):
+            p_traces = copy.deepcopy(artifacts.get("phrase_traces") or {})
+            for rep in replacements:
+                pid = str(rep["phrase_id"])
+                tr = p_traces.setdefault(
+                    pid,
+                    {
+                        "phrase_id": pid,
+                        "action": str(rep.get("action") or ""),
+                        "start": float(rep.get("start") or 0.0),
+                        "end": float(rep.get("end") or 0.0),
+                        "checkpoints": {},
+                    },
+                )
+                tr.setdefault("checkpoints", {})["export_readback"] = build_audio_checkpoint(
+                    "export_readback",
+                    wav_path=out_path,
+                    start_sec=float(rep.get("start") or 0.0),
+                    end_sec=float(rep.get("end") or 0.0),
+                    backend=f"export_v{next_ver}",
+                )
+                tr.update(localize_first_fault(tr))
+            artifacts["phrase_traces"] = p_traces
 
         updated = repo.update_v3_cover(
             cover_id,
@@ -783,6 +839,58 @@ def register_v3_routes(
                 offline_mode=bool(enabled),
             ),
         }
+
+    @router.get("/diagnostics_trace")
+    def api_v3_get_diagnostics_trace() -> dict[str, Any]:
+        return {"ok": True, "enabled": is_diagnostics_trace_enabled(settings=repo.get_settings())}
+
+    @router.put("/diagnostics_trace")
+    def api_v3_set_diagnostics_trace(enabled: bool = Query(...)) -> dict[str, Any]:
+        repo.set_setting("diagnostics_trace", bool(enabled))
+        return {"ok": True, "enabled": bool(enabled)}
+
+    @router.post("/covers/{cover_id}/trace/playback")
+    def api_v3_record_playback_trace(cover_id: str, req: V3PlaybackTraceRequest) -> dict[str, Any]:
+        cov = repo.get_v3_cover(cover_id)
+        if cov is None:
+            raise HTTPException(status_code=404, detail="Cover task not found")
+        artifacts = copy.deepcopy(cov.get("artifacts") or {})
+        p_traces = dict(artifacts.get("phrase_traces") or {})
+        proj = repo.get_project(cov["project_id"]) or {}
+        phrases = (proj.get("score") or {}).get("phrases") or []
+        ph = next((p for p in phrases if str(p.get("id")) == req.phrase_id), None)
+        cand = (artifacts.get("candidate_manifest") or {}).get(req.phrase_id) or {}
+        p_start = float((ph or cand).get("start") or 0.0)
+        p_end = float((ph or cand).get("end") or p_start)
+
+        tr = copy.deepcopy(
+            p_traces.get(req.phrase_id)
+            or {
+                "phrase_id": req.phrase_id,
+                "action": str(cand.get("action") or ""),
+                "start": p_start,
+                "end": p_end,
+                "lyrics": {
+                    "source": str((ph or {}).get("lyrics_source") or ""),
+                    "text": str((ph or {}).get("new_lyrics") or (ph or {}).get("orig_lyrics") or ""),
+                },
+                "checkpoints": {},
+            }
+        )
+        tr["client_playback"] = {
+            "loaded_take_id": req.loaded_take_id,
+            "http_status": req.http_status,
+            "media_error": req.media_error,
+            "fallback_to_a": bool(req.fallback_to_a),
+            "fallback_reason": req.fallback_reason,
+            "recorded_at": utc_now(),
+        }
+        tr.update(localize_first_fault(tr))
+        p_traces[req.phrase_id] = tr
+        artifacts["phrase_traces"] = p_traces
+        updated = repo.update_v3_cover(cover_id, artifacts=artifacts)
+        assert updated is not None
+        return {"ok": True, "trace": tr}
 
     app.include_router(router)
 

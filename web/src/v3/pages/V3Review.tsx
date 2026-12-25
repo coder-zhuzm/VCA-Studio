@@ -183,14 +183,30 @@ export function V3Review() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cover?.id, cover?.playable_a, peaks.length])
 
-  const fallbackToA = useCallback((b: HTMLAudioElement) => {
+  const fallbackToA = useCallback((b: HTMLAudioElement, reason?: string) => {
     if (audioBRef.current !== b) return
     if (audioARef.current) audioARef.current.muted = false
     b.muted = true
     b.pause()
     setActiveSide('A')
-    setNotice('候选 B 无法播放，已切回 A。请检查歌词后重新生成。')
-  }, [])
+    const fallbackReason = reason || '候选 B 无法播放，已切回 A。请检查歌词后重新生成。'
+    setNotice(fallbackReason)
+    if (cover && selectedPhrase) {
+      const loadedTakeId = b.dataset.takeId || ''
+      const mediaErr = b.error ? `MEDIA_ERR_${b.error.code}:${b.error.message || ''}` : ''
+      void v3Api
+        .reportPlaybackTrace(cover.id, {
+          phrase_id: selectedPhrase.phrase_id,
+          loaded_take_id: loadedTakeId,
+          media_error: mediaErr,
+          fallback_to_a: true,
+          fallback_reason: fallbackReason,
+        })
+        .catch(() => {
+          // Non-blocking diagnostic trace report
+        })
+    }
+  }, [cover, selectedPhrase])
 
   const syncAudioBPosition = useCallback(
     (timelineSec: number) => {
@@ -206,7 +222,7 @@ export function V3Review() {
       if (activeSide === 'B' && hasCand && b && inPhrase) {
         const localT = Math.max(0, timelineSec - selectedPhrase.start)
         if (b.error) {
-          fallbackToA(b)
+          fallbackToA(b, `候选 B 媒体解码失败（code=${b.error.code}），已切回 A。`)
           return
         }
         if (b.readyState < 1 || localT >= b.duration) {
@@ -221,7 +237,7 @@ export function V3Review() {
         b.muted = !ready
         if (!a.paused && b.paused && !b.seeking && b.readyState >= 3) {
           void b.play().catch((err) => {
-            if (err?.name !== 'AbortError') fallbackToA(b)
+            if (err?.name !== 'AbortError') fallbackToA(b, `候选 B 播放启动失败：${String(err)}`)
           })
         }
       } else {
@@ -480,8 +496,9 @@ export function V3Review() {
         <audio
           key={`${cover.id}_${selectedPhrase.phrase_id}_${candMeta?.take_id || candMeta?.cache_key || ''}`}
           ref={audioBRef}
+          data-take-id={candMeta?.take_id || candMeta?.cache_key || ''}
           src={`${v3Api.audioUrl(cover.id, 'candidate', selectedPhrase.phrase_id)}&take=${encodeURIComponent(candMeta?.take_id || candMeta?.cache_key || '')}`}
-          onError={e => fallbackToA(e.currentTarget)}
+          onError={(e) => fallbackToA(e.currentTarget, '候选 B 音频请求或解码失败，已切回 A。')}
           onWaiting={() => { if (audioARef.current) audioARef.current.muted = false }}
           onEnded={() => { if (audioARef.current) audioARef.current.muted = false }}
           preload="auto"

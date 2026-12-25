@@ -366,6 +366,23 @@ export const v3Api = {
       method: 'PUT',
     }),
 
+  reportPlaybackTrace: (
+    coverId: string,
+    body: {
+      phrase_id: string
+      loaded_take_id: string
+      http_status?: number | null
+      media_error?: string
+      fallback_to_a: boolean
+      fallback_reason?: string
+    },
+  ) =>
+    reqJson<{ ok: boolean; trace: Record<string, unknown> }>(`/api/v3/covers/${coverId}/trace/playback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
   audioUrl: (coverId: string, slot: string, phraseId?: string) =>
     `/api/v3/covers/${coverId}/audio/${slot}${phraseId ? `?phrase_id=${encodeURIComponent(phraseId)}` : ''}`,
 
