@@ -293,9 +293,15 @@ def master_bus_normalize(
             trim_db = target_lufs - post_lufs
             limited = (limited * _db_to_gain(trim_db)).astype(np.float32)
 
-    # Hard safety clip at -1.0 dBFS (~0.89125) to guarantee zero clipping
+    # Hard safety clip at limiter_threshold_db and true-peak guard via 4x oversampling (Q08)
     ceil_lin = _db_to_gain(limiter_threshold_db)
     limited = np.clip(limited, -ceil_lin, ceil_lin).astype(np.float32)
+    if limited.size > 0:
+        over4 = signal.resample_poly(limited.astype(np.float64), 4, 1, axis=1)
+        tp_lin = float(np.max(np.abs(over4)))
+        if tp_lin > ceil_lin:
+            # Trim slightly below ceiling so post-PCM16 quantization true peak stays strictly <= limiter_threshold_db
+            limited = (limited * (ceil_lin * 0.992 / tp_lin)).astype(np.float32)
 
     final_lufs = target_lufs
     if limited.shape[1] > int(sr * 0.45):
@@ -381,8 +387,18 @@ def run_auto_mix_pipeline(
     sf.write(str(output_path), master.T, TARGET_SR, subtype="PCM_16")
     peak_dbfs = round(20.0 * float(np.log10(float(np.max(np.abs(master))) + 1e-12)), 2)
 
+    # Q08: Disk readback true-peak verification (records tool + measured dBTP; never substitutes dBFS)
+    from vca_candidate import measure_true_peak_dbtp
+
+    tp_readback = measure_true_peak_dbtp(output_path, target_dbtp=-1.0)
+
     if progress_cb:
-        progress_cb("mix_done", 100.0, f"混音母带完成 ({measured_lufs:.1f} LUFS, Peak {peak_dbfs:.2f} dBFS)", "info")
+        tp_note = (
+            f"{tp_readback['true_peak_dbtp']:.2f} dBTP ({tp_readback['tool']})"
+            if tp_readback.get("verified") and tp_readback.get("true_peak_dbtp") is not None
+            else str(tp_readback.get("status") or "未验证")
+        )
+        progress_cb("mix_done", 100.0, f"混音母带完成 ({measured_lufs:.1f} LUFS, Peak {peak_dbfs:.2f} dBFS, TP {tp_note})", "info")
 
     return {
         "output_path": str(output_path),
@@ -391,6 +407,7 @@ def run_auto_mix_pipeline(
         "target_lufs": target_lufs,
         "measured_lufs": measured_lufs,
         "peak_dbfs": peak_dbfs,
+        "true_peak_readback": tp_readback,
         "is_cross_gender": is_cross_gender,
         "harmony_mixed": harmony_applied,
         "transpose_inst_semitones": t_inst,

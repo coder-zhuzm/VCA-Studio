@@ -1,4 +1,4 @@
-# VCA-Studio V2 Windows (RTX 2060 SUPER 8GB) Launcher
+# VCA-Studio V3 Windows (RTX 2060 SUPER 8GB) Launcher
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
@@ -12,7 +12,7 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
   exit 1
 }
 
-Write-Host "[VCA-Studio V2] Starting VCA-Studio V2 Desktop App (http://127.0.0.1:17860) ..."
+Write-Host "[VCA-Studio V3] Starting VCA-Studio V3 Desktop App (http://127.0.0.1:17860) ..."
 if ($args.Count -gt 0) {
   & .venv\Scripts\python.exe -m app.main @args
 } else {

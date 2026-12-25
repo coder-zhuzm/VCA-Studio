@@ -109,6 +109,41 @@ def match_rms_envelope(
     return out
 
 
+def align_resampled_phrase_length(
+    wav: np.ndarray,
+    *,
+    src_sr: int,
+    target_sr: int,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Resample 40k/48k/32k audio to `target_sr` and align to exact phrase head/tail samples."""
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=-1).astype(np.float32)
+    s_sr = int(src_sr)
+    t_sr = int(target_sr)
+    if s_sr > 0 and t_sr > 0 and s_sr != t_sr and arr.size > 0:
+        gcd = int(np.gcd(s_sr, t_sr))
+        arr = signal.resample_poly(arr, t_sr // gcd, s_sr // gcd).astype(np.float32)
+
+    start_sample = max(0, int(round(max(0.0, float(start_sec)) * t_sr)))
+    end_sample = max(start_sample + 1, int(round(max(float(start_sec), float(end_sec)) * t_sr)))
+    target_len = end_sample - start_sample
+
+    if len(arr) > target_len:
+        arr = arr[:target_len]
+    elif len(arr) < target_len:
+        arr = np.pad(arr, (0, target_len - len(arr))).astype(np.float32)
+
+    return arr.astype(np.float32), {
+        "sr": t_sr,
+        "start_sample": start_sample,
+        "end_sample_exclusive": end_sample,
+        "frames": target_len,
+    }
+
+
 def _apply_protect_blend(
     orig_feats_100: np.ndarray,
     blended_feats_100: np.ndarray,
@@ -217,6 +252,19 @@ def _synthesize_with_rvc_v2_net(
     return synthesized.astype(np.float32), model_sr, peak_vram_gb
 
 
+def describe_rvc_backend(device: str, use_fp16: bool) -> dict[str, str]:
+    """Return canonical RVC v2 inference device, precision, and backend identifier."""
+    dev_str = str(device or "cpu").strip().lower()
+    is_cuda = dev_str.startswith("cuda")
+    precision = "fp16" if (is_cuda and bool(use_fp16)) else "fp32"
+    dev_tag = "cuda" if is_cuda else ("mps" if dev_str.startswith("mps") else "cpu")
+    return {
+        "device": dev_str,
+        "precision": precision,
+        "backend": f"rvc_v2_nsf_hifigan_{dev_tag}_{precision}",
+    }
+
+
 def run_rvc_infer_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
@@ -313,6 +361,7 @@ def run_rvc_infer_pipeline(
     feats_100 = _apply_protect_blend(orig_feats_100, blended_feats_100, f0, protect=protect)
     f0_100 = f0[: len(feats_100)]
 
+    rvc_meta = describe_rvc_backend(device, use_fp16)
     synth_backend = "pitch_shift_fallback"
     peak_vram_gb = 0.0
     synthesized: np.ndarray | None = None
@@ -358,14 +407,18 @@ def run_rvc_infer_pipeline(
 
     sf.write(str(output_path), synthesized, sr, subtype="PCM_16")
 
+    rvc_backend_detail = rvc_meta["backend"] if synth_backend == "rvc_v2_nsf_hifigan" else synth_backend
     if progress_cb:
         vram_note = f" | peak_vram={peak_vram_gb:.2f}GB" if peak_vram_gb > 0 else ""
-        progress_cb("rvc_done", 100.0, f"RVC v2 ({sr // 1000}k) 推理完成 [{synth_backend}]{vram_note}", "info")
+        progress_cb("rvc_done", 100.0, f"RVC v2 ({sr // 1000}k) 推理完成 [{rvc_backend_detail}]{vram_note}", "info")
 
     return {
         "output_path": str(output_path),
         "sample_rate": sr,
         "synth_backend": synth_backend,
+        "rvc_backend": rvc_backend_detail,
+        "rvc_device": rvc_meta["device"],
+        "rvc_precision": rvc_meta["precision"],
         "f0_backend": f0_backend,
         "feature_backend": feat_backend,
         "peak_vram_gb": round(peak_vram_gb, 3),

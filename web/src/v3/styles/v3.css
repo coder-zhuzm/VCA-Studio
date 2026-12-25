@@ -1,0 +1,124 @@
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+/* Strictly scoped V3 studio surface so Ant Design V2 pages remain 100% unaffected */
+.vca-v3-root {
+  --v3-bg: #0e1015;
+  --v3-surface: #14171f;
+  --v3-surface-2: #191d28;
+  --v3-surface-hover: #1f2433;
+  --v3-border: #232838;
+  --v3-border-strong: #32394f;
+  --v3-text: #f1f5f9;
+  --v3-text-muted: #8b94ab;
+  --v3-text-dim: #5e667c;
+  --v3-accent: #6370f8;
+  --v3-accent-hover: #737ffa;
+  --v3-accent-soft: rgba(99, 112, 248, 0.14);
+  --v3-amber: #f59e0b;
+  --v3-emerald: #10b981;
+  --v3-rose: #f43f5e;
+
+  background-color: var(--v3-bg);
+  color: var(--v3-text);
+  font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.vca-v3-root *,
+.vca-v3-root *::before,
+.vca-v3-root *::after {
+  box-sizing: border-box;
+}
+
+/* Keep the native button reset below utilities. No global preflight. */
+@layer theme {
+  :where(.vca-v3-root button) {
+    background-color: transparent;
+    background-image: none;
+    padding: 0;
+    border: 0 solid currentColor;
+    color: inherit;
+    font: inherit;
+  }
+}
+.vca-v3-root button {
+  -webkit-appearance: none;
+  appearance: none;
+  font-family: inherit;
+}
+.vca-v3-root button.bg-white { color: #0e1015; }
+.vca-v3-root button.text-xs { font-size: 0.75rem; line-height: 1rem; }
+.vca-v3-root button.text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+.vca-v3-root button:focus-visible {
+  outline: 2px solid #9ba5ff;
+  outline-offset: 2px;
+}
+.vca-v3-root button[role="switch"] {
+  padding: 0;
+  border: 1px solid #48536b;
+  background-color: #252d40;
+}
+.vca-v3-root button[role="switch"][aria-checked="true"] {
+  background-color: #6370f8;
+  border-color: #808bff;
+}
+/* Dialog.Content and DropdownMenu.Content share the root class. */
+.vca-v3-root.min-h-screen { min-height: 100vh; }
+.vca-v3-root[role="dialog"] { max-height: 85vh; overflow-y: auto; }
+
+.v3-card {
+  background: var(--v3-surface);
+  border: 1px solid var(--v3-border);
+  border-radius: 16px;
+}
+
+.v3-subcard {
+  background: #10131a;
+  border: 1px solid #1e2331;
+  border-radius: 12px;
+}
+
+.v3-primary-btn {
+  background: linear-gradient(135deg, #6370f8 0%, #5561e6 100%);
+  color: #ffffff;
+  border: 1px solid rgba(139, 149, 255, 0.35);
+  box-shadow: 0 6px 20px -6px rgba(99, 112, 248, 0.55);
+  transition: background 120ms ease, transform 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+}
+
+.v3-primary-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, #7480ff 0%, #6370f8 100%);
+  box-shadow: 0 8px 24px -6px rgba(99, 112, 248, 0.72);
+}
+
+.v3-primary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.v3-ghost-btn {
+  background: #1a1e29;
+  color: #dbe2f2;
+  border: 1px solid #282e3f;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.v3-ghost-btn:hover:not(:disabled) {
+  background: #232838;
+  border-color: #39425b;
+  color: #ffffff;
+}
+
+.v3-ghost-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vca-v3-root * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -96,6 +96,16 @@ def dispatch_pipeline(spec: JobSpec, emit: ProgressCallback) -> dict[str, Any]:
 
         return run_auto_mix_pipeline(payload, progress_cb=emit)
 
+    if jtype == "v3_diagnose":
+        from .pipelines.phrase_diagnostics import run_v3_diagnose_pipeline
+
+        return run_v3_diagnose_pipeline(payload, progress_cb=emit)
+
+    if jtype == "v3_local_refine":
+        from .pipelines.auto_refine import run_v3_local_refine_pipeline
+
+        return run_v3_local_refine_pipeline(payload, progress_cb=emit)
+
     raise ValueError(f"Unknown worker job_type: {jtype}")
 
 
@@ -123,6 +133,11 @@ def execute_job_file(
         os.environ.setdefault("HF_HOME", str(cache_dir / "huggingface"))
         os.environ.setdefault("TORCH_HOME", str(cache_dir / "torch"))
 
+    if bool(spec.payload.get("offline_mode")):
+        os.environ["VCA_OFFLINE_MODE"] = "1"
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
     try:
         with VRAMGuard(f"job:{spec.job_type}"):
             output = dispatch_pipeline(spec, emit)
@@ -139,6 +154,7 @@ def execute_job_file(
     except Exception as exc:
         tb = traceback.format_exc()
         emit("failed", 100.0, f"Job {spec.job_id} failed: {exc}", "error")
+        err_detail = exc.to_dict() if hasattr(exc, "to_dict") and callable(exc.to_dict) else {}
         result = {
             "ok": False,
             "job_id": spec.job_id,
@@ -146,6 +162,7 @@ def execute_job_file(
             "status": "failed",
             "output": {},
             "error": str(exc),
+            "error_detail": err_detail,
             "traceback": tb,
             "finished_at": utc_now(),
         }

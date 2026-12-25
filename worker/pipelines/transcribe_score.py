@@ -186,14 +186,31 @@ def _run_chinese_asr(
     device: str = "auto",
     models_cache_dir: str = "",
     progress_cb: ProgressCallback | None = None,
+    offline_mode: bool = False,
 ) -> str:
     """Transcribe Chinese lyrics via faster-whisper large-v3-turbo preserving `[mm:ss.xx]` timestamps."""
+    eff_offline = bool(offline_mode) or (
+        os.environ.get("VCA_OFFLINE_MODE", "").strip().lower() in ("1", "true", "yes")
+    )
     try:
-        from faster_whisper import WhisperModel
-
-        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
         cache_root = _resolve_models_cache(models_cache_dir) / "whisper"
-        cache_root.mkdir(parents=True, exist_ok=True)
+        if eff_offline:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            if not cache_root.is_dir() or not any(cache_root.rglob("*")):
+                if progress_cb:
+                    progress_cb(
+                        "transcribe_asr",
+                        68.0,
+                        f"离线模式下本地 Whisper 权重缺失 ({cache_root})，已跳过联网下载（请粘贴歌词后再重唱）。",
+                        "warning",
+                    )
+                return ""
+        else:
+            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            cache_root.mkdir(parents=True, exist_ok=True)
+
+        from faster_whisper import WhisperModel
 
         model_name = os.environ.get("VCA_WHISPER_MODEL", "large-v3-turbo").strip() or "large-v3-turbo"
         dev = "cuda" if select_device(device) == "cuda" else "cpu"
@@ -201,7 +218,16 @@ def _run_chinese_asr(
         if progress_cb:
             progress_cb("transcribe_asr", 66.0, f"加载 faster-whisper ({model_name}) 识别带时间轴歌词...", "info")
         with VRAMGuard("asr_faster_whisper") as guard:
-            model = WhisperModel(model_name, device=dev, compute_type=compute, download_root=str(cache_root))
+            # The offline bundle may be a flat CTranslate2 model, not a Hub cache.
+            if all((cache_root / f).is_file() for f in ("model.bin", "config.json")):
+                model_name = str(cache_root)
+            model = WhisperModel(
+                model_name,
+                device=dev,
+                compute_type=compute,
+                download_root=str(cache_root),
+                local_files_only=eff_offline,
+            )
             guard.track(model)
             segments, _ = model.transcribe(str(vocal_path), language="zh", vad_filter=True)
             lines: list[str] = []
@@ -214,8 +240,185 @@ def _run_chinese_asr(
             return "\n".join(lines)
     except Exception as exc:
         if progress_cb:
-            progress_cb("transcribe_asr", 68.0, f"中文 ASR 自动识词失败（将使用占位词，建议手动粘贴原歌词）: {exc}", "warning")
+            progress_cb("transcribe_asr", 68.0, f"中文 ASR 自动识词失败（保留音符，请手动粘贴原歌词）: {exc}", "warning")
         return ""
+
+
+import copy
+
+from vca_candidate import detect_lyrics_language, normalize_lyric_provenance
+
+_SINGING_POLYPHONE_PINYINS: dict[str, list[tuple[str, int]]] = {
+    "长大": [("zhang", 3), ("da", 4)],
+    "长夜": [("chang", 2), ("ye", 4)],
+    "音乐": [("yin", 1), ("yue", 4)],
+    "快乐": [("kuai", 4), ("le", 4)],
+    "曾经": [("ceng", 2), ("jing", 1)],
+    "重逢": [("chong", 2), ("feng", 2)],
+    "重要": [("zhong", 4), ("yao", 4)],
+    "朝霞": [("zhao", 1), ("xia", 2)],
+    "朝着": [("chao", 2), ("zhe", 5)],
+    "着迷": [("zhao", 2), ("mi", 2)],
+    "看着": [("kan", 4), ("zhe", 5)],
+    "还有": [("hai", 2), ("you", 3)],
+    "还给": [("huan", 2), ("gei", 3)],
+    "觉得": [("jue", 2), ("de", 5)],
+    "睡觉": [("shui", 4), ("jiao", 4)],
+    "寂寞": [("ji", 4), ("mo", 4)],
+    "落寞": [("luo", 4), ("mo", 4)],
+    "行囊": [("xing", 2), ("nang", 2)],
+    "银行": [("yin", 2), ("hang", 2)],
+    "倔强": [("jue", 2), ("jiang", 4)],
+    "坚强": [("jian", 1), ("qiang", 2)],
+    "模样": [("mu", 2), ("yang", 4)],
+    "模糊": [("mo", 2), ("hu", 2)],
+    "仿佛": [("fang", 3), ("fu", 2)],
+    "薄荷": [("bo", 4), ("he", 5)],
+    "单薄": [("dan", 1), ("bo", 2)],
+}
+
+
+def _chars_to_pinyins_and_tones(chars: list[str]) -> tuple[list[str], list[int]]:
+    """Convert singable characters to singing-aware pinyins and Mandarin tone numbers (1-5)."""
+    if not chars:
+        return [], []
+    joined = "".join(chars)
+    base_py = list(lazy_pinyin(joined, style=Style.NORMAL, errors="default"))
+    tone_py = list(lazy_pinyin(joined, style=Style.TONE3, neutral_tone_with_five=True, errors="default"))
+
+    while len(base_py) < len(chars):
+        base_py.append(chars[len(base_py)])
+    tones: list[int] = []
+    for item in tone_py:
+        tones.append(int(item[-1]) if item and item[-1].isdigit() else 5)
+    while len(tones) < len(chars):
+        tones.append(5)
+
+    for word, overrides in _SINGING_POLYPHONE_PINYINS.items():
+        start = 0
+        while True:
+            idx = joined.find(word, start)
+            if idx < 0:
+                break
+            for offset, (py_v, tone_v) in enumerate(overrides):
+                if idx + offset < len(base_py):
+                    base_py[idx + offset] = py_v
+                    tones[idx + offset] = tone_v
+            start = idx + len(word)
+
+    return base_py[: len(chars)], tones[: len(chars)]
+
+
+def _clamp_phrase_boundaries(phrases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Guarantee no phrase or note timeline crosses into the next phrase's start."""
+    for i in range(len(phrases) - 1):
+        cur = phrases[i]
+        nxt_start = float(phrases[i + 1].get("start") or 0.0)
+        if nxt_start <= 0.0:
+            continue
+        notes = cur.get("notes") or []
+        if float(cur.get("end") or 0.0) > nxt_start:
+            cur["end"] = round(nxt_start, 3)
+        if notes:
+            p_start = float(cur.get("start") or notes[0]["start"])
+            if float(notes[-1]["end"]) > nxt_start:
+                # Compress notes proportionally inside [p_start, nxt_start] so order & durations stay valid
+                avail = max(0.02, nxt_start - p_start)
+                orig_span = max(0.02, float(notes[-1]["end"]) - p_start)
+                scale = min(1.0, avail / orig_span)
+                for n in notes:
+                    n["start"] = round(p_start + (float(n["start"]) - p_start) * scale, 3)
+                    n["end"] = round(min(nxt_start, p_start + (float(n["end"]) - p_start) * scale), 3)
+                cur["end"] = round(min(nxt_start, float(notes[-1]["end"])), 3)
+    return phrases
+
+
+def _apply_phrase_lyric_metadata(
+    phrase: dict[str, Any],
+    *,
+    source: str,
+    requested_language: str = "",
+) -> dict[str, Any]:
+    """Attach explicit provenance fields (source, language, confirmation, verification, revision)."""
+    text = str(phrase.get("new_lyrics") or phrase.get("orig_lyrics") or "")
+    eff_source = source if text else "missing"
+    lang = detect_lyrics_language(text, requested_language=requested_language)
+    confirmed = eff_source in ("provided", "confirmed")
+    # Q04 hard guard: Chinese ASR MUST NEVER be auto-marked as Cantonese/Min-Nan verified
+    if eff_source == "asr" and lang in ("yue", "nan"):
+        pron_verified = False
+    elif lang == "zh" and confirmed:
+        pron_verified = True
+    else:
+        pron_verified = False
+
+    phrase["lyrics_source"] = eff_source
+    phrase["lyrics_language"] = lang
+    phrase["lyrics_confirmed"] = confirmed
+    phrase["pronunciation_verified"] = pron_verified
+    phrase.setdefault("lyrics_revision", 0)
+    return phrase
+
+
+def merge_confirmed_lyrics_into_phrases(
+    new_phrases: list[dict[str, Any]],
+    existing_phrases: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Preserve manually confirmed phrases so re-running ASR never overwrites human-confirmed lyrics."""
+    if not existing_phrases:
+        return new_phrases
+    confirmed_list = [
+        p
+        for p in existing_phrases
+        if isinstance(p, dict)
+        and (
+            bool(p.get("lyrics_confirmed"))
+            or str(p.get("lyrics_source") or "").strip().lower() == "confirmed"
+        )
+        and str(p.get("new_lyrics") or p.get("orig_lyrics") or "").strip()
+    ]
+    if not confirmed_list:
+        return new_phrases
+
+    by_id = {str(p.get("id") or ""): p for p in confirmed_list if p.get("id")}
+    merged: list[dict[str, Any]] = []
+    for phr in new_phrases:
+        pid = str(phr.get("id") or "")
+        match = by_id.get(pid)
+        if match is None:
+            p0, p1 = float(phr.get("start") or 0.0), float(phr.get("end") or 0.0)
+            p_dur = max(0.01, p1 - p0)
+            best_ov = 0.0
+            for cand in confirmed_list:
+                c0, c1 = float(cand.get("start") or 0.0), float(cand.get("end") or 0.0)
+                ov = min(p1, c1) - max(p0, c0)
+                if ov > best_ov and ov / p_dur >= 0.50:
+                    best_ov = ov
+                    match = cand
+        if match is not None:
+            keep = copy.deepcopy(phr)
+            keep["orig_lyrics"] = str(match.get("orig_lyrics") or match.get("new_lyrics") or keep.get("orig_lyrics") or "")
+            keep["new_lyrics"] = str(match.get("new_lyrics") or match.get("orig_lyrics") or "")
+            if match.get("notes"):
+                keep["notes"] = copy.deepcopy(match["notes"])
+                keep["start"] = float(match.get("start", keep["start"]))
+                keep["end"] = float(match.get("end", keep["end"]))
+            keep["lyrics_source"] = "confirmed"
+            keep["lyrics_confirmed"] = True
+            keep["lyrics_language"] = str(
+                match.get("lyrics_language")
+                or detect_lyrics_language(keep["new_lyrics"])
+            )
+            keep["pronunciation_verified"] = bool(
+                match.get("pronunciation_verified")
+                if "pronunciation_verified" in match
+                else (keep["lyrics_language"] == "zh")
+            )
+            keep["lyrics_revision"] = int(match.get("lyrics_revision") or 0)
+            merged.append(keep)
+        else:
+            merged.append(phr)
+    return _clamp_phrase_boundaries(merged)
 
 
 def _clean_chinese_chars(text: str) -> list[str]:
@@ -311,11 +514,14 @@ def align_lrc_timestamps_to_notes(
                 if len(voiced) > 0:
                     med_hz = float(np.median(voiced))
                     med_midi = int(round(69.0 + 12.0 * math.log2(med_hz / 440.0)))
-            step = max(0.14, (ed - st) / max(1, len(chars)))
+            next_st = float(lrc_lines[p_idx + 1]["start"]) if (p_idx + 1 < len(lrc_lines)) else None
+            upper_ed = min(ed, next_st) if next_st is not None else ed
+            avail = max(0.05, upper_ed - st)
+            step = (avail / max(1, len(chars))) if next_st is not None else max(0.14, avail / max(1, len(chars)))
             grp = [
                 {
                     "start": round(st + ci * step, 3),
-                    "end": round(st + (ci + 1) * step, 3),
+                    "end": round(min(upper_ed, st + (ci + 1) * step) if next_st is not None else (st + (ci + 1) * step), 3),
                     "midi": med_midi,
                 }
                 for ci in range(len(chars))
@@ -332,10 +538,13 @@ def align_lrc_timestamps_to_notes(
                 second = {"start": mid_t, "end": grp[best_i]["end"], "midi": grp[best_i]["midi"]}
                 grp = grp[:best_i] + [first, second] + grp[best_i + 1 :]
 
-            # Guarantee every character gets a note (never drop lyrics on rapid syllables)
+            # Guarantee every character gets a note (never drop lyrics on rapid syllables), clamped before next line
             if len(grp) < len(chars):
+                next_st = float(lrc_lines[p_idx + 1]["start"]) if (p_idx + 1 < len(lrc_lines)) else None
                 g_start = float(grp[0]["start"])
                 g_end = max(g_start + 0.08 * len(chars), float(grp[-1]["end"]))
+                if next_st is not None:
+                    g_end = min(g_end, max(g_start + 0.02, next_st))
                 step = (g_end - g_start) / len(chars)
                 rebuilt = []
                 for ci in range(len(chars)):
@@ -344,23 +553,25 @@ def align_lrc_timestamps_to_notes(
                     rebuilt.append(
                         {
                             "start": round(g_start + ci * step, 3),
-                            "end": round(g_start + (ci + 1) * step, 3),
+                            "end": round(min(g_end, g_start + (ci + 1) * step), 3),
                             "midi": int(nearest["midi"]),
                         }
                     )
                 grp = rebuilt
 
         pid = f"phr_{len(phrases) + 1:03d}"
-        pinyins = lazy_pinyin("".join(chars), style=Style.NORMAL, errors="default")
+        pinyins, tones = _chars_to_pinyins_and_tones(chars)
         formatted_notes: list[dict[str, Any]] = []
         for n_idx, note in enumerate(grp):
             if n_idx < len(chars):
                 ch = chars[n_idx]
                 py = pinyins[n_idx] if n_idx < len(pinyins) else ch
+                tone = int(tones[n_idx]) if n_idx < len(tones) else 5
                 ntype = "lyric"
             else:
                 ch = "-"
                 py = "-"
+                tone = 0
                 ntype = "slur"
             formatted_notes.append(
                 {
@@ -370,26 +581,27 @@ def align_lrc_timestamps_to_notes(
                     "midi": int(note["midi"]),
                     "char": ch,
                     "pinyin": py,
+                    "tone": tone,
                     "type": ntype,
                 }
             )
         text = "".join(n["char"] for n in formatted_notes if n["type"] == "lyric")
-        phrases.append(
-            {
-                "id": pid,
-                "index": len(phrases),
-                "start": formatted_notes[0]["start"],
-                "end": formatted_notes[-1]["end"],
-                "orig_lyrics": text,
-                "new_lyrics": text,
-                "lyric_modified": False,
-                "pitch_modified": False,
-                "dirty": False,
-                "rendered_wav": "",
-                "notes": formatted_notes,
-            }
-        )
-    return phrases
+        phr_obj: dict[str, Any] = {
+            "id": pid,
+            "index": len(phrases),
+            "start": formatted_notes[0]["start"],
+            "end": formatted_notes[-1]["end"],
+            "orig_lyrics": text,
+            "new_lyrics": text,
+            "lyric_modified": False,
+            "pitch_modified": False,
+            "dirty": False,
+            "rendered_wav": "",
+            "notes": formatted_notes,
+        }
+        _apply_phrase_lyric_metadata(phr_obj, source="provided" if text else "missing")
+        phrases.append(phr_obj)
+    return _clamp_phrase_boundaries(phrases)
 
 
 def align_lyrics_to_notes(
@@ -431,18 +643,30 @@ def align_lyrics_to_notes(
     phrases: list[dict[str, Any]] = []
     for p_idx, (grp, chars) in enumerate(zip(groups, phrase_char_lists)):
         pid = f"phr_{p_idx + 1:03d}"
-        if not chars:
-            chars = ["啦"] * len(grp)
-        pinyins = lazy_pinyin("".join(chars), style=Style.NORMAL, errors="default")
+        # Preserve the timing for manual correction, never synthesize placeholder syllables.
+        if len(chars) > len(grp):
+            grp = list(grp)
+            while len(grp) < len(chars):
+                i = max(range(len(grp)), key=lambda j: grp[j]["end"] - grp[j]["start"])
+                note = grp[i]
+                if note["end"] - note["start"] < 0.14:
+                    break
+                mid = round((note["start"] + note["end"]) / 2, 4)
+                grp[i:i+1] = [dict(note, end=mid), dict(note, start=mid)]
+        pinyins, tones = _chars_to_pinyins_and_tones(chars)
         formatted_notes: list[dict[str, Any]] = []
         for n_idx, note in enumerate(grp):
-            if n_idx < len(chars):
+            if not chars:
+                ch, py, tone, ntype = "", "", 0, "lyric"
+            elif n_idx < len(chars):
                 ch = chars[n_idx]
                 py = pinyins[n_idx] if n_idx < len(pinyins) else ch
+                tone = int(tones[n_idx]) if n_idx < len(tones) else 5
                 ntype = "lyric"
             else:
                 ch = "-"
                 py = "-"
+                tone = 0
                 ntype = "slur"
             formatted_notes.append(
                 {
@@ -452,26 +676,27 @@ def align_lyrics_to_notes(
                     "midi": int(note["midi"]),
                     "char": ch,
                     "pinyin": py,
+                    "tone": tone,
                     "type": ntype,
                 }
             )
         text = "".join(n["char"] for n in formatted_notes if n["type"] == "lyric")
-        phrases.append(
-            {
-                "id": pid,
-                "index": p_idx,
-                "start": formatted_notes[0]["start"],
-                "end": formatted_notes[-1]["end"],
-                "orig_lyrics": text,
-                "new_lyrics": text,
-                "lyric_modified": False,
-                "pitch_modified": False,
-                "dirty": False,
-                "rendered_wav": "",
-                "notes": formatted_notes,
-            }
-        )
-    return phrases
+        phr_obj = {
+            "id": pid,
+            "index": p_idx,
+            "start": formatted_notes[0]["start"],
+            "end": formatted_notes[-1]["end"],
+            "orig_lyrics": text,
+            "new_lyrics": "".join(chars),
+            "lyric_modified": False,
+            "pitch_modified": False,
+            "dirty": False,
+            "rendered_wav": "",
+            "notes": formatted_notes,
+        }
+        _apply_phrase_lyric_metadata(phr_obj, source="provided" if chars else "missing")
+        phrases.append(phr_obj)
+    return _clamp_phrase_boundaries(phrases)
 
 
 def align_word_spans_to_notes(
@@ -821,6 +1046,7 @@ def run_transcribe_score_pipeline(
         notes = _segment_notes_from_f0(f0_hz, hop_sec=HOP_SEC)
         note_backend = "rmvpe_vibrato_segmenter"
 
+    supplied = bool(lyrics_text)
     if not lyrics_text:
         if progress_cb:
             progress_cb("transcribe_asr", 65.0, "未提供原歌词，尝试中文 ASR 识别原词...", "info")
@@ -829,6 +1055,7 @@ def run_transcribe_score_pipeline(
             device=device,
             models_cache_dir=models_cache_dir,
             progress_cb=progress_cb,
+            offline_mode=bool(payload.get("offline_mode", False)),
         )
 
     if progress_cb:
@@ -853,6 +1080,21 @@ def run_transcribe_score_pipeline(
         else:
             phrases = align_lyrics_to_notes(notes, lyrics_text)
             align_backend = "deterministic_syllable_align"
+    requested_language = str(payload.get("lyrics_language") or "").strip().lower()
+    src_tag = "provided" if supplied else "asr"
+    for phrase in phrases:
+        _apply_phrase_lyric_metadata(
+            phrase,
+            source=src_tag if phrase.get("new_lyrics") else "missing",
+            requested_language=requested_language,
+        )
+
+    existing_phrases = payload.get("confirmed_phrases")
+    if existing_phrases is None and isinstance(payload.get("existing_score"), dict):
+        existing_phrases = payload["existing_score"].get("phrases")
+    if existing_phrases:
+        phrases = merge_confirmed_lyrics_into_phrases(phrases, existing_phrases)
+    phrases = _clamp_phrase_boundaries(phrases)
     detected_key = detect_key_krumhansl(notes)
 
     score = {
@@ -863,6 +1105,7 @@ def run_transcribe_score_pipeline(
         "transpose_inst_semitones": 0,
         "f0_reference": {
             "hop_sec": HOP_SEC,
+            "start_offset_sec": 0.0,
             "hz": [round(float(x), 2) for x in f0_hz.tolist()],
         },
         "phrases": phrases,

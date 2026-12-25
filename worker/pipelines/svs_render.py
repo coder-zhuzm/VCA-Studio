@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +24,13 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from vca_candidate import evaluate_guide_audio
+from vca_trace import (
+    build_audio_checkpoint,
+    build_not_applicable_checkpoint,
+    is_diagnostics_trace_enabled,
+    save_local_trace_slice,
+)
 from worker.pipelines.rvc_core.infer import run_rvc_infer_pipeline
 from worker.vram_guard import VRAMGuard, select_device
 
@@ -42,6 +50,18 @@ def _normalize_lyric_cmp(text: str) -> str:
     return re.sub(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()【】\[\]《》<>—…·~～\-]+", "", text or "")
 
 
+PHRASE_ACTIONS: tuple[str, ...] = (
+    "auto",
+    "keep_direct",
+    "clean_local",
+    "rvc_retry",
+    "resing_midi",
+    "resing_f0",
+)
+
+_DIRECT_ACTIONS = {"keep_direct", "clean_local", "rvc_retry"}
+
+
 def _is_phrase_modified(phrase: dict[str, Any]) -> bool:
     """Return True if phrase lyrics or pitch were edited (needs SoulX-Singer), else False (can slice lead_dry)."""
     if bool(phrase.get("lyric_modified")) or bool(phrase.get("pitch_modified")):
@@ -51,6 +71,109 @@ def _is_phrase_modified(phrase: dict[str, Any]) -> bool:
     if orig and new and orig != new:
         return True
     return False
+
+
+def resolve_phrase_action(
+    phrase: dict[str, Any],
+    *,
+    payload_actions: dict[str, str] | None = None,
+    force_resing: bool = False,
+    has_reference: bool = True,
+) -> str:
+    """Resolve explicit phrase processing mode separately from cache-invalidation `dirty`.
+
+    Priority:
+      1. Explicit per-request `payload_actions[phrase_id]`
+      2. Explicit user decision `phrase["user_action"]` (always overrides auto suggestion)
+      3. Explicit phrase field `phrase["action"]` or `phrase["processing_mode"]`
+      4. Auto suggestion `phrase["suggested_action"]` (only when not overridden)
+      5. Request-level `force_resing=True` -> `resing_midi`
+      6. Legacy `"auto"` default: modified lyrics/pitch or missing reference -> `resing_midi`, else `keep_direct`
+    """
+    pid = str(phrase.get("id") or "")
+    raw_action = (
+        (payload_actions.get(pid) if isinstance(payload_actions, dict) else None)
+        or phrase.get("user_action")
+        or phrase.get("action")
+        or phrase.get("processing_mode")
+        or phrase.get("suggested_action")
+        or ("resing_midi" if force_resing else "auto")
+    )
+    action = str(raw_action or "auto").strip().lower()
+    if action not in PHRASE_ACTIONS:
+        raise ValueError(f"不支持的乐句处理模式 '{action}'，允许值: {', '.join(PHRASE_ACTIONS)}")
+    if action == "auto":
+        if (not has_reference) or _is_phrase_modified(phrase):
+            return "resing_midi"
+        return "keep_direct"
+    return action
+
+
+def compute_net_transpose_plan(
+    *,
+    is_direct_path: bool,
+    transpose_vocal: float,
+    octave_shift: float = 0.0,
+) -> dict[str, Any]:
+    """Enforce single-transposition accounting across 0, +/-k, and cross-octave shifts.
+
+    - Direct path (`lead_dry` slice): guide gets 0, RVC applies `transpose_vocal`.
+    - SVS path (SoulX/guide): guide synthesizes at `transpose_vocal + octave_shift`,
+      and RVC applies `-octave_shift` ONLY so net shift equals `transpose_vocal` exactly once.
+    """
+    t_req = float(transpose_vocal or 0.0)
+    oct_s = 0.0 if is_direct_path else float(octave_shift or 0.0)
+    if is_direct_path:
+        guide_shift = 0.0
+        rvc_shift = t_req
+        stage = "rvc_f0" if abs(t_req) > 1e-6 else "none"
+    else:
+        guide_shift = t_req + oct_s
+        rvc_shift = -oct_s
+        stage = "guide" if abs(t_req) > 1e-6 or abs(oct_s) > 1e-6 else "none"
+    net_shift = guide_shift + rvc_shift
+    return {
+        "transpose_semitones_requested": t_req,
+        "octave_shift_applied": oct_s,
+        "guide_shift_semitones": guide_shift,
+        "rvc_shift_semitones": rvc_shift,
+        "net_shift_semitones": net_shift,
+        "transpose_stage": stage,
+        "double_transpose_detected": abs(net_shift - t_req) > 1e-5,
+    }
+
+
+def _file_content_digest(path_str: str | Path | None) -> str:
+    """Return a fast SHA-256 hex prefix of file contents so same-name replacements bust cache."""
+    if not path_str:
+        return ""
+    try:
+        p = Path(str(path_str)).expanduser().resolve()
+        if not p.is_file():
+            return ""
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            while True:
+                chunk = fh.read(262144)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+def _f0_values_digest(f0_values: Any) -> str:
+    if f0_values is None:
+        return ""
+    try:
+        arr = np.asarray(f0_values, dtype=np.float32).ravel()
+        if arr.size == 0:
+            return ""
+        rounded = np.round(arr, 2)
+        return hashlib.sha256(rounded.tobytes()).hexdigest()[:16]
+    except Exception:
+        return ""
 
 
 def _slice_reference_vocal(ref_audio: np.ndarray, sr: int, start_sec: float, end_sec: float) -> np.ndarray:
@@ -72,6 +195,23 @@ def _slice_reference_vocal(ref_audio: np.ndarray, sr: int, start_sec: float, end
     return seg
 
 
+def _apply_local_edge_cleanup(seg: np.ndarray, sr: int) -> np.ndarray:
+    """Gentle non-destructive attenuation of very low-level residual noise/reverb at silent margins."""
+    if len(seg) < int(sr * 0.06):
+        return seg
+    win = max(1, int(sr * 0.02))
+    rms = np.sqrt(np.convolve(seg * seg, np.ones(win, dtype=np.float32) / win, mode="same") + 1e-10)
+    peak_rms = float(np.max(rms))
+    if peak_rms < 1e-5:
+        return seg
+    # Attenuate only very quiet non-voiced floor (< 3% of phrase peak) by ~14 dB, preserving breaths/tails
+    quiet_mask = rms < max(0.0025, peak_rms * 0.03)
+    gain = np.where(quiet_mask, 0.20, 1.0).astype(np.float32)
+    smooth_w = max(1, int(sr * 0.025))
+    gain = np.convolve(gain, np.ones(smooth_w, dtype=np.float32) / smooth_w, mode="same").astype(np.float32)
+    return (seg * gain).astype(np.float32)
+
+
 def compute_phrase_cache_key(
     phrase: dict[str, Any],
     *,
@@ -80,15 +220,48 @@ def compute_phrase_cache_key(
     params: dict[str, Any],
     guide_ver: str | None = None,
     source_mode: str = "svs",
+    phrase_action: str | None = None,
+    reference_vocal_path: str = "",
+    reference_vocal_digest: str | None = None,
+    rvc_checkpoint_path: str = "",
+    rvc_checkpoint_digest: str | None = None,
+    rvc_index_path: str = "",
+    rvc_index_digest: str | None = None,
+    prompt_sample_path: str = "",
+    prompt_sample_digest: str | None = None,
+    model_version: str = "",
+    f0_values: Any = None,
+    f0_digest: str | None = None,
 ) -> str:
-    """Compute deterministic SHA1 key for a phrase's rendered audio cache."""
+    """Compute deterministic SHA1 key isolating source content, interval, mode, weights, prompt, preset, notes, transpose, and F0."""
     ver = guide_ver or ("v4_soulx_legato" if _has_soulx_backend() else "v2_char_rb")
+    ref_dig = reference_vocal_digest if reference_vocal_digest is not None else _file_content_digest(reference_vocal_path)
+    ckpt_dig = rvc_checkpoint_digest if rvc_checkpoint_digest is not None else _file_content_digest(rvc_checkpoint_path)
+    idx_dig = rvc_index_digest if rvc_index_digest is not None else _file_content_digest(rvc_index_path)
+    prompt_dig = prompt_sample_digest if prompt_sample_digest is not None else _file_content_digest(prompt_sample_path)
+    f0_dig = f0_digest if f0_digest is not None else _f0_values_digest(f0_values)
+
     canonical = {
         "guide_ver": ver,
         "source_mode": source_mode,
+        "phrase_action": phrase_action or source_mode,
         "phrase_id": phrase.get("id"),
+        "start": round(float(phrase.get("start") or 0.0), 4),
+        "end": round(float(phrase.get("end") or 0.0), 4),
+        "orig_lyrics": str(phrase.get("orig_lyrics") or ""),
+        "new_lyrics": str(phrase.get("new_lyrics") or ""),
+        "lyrics_source": str(phrase.get("lyrics_source") or ""),
+        "lyrics_language": str(phrase.get("lyrics_language") or ""),
+        "lyrics_confirmed": phrase.get("lyrics_confirmed"),
+        "lyrics_revision": int(phrase.get("lyrics_revision") or 0),
         "notes": phrase.get("notes") or [],
         "model_id": model_id,
+        "model_version": model_version,
+        "rvc_checkpoint_digest": ckpt_dig,
+        "rvc_index_digest": idx_dig,
+        "reference_vocal_digest": ref_dig,
+        "prompt_sample_digest": prompt_dig,
+        "f0_digest": f0_dig,
         "transpose_vocal_semitones": int(transpose_vocal_semitones),
         "params": {
             "index_rate": round(float(params.get("index_rate", 0.70)), 4),
@@ -97,7 +270,7 @@ def compute_phrase_cache_key(
         },
     }
     blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    return hashlib.sha1(blob).hexdigest()[:12]
+    return hashlib.sha1(blob).hexdigest()[:16]
 
 
 def _midi_to_hz(midi: float) -> float:
@@ -695,15 +868,95 @@ def stitch_phrases_on_timeline(
         canvas = (canvas / peak * 0.98).astype(np.float32)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(output_path), canvas, sr, subtype="PCM_16")
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp.wav")
+    try:
+        sf.write(str(tmp_path), canvas, sr, subtype="PCM_16")
+        os.replace(str(tmp_path), str(output_path))
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     return output_path
+
+
+def _extract_phrase_f0_slice(score: dict[str, Any], start_sec: float, end_sec: float) -> list[float] | None:
+    f0_ref = score.get("f0_reference")
+    if not isinstance(f0_ref, dict):
+        return None
+    hz = f0_ref.get("hz")
+    if not isinstance(hz, list) or not hz:
+        return None
+    hop = float(f0_ref.get("hop_sec") or 0.01)
+    if hop <= 0:
+        return None
+    i0 = max(0, int(round(start_sec / hop)))
+    i1 = min(len(hz), max(i0 + 1, int(round(end_sec / hop))))
+    return [float(x) for x in hz[i0:i1]]
+
+
+def _synthesize_phrase_f0_guide_vocal(
+    phrase: dict[str, Any],
+    f0_reference: dict[str, Any],
+    *,
+    sr: int = TARGET_SR,
+    transpose_semitones: int = 0,
+) -> tuple[np.ndarray, str]:
+    """Deterministic F0-driven harmonic guide synthesizer for offline unit tests (respects unvoiced=0)."""
+    from worker.pipelines.soulx_bridge import resample_f0_to_timeline
+
+    p_start = float(phrase.get("start") or 0.0)
+    p_end = float(phrase.get("end") or (p_start + 1.0))
+    dur = max(0.1, p_end - p_start)
+    src_hop = float(f0_reference.get("hop_sec") or 0.01)
+    src_offset = float(f0_reference.get("start_offset_sec") or 0.0)
+    hop_sec = 0.02
+    f0_20ms = resample_f0_to_timeline(
+        f0_reference.get("hz") or [],
+        src_hop_sec=src_hop,
+        phrase_start_sec=p_start,
+        phrase_end_sec=p_end,
+        target_hop_sec=hop_sec,
+        src_start_offset_sec=src_offset,
+        semitone_shift=float(transpose_semitones),
+    )
+    n_samples = int(round(dur * sr))
+    out = np.zeros(n_samples, dtype=np.float32)
+    if f0_20ms.size == 0 or not np.any(f0_20ms > 0.0):
+        return out, "f0_harmonic_guide_fallback"
+
+    frame_samples = max(1, int(round(hop_sec * sr)))
+    phase = 0.0
+    for fi, hz in enumerate(f0_20ms.tolist()):
+        s0 = fi * frame_samples
+        s1 = min(n_samples, s0 + frame_samples)
+        if s1 <= s0:
+            break
+        if hz <= 0.0:
+            continue
+        seg_n = s1 - s0
+        inst_phase = phase + 2.0 * np.pi * hz * np.arange(1, seg_n + 1, dtype=np.float64) / sr
+        phase = float(inst_phase[-1] % (2.0 * np.pi))
+        sig = (
+            0.55 * np.sin(inst_phase)
+            + 0.25 * np.sin(2.0 * inst_phase)
+            + 0.12 * np.sin(3.0 * inst_phase)
+        ).astype(np.float32)
+        out[s0:s1] = 0.35 * sig
+    return out, "f0_harmonic_guide_fallback"
+
+
+def _has_valid_phrase_f0(score: dict[str, Any], start_sec: float, end_sec: float) -> bool:
+    f0_slice = _extract_phrase_f0_slice(score, start_sec, end_sec)
+    if not f0_slice:
+        return False
+    arr = np.asarray(f0_slice, dtype=np.float64)
+    return bool(np.any(np.isfinite(arr) & (arr > 40.0)))
 
 
 def run_svs_render_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Incrementally render dirty/uncached phrases via SoulX-Singer + RVC 48k, then stitch."""
+    """Incrementally render dirty/uncached phrases via SoulX-Singer (score/melody) + RVC 48k, then stitch."""
     score = copy.deepcopy(payload.get("score") or {})
     phrases = score.get("phrases") or []
     if not phrases:
@@ -716,7 +969,13 @@ def run_svs_render_pipeline(
     ).expanduser().resolve()
 
     target_ids = set(payload["phrase_ids"]) if payload.get("phrase_ids") else None
+    payload_actions = payload.get("phrase_actions") if isinstance(payload.get("phrase_actions"), dict) else None
+    force_resing = bool(payload.get("force_resing", False))
+    candidate_only = bool(payload.get("candidate_only", False))
+    fallback_to_keep_direct = bool(payload.get("fallback_to_keep_direct_on_error", False))
+
     model_id = str(payload.get("model_id") or "default")
+    model_version = str(payload.get("model_version") or "")
     rvc_ckpt = str(payload.get("rvc_checkpoint_path") or "").strip()
     rvc_index = str(payload.get("rvc_index_path") or "").strip()
     transpose_vocal = int(score.get("transpose_vocal_semitones") or 0)
@@ -732,6 +991,31 @@ def run_svs_render_pipeline(
     rendered_count = 0
     backends_used: set[str] = set()
     clips_for_stitch: list[tuple[float, float, Path]] = []
+    candidate_manifest: dict[str, dict[str, Any]] = {}
+    skipped_reasons: dict[str, str] = {}
+    phrase_checks: dict[str, dict[str, Any]] = {}
+    diagnostics_trace = is_diagnostics_trace_enabled(payload.get("diagnostics_trace"))
+    trace_dir = Path(str(payload.get("trace_dir") or (cache_dir / "_trace"))).expanduser().resolve()
+    phrase_traces: dict[str, dict[str, Any]] = {}
+
+    def _ensure_phrase_trace(phrase_obj: dict[str, Any], action_name: str) -> dict[str, Any]:
+        pid_key = str(phrase_obj.get("id") or "")
+        tr = phrase_traces.get(pid_key)
+        if tr is None:
+            l_text = str(phrase_obj.get("new_lyrics") or phrase_obj.get("orig_lyrics") or "")
+            tr = {
+                "phrase_id": pid_key,
+                "action": action_name,
+                "start": float(phrase_obj.get("start") or 0.0),
+                "end": float(phrase_obj.get("end") or 0.0),
+                "lyrics": {
+                    "source": str(phrase_obj.get("lyrics_source") or ""),
+                    "text": l_text,
+                },
+                "checkpoints": {},
+            }
+            phrase_traces[pid_key] = tr
+        return tr
 
     reference_vocal_raw = str(payload.get("reference_vocal_path") or "").strip()
     ref_audio: np.ndarray | None = None
@@ -744,73 +1028,206 @@ def run_svs_render_pipeline(
             r_wav = signal.resample_poly(r_wav, TARGET_SR // gcd, r_sr // gcd).astype(np.float32)
         ref_audio = r_wav.astype(np.float32)
 
+    # Precompute content digests once so same-name replacements invalidate caches cleanly
+    ref_digest = _file_content_digest(reference_vocal_raw)
+    ckpt_digest = _file_content_digest(rvc_ckpt)
+    idx_digest = _file_content_digest(rvc_index)
+    prompt_sample_path = str(payload.get("prompt_sample_path") or "").strip()
+    if not prompt_sample_path:
+        try:
+            from worker.pipelines.soulx_bridge import resolve_soulx_paths
+
+            s_paths = resolve_soulx_paths(models_cache_dir)
+            if s_paths and s_paths.get("prompt_wav_path"):
+                prompt_sample_path = str(s_paths["prompt_wav_path"])
+        except Exception:
+            prompt_sample_path = ""
+    prompt_digest = _file_content_digest(prompt_sample_path)
+
     guide_ver = "v4_soulx_legato" if _has_soulx_backend(models_cache_dir) else "v2_char_rb"
-    # Stage 1: Check SHA1 cache & respect phrase_ids selection; only render target phrases
-    to_render: list[tuple[int, dict[str, Any], Path, bool]] = []
+
+    # Stage 1: Resolve explicit phrase action, compute content-bound cache key, respect target_ids
+    to_render: list[tuple[int, dict[str, Any], Path, str, str, dict[str, Any]]] = []
     for idx, phrase in enumerate(phrases):
         pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
-        use_orig_hybrid = (ref_audio is not None) and (not _is_phrase_modified(phrase))
-        source_mode = "orig_lead_dry" if use_orig_hybrid else "svs"
+        selected = (target_ids is None) or (pid in target_ids)
+        action = resolve_phrase_action(
+            phrase,
+            payload_actions=payload_actions,
+            force_resing=force_resing and selected,
+            has_reference=(ref_audio is not None),
+        )
+        p_start = float(phrase.get("start") or 0.0)
+        p_end = float(phrase.get("end") or (p_start + 1.0))
+
+        if selected and action == "resing_f0" and not _has_valid_phrase_f0(score, p_start, p_end):
+            reason = f"乐句 {pid} 缺少有效 F0 音高曲线（区间 {p_start:.2f}s–{p_end:.2f}s），无法执行 resing_f0 (melody) 推理"
+            if fallback_to_keep_direct and ref_audio is not None:
+                skipped_reasons[pid] = reason
+                action = "keep_direct"
+            else:
+                raise ValueError(reason)
+
+        phrase_override_params = phrase.get("rvc_params_override") if isinstance(phrase.get("rvc_params_override"), dict) else {}
+        eff_params = {
+            "index_rate": float(phrase_override_params.get("index_rate", rvc_params["index_rate"])),
+            "protect": float(phrase_override_params.get("protect", rvc_params["protect"])),
+            "rms_mix_rate": float(phrase_override_params.get("rms_mix_rate", rvc_params["rms_mix_rate"])),
+        }
+
+        phrase_ref_override = str(phrase.get("reference_vocal_override") or "").strip()
+        has_phrase_override = bool(phrase_ref_override and Path(phrase_ref_override).is_file())
+        eff_ref_digest = _file_content_digest(phrase_ref_override) if has_phrase_override else ref_digest
+        phrase_source_tag = str(phrase.get("source_tag") or ("lead_raw" if has_phrase_override else "lead_dry"))
+
+        use_orig_hybrid = ((ref_audio is not None) or has_phrase_override) and (action in _DIRECT_ACTIONS)
+        source_mode = f"orig_{phrase_source_tag}" if use_orig_hybrid else action
+        f0_slice = _extract_phrase_f0_slice(score, p_start, p_end) if action == "resing_f0" else None
+
         sha = compute_phrase_cache_key(
             phrase,
             model_id=model_id,
+            model_version=model_version,
             transpose_vocal_semitones=transpose_vocal,
-            params=rvc_params,
+            params=eff_params,
             guide_ver=guide_ver,
             source_mode=source_mode,
+            phrase_action=action,
+            reference_vocal_digest=eff_ref_digest,
+            rvc_checkpoint_digest=ckpt_digest,
+            rvc_index_digest=idx_digest,
+            prompt_sample_digest=prompt_digest,
+            f0_values=f0_slice,
         )
         cache_wav = cache_dir / f"{pid}_{sha}.wav"
         is_dirty = bool(phrase.get("dirty", False))
-        selected = (target_ids is None) or (pid in target_ids)
 
         if not selected:
             if cache_wav.is_file():
                 cache_hits += 1
-                phrase["rendered_wav"] = str(cache_wav)
-                phrase["dirty"] = False
-                clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
+                if not candidate_only:
+                    phrase["rendered_wav"] = str(cache_wav)
+                    phrase["dirty"] = False
+                clips_for_stitch.append((p_start, p_end, cache_wav))
             else:
                 existing_wav = str(phrase.get("rendered_wav") or "").strip()
                 if existing_wav and Path(existing_wav).is_file():
-                    clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), Path(existing_wav)))
+                    clips_for_stitch.append((p_start, p_end, Path(existing_wav)))
             continue
 
         if cache_wav.is_file() and not is_dirty:
             cache_hits += 1
-            phrase["rendered_wav"] = str(cache_wav)
-            phrase["dirty"] = False
-            clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
+            if not candidate_only:
+                phrase["rendered_wav"] = str(cache_wav)
+                phrase["dirty"] = False
+            candidate_manifest[pid] = {
+                "phrase_id": pid,
+                "action": action,
+                "cache_key": sha,
+                "wav_path": str(cache_wav),
+                "backend": "cache_hit",
+                "source_tag": phrase_source_tag,
+                "start": p_start,
+                "end": p_end,
+            }
+            tr = _ensure_phrase_trace(phrase, action)
+            tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
+                "pre_rvc_guide", reason="cache_hit", backend="cache_hit"
+            )
+            tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
+                "candidate_b",
+                wav_path=cache_wav,
+                start_sec=p_start,
+                end_sec=p_end,
+                backend="cache_hit",
+                elapsed_ms=0.0,
+                is_phrase_clip=True,
+            )
+            clips_for_stitch.append((p_start, p_end, cache_wav))
             continue
 
-        to_render.append((idx, phrase, cache_wav, use_orig_hybrid))
+        to_render.append((idx, phrase, cache_wav, action, sha, eff_params))
 
-    pending_items: list[tuple[int, dict[str, Any], Path, np.ndarray]] = []
+    pending_items: list[tuple[int, dict[str, Any], Path, np.ndarray, str, str, str, dict[str, Any]]] = []
     phrase_octave_shifts: dict[int, int] = {}
     orig_phrase_indices: set[int] = set()
-    if to_render:
-        orig_render_items = [(idx, phr, cw) for idx, phr, cw, is_orig in to_render if is_orig]
-        svs_render_items = [(idx, phr, cw) for idx, phr, cw, is_orig in to_render if not is_orig]
+    alt_ref_cache: dict[str, np.ndarray] = {}
 
-        # Hybrid preservation (B-06): slice unmodified phrases directly from original lead_dry
-        if orig_render_items and ref_audio is not None:
+    def _load_alt_ref(path_s: str) -> np.ndarray | None:
+        if path_s in alt_ref_cache:
+            return alt_ref_cache[path_s]
+        p = Path(path_s)
+        if not p.is_file():
+            return None
+        w, w_sr = sf.read(str(p), dtype="float32")
+        if w.ndim > 1:
+            w = np.mean(w, axis=1)
+        if w_sr != TARGET_SR:
+            gcd = int(np.gcd(w_sr, TARGET_SR))
+            w = signal.resample_poly(w, TARGET_SR // gcd, w_sr // gcd).astype(np.float32)
+        alt_ref_cache[path_s] = w.astype(np.float32)
+        return alt_ref_cache[path_s]
+
+    if to_render:
+        orig_render_items = [
+            item
+            for item in to_render
+            if (
+                (ref_audio is not None or bool(str(item[1].get("reference_vocal_override") or "").strip()))
+                and item[3] in _DIRECT_ACTIONS
+            )
+        ]
+        svs_render_items = [item for item in to_render if item not in orig_render_items]
+
+        # Hybrid preservation (B-06) + clean_local / rvc_retry direct paths (with Q06 per-phrase source override)
+        if orig_render_items:
             if progress_cb:
                 progress_cb(
                     "svs_guide",
                     4.0,
-                    f"原唱混合保真：{len(orig_render_items)} 句未改词/改音高，直接切取原唱干声送入 RVC 48k...",
+                    f"原唱混合保真：{len(orig_render_items)} 句使用原唱干声切片送入 RVC 48k...",
                     "info",
                 )
-            for idx, phrase, cache_wav in orig_render_items:
+            for idx, phrase, cache_wav, action, sha, eff_params in orig_render_items:
                 p_start = float(phrase.get("start") or 0.0)
                 p_end = float(phrase.get("end") or (p_start + 1.0))
-                orig_seg = _slice_reference_vocal(ref_audio, TARGET_SR, p_start, p_end)
+                p_override = str(phrase.get("reference_vocal_override") or "").strip()
+                src_tag = str(phrase.get("source_tag") or ("lead_raw" if p_override else "lead_dry"))
+                active_ref = _load_alt_ref(p_override) if p_override else ref_audio
+                if active_ref is None:
+                    active_ref = ref_audio
+                assert active_ref is not None
+                align_meta = phrase.get("source_alignment") if isinstance(phrase.get("source_alignment"), dict) else {}
+                lag_sec = float(align_meta.get("lag_ms") or 0.0) / 1000.0 if p_override else 0.0
+                orig_seg = _slice_reference_vocal(active_ref, TARGET_SR, max(0.0, p_start + lag_sec), max(0.1, p_end + lag_sec))
+                if p_override and align_meta.get("gain_scale"):
+                    g = float(np.clip(float(align_meta["gain_scale"]), 0.25, 4.0))
+                    orig_seg = np.clip(orig_seg * g, -0.98, 0.98).astype(np.float32)
+                if action == "clean_local":
+                    orig_seg = _apply_local_edge_cleanup(orig_seg, TARGET_SR)
+                    backend_name = f"orig_{src_tag}_clean_local"
+                elif action == "rvc_retry":
+                    backend_name = f"orig_{src_tag}_rvc_retry"
+                else:
+                    backend_name = f"orig_{src_tag}_hybrid"
                 orig_phrase_indices.add(idx)
-                backends_used.add("orig_lead_dry_hybrid")
-                pending_items.append((idx, phrase, cache_wav, orig_seg))
+                backends_used.add(backend_name)
+                tr = _ensure_phrase_trace(phrase, action)
+                tr["source_tag"] = src_tag
+                tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
+                    "pre_rvc_guide", reason="direct_path_no_guide", backend=backend_name
+                )
+                pending_items.append((idx, phrase, cache_wav, orig_seg, action, sha, backend_name, eff_params))
 
         if svs_render_items:
             if progress_cb:
-                progress_cb("svs_guide", 5.0, f"准备合成 {len(svs_render_items)} 句改词/改音高中文导唱...", "info")
+                progress_cb("svs_guide", 5.0, f"准备合成 {len(svs_render_items)} 句重唱导唱...", "info")
+
+            control_modes = {
+                idx: ("melody" if action == "resing_f0" else "score")
+                for idx, _, _, action, _, _ in svs_render_items
+            }
+            f0_ref = score.get("f0_reference") if isinstance(score.get("f0_reference"), dict) else None
 
             soulx_results: dict[int, tuple[np.ndarray, int]] | None = None
             if _has_soulx_backend(models_cache_dir):
@@ -818,30 +1235,51 @@ def run_svs_render_pipeline(
 
                 try:
                     soulx_results = run_soulx_batch_subprocess(
-                        [(idx, phrase) for idx, phrase, _ in svs_render_items],
+                        [(idx, phrase) for idx, phrase, _, _, _, _ in svs_render_items],
                         models_cache_dir=models_cache_dir,
                         device=device,
                         transpose_semitones=transpose_vocal,
                         target_sr=TARGET_SR,
                         progress_cb=progress_cb,
                         return_shifts=True,
+                        control_modes=control_modes,
+                        f0_reference=f0_ref,
                     )
                 except Exception as exc:
-                    if not _allow_test_fallback():
-                        raise RuntimeError(f"SoulX-Singer 歌声合成失败: {exc}") from exc
-                    soulx_results = None
-            elif not _allow_test_fallback():
-                raise FileNotFoundError(
-                    "未检测到 SoulX-Singer 外置代码或权重，请先运行 scripts/setup_soulx_singer.ps1 完成部署。"
-                )
+                    allow_svs_fallback = _allow_test_fallback() and not bool(payload.get("require_real_svs", False))
+                    if not allow_svs_fallback:
+                        if fallback_to_keep_direct and ref_audio is not None:
+                            for idx, phrase, cache_wav, action, sha, eff_params in svs_render_items:
+                                pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                                skipped_reasons[pid] = f"SoulX-Singer 合成失败，保留 A 版: {exc}"
+                            soulx_results = {}
+                        else:
+                            raise RuntimeError(f"SoulX-Singer 歌声合成失败: {exc}") from exc
+                    else:
+                        soulx_results = None
+            elif not (_allow_test_fallback() and not bool(payload.get("require_real_svs", False))):
+                err_msg = "未检测到 SoulX-Singer 外置代码或权重，请先运行 scripts/setup_soulx_singer.ps1 完成部署。"
+                if fallback_to_keep_direct and ref_audio is not None:
+                    for idx, phrase, _, _, _, _ in svs_render_items:
+                        pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                        skipped_reasons[pid] = err_msg
+                    soulx_results = {}
+                else:
+                    raise FileNotFoundError(err_msg)
 
             missing_items = [
                 (idx, phrase, cache_wav)
-                for idx, phrase, cache_wav in svs_render_items
+                for idx, phrase, cache_wav, _, _, _ in svs_render_items
                 if not (soulx_results and idx in soulx_results)
+                and str(phrase.get("id") or f"phr_{idx + 1:03d}") not in skipped_reasons
             ]
-            if missing_items and not _allow_test_fallback():
-                raise RuntimeError(f"SoulX-Singer 未能合成全部目标乐句（缺失 {len(missing_items)} 句）。")
+            if missing_items and not (_allow_test_fallback() and not bool(payload.get("require_real_svs", False))):
+                if not (fallback_to_keep_direct and ref_audio is not None):
+                    raise RuntimeError(f"SoulX-Singer 未能生成 {len(missing_items)} 句，请检查歌词、音素和音符。")
+                for idx, phrase, _ in missing_items:
+                    pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                    skipped_reasons[pid] = "缺少可用的重唱结果，请检查歌词、音素和音符，已保留 A。"
+                missing_items = []
 
             use_batch_win_tts = sys.platform == "win32" and bool(missing_items)
             with tempfile.TemporaryDirectory(prefix="vca_tts_batch_") as batch_td:
@@ -855,13 +1293,24 @@ def run_svs_render_pipeline(
                     ]
                     char_wavs = _batch_synthesize_mandarin_char_wavs(all_chars, Path(batch_td))
 
-                for k_item, (idx, phrase, cache_wav) in enumerate(svs_render_items):
+                for k_item, (idx, phrase, cache_wav, action, sha, eff_params) in enumerate(svs_render_items):
+                    pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                    if pid in skipped_reasons:
+                        continue
+                    t_guide0 = time.perf_counter()
                     guide_wav: np.ndarray | None = None
                     backend = ""
                     if soulx_results and idx in soulx_results:
                         guide_wav, oct_shift = soulx_results[idx]
                         phrase_octave_shifts[idx] = oct_shift
-                        backend = "soulx_singer"
+                        backend = "soulx_singer_melody" if action == "resing_f0" else "soulx_singer"
+                    elif action == "resing_f0" and f0_ref is not None:
+                        guide_wav, backend = _synthesize_phrase_f0_guide_vocal(
+                            phrase,
+                            f0_ref,
+                            sr=TARGET_SR,
+                            transpose_semitones=transpose_vocal,
+                        )
                     elif char_wavs:
                         notes = phrase.get("notes") or []
                         p_start = float(phrase.get("start") or 0.0)
@@ -888,9 +1337,47 @@ def run_svs_render_pipeline(
                             device=device,
                         )
 
+                    guide_elapsed_ms = round((time.perf_counter() - t_guide0) * 1000.0, 3)
+                    p_start = float(phrase.get("start") or 0.0)
+                    p_end = float(phrase.get("end") or (p_start + 1.0))
+                    slice_p = ""
+                    if diagnostics_trace:
+                        slice_p = save_local_trace_slice(
+                            guide_wav,
+                            TARGET_SR,
+                            trace_dir / f"{pid}_{sha}_pre_rvc_guide.wav",
+                        )
+                    tr = _ensure_phrase_trace(phrase, action)
+                    tr["checkpoints"]["pre_rvc_guide"] = build_audio_checkpoint(
+                        "pre_rvc_guide",
+                        samples=guide_wav,
+                        sample_rate=TARGET_SR,
+                        start_sec=p_start,
+                        end_sec=p_end,
+                        backend=backend,
+                        elapsed_ms=guide_elapsed_ms,
+                        is_phrase_clip=True,
+                        slice_path=slice_p,
+                    )
+
+                    # Q03: If the guide vocal already failed (silent/empty/corrupt/bad duration),
+                    # skip downstream RMVPE/ContentVec/FAISS/RVC compute immediately!
+                    if candidate_only or fallback_to_keep_direct:
+                        g_check = evaluate_guide_audio(
+                            guide_wav,
+                            TARGET_SR,
+                            expected_duration=max(0.1, p_end - p_start),
+                            start=p_start,
+                        )
+                        if not g_check["ok"]:
+                            skipped_reasons[pid] = str(g_check["message"])
+                            phrase_checks[pid] = g_check
+                            tr["candidate_check"] = g_check
+                            continue
+
                     backends_used.add(backend)
-                    pending_items.append((idx, phrase, cache_wav, guide_wav))
-                    if progress_cb and backend != "soulx_singer":
+                    pending_items.append((idx, phrase, cache_wav, guide_wav, action, sha, backend, eff_params))
+                    if progress_cb and not backend.startswith("soulx_singer"):
                         pct = 6.0 + 17.0 * ((k_item + 1) / len(svs_render_items))
                         progress_cb(
                             "svs_guide",
@@ -902,13 +1389,60 @@ def run_svs_render_pipeline(
         pending_items.sort(key=lambda item: item[0])
 
     if not clips_for_stitch and not pending_items:
+        if (candidate_only or fallback_to_keep_direct) and skipped_reasons:
+            return {
+                "output_vocal_path": "",
+                "is_partial_preview": True,
+                "candidate_only": candidate_only,
+                "candidate_manifest": candidate_manifest,
+                "skipped_reasons": skipped_reasons,
+                "phrase_traces": phrase_traces,
+                "phrase_checks": phrase_checks,
+                "score": score,
+                "rendered_phrases": 0,
+                "cache_hits": cache_hits,
+                "svs_backends": sorted(backends_used),
+                "rvc_applied": False,
+                "rvc_backends": [],
+                "rvc_device": "",
+                "rvc_precision": "",
+                "peak_vram_gb": 0.0,
+                "f0_backends": [],
+                "feature_backends": [],
+            }
         raise ValueError("未找到需要渲染的目标乐句。")
 
+    def _write_cache_wav_atomic(target: Path, data: np.ndarray) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp.wav")
+        try:
+            sf.write(str(tmp), data, TARGET_SR, subtype="PCM_16")
+            os.replace(str(tmp), str(target))
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+
     # Stage 2: Batch-run RVC v2 (48k) across all pending phrases loading each model ONCE (Red Line #1)
+    require_rvc = bool(payload.get("require_rvc", False))
+    has_rvc = bool(rvc_ckpt and Path(rvc_ckpt).is_file() and Path(rvc_ckpt).stat().st_size > 0)
+    if require_rvc and not has_rvc:
+        raise FileNotFoundError(
+            f"已要求强制经过 RVC 音色转换，但 RVC 权重文件不存在或为空: {rvc_ckpt or '<未指定>'}"
+        )
+
+    rvc_backends_used: set[str] = set()
+    f0_backends_used: set[str] = set()
+    feature_backends_used: set[str] = set()
+    rvc_applied = False
+    rvc_device = ""
+    rvc_precision = ""
+    peak_vram_gb = 0.0
+
     if pending_items:
-        has_rvc = bool(rvc_ckpt and Path(rvc_ckpt).is_file())
         if not has_rvc:
-            for idx, phrase, cache_wav, guide_wav in pending_items:
+            rvc_backends_used.add("bypass_no_rvc")
+            for idx, phrase, cache_wav, guide_wav, action, sha, backend_name, _ in pending_items:
+                t_b0 = time.perf_counter()
                 out_g = guide_wav
                 shift_semi = float(transpose_vocal) if idx in orig_phrase_indices else -float(phrase_octave_shifts.get(idx, 0))
                 if abs(shift_semi) > 1e-4:
@@ -916,9 +1450,33 @@ def run_svs_render_pipeline(
 
                     st_arr = np.stack([out_g, out_g], axis=0)
                     out_g = pitch_shift_audio(st_arr, TARGET_SR, shift_semi)[0][: len(guide_wav)]
-                sf.write(str(cache_wav), out_g, TARGET_SR, subtype="PCM_16")
-                phrase["rendered_wav"] = str(cache_wav)
-                phrase["dirty"] = False
+                _write_cache_wav_atomic(cache_wav, out_g)
+                b_elapsed_ms = round((time.perf_counter() - t_b0) * 1000.0, 3)
+                pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                if not candidate_only:
+                    phrase["rendered_wav"] = str(cache_wav)
+                    phrase["dirty"] = False
+                candidate_manifest[pid] = {
+                    "phrase_id": pid,
+                    "action": action,
+                    "cache_key": sha,
+                    "wav_path": str(cache_wav),
+                    "backend": backend_name,
+                    "rvc_backend": "bypass_no_rvc",
+                    "source_tag": str(phrase.get("source_tag") or ("lead_raw" if phrase.get("reference_vocal_override") else "lead_dry")),
+                    "start": float(phrase["start"]),
+                    "end": float(phrase["end"]),
+                }
+                tr = _ensure_phrase_trace(phrase, action)
+                tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
+                    "candidate_b",
+                    wav_path=cache_wav,
+                    start_sec=float(phrase["start"]),
+                    end_sec=float(phrase["end"]),
+                    backend="bypass_no_rvc",
+                    elapsed_ms=b_elapsed_ms,
+                    is_phrase_clip=True,
+                )
                 rendered_count += 1
                 clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
         else:
@@ -928,23 +1486,31 @@ def run_svs_render_pipeline(
             from worker.pipelines.rvc_core.infer import (
                 _apply_protect_blend,
                 _synthesize_with_rvc_v2_net,
+                align_resampled_phrase_length,
+                describe_rvc_backend,
                 match_rms_envelope,
             )
 
             guide_audios = [it[3] for it in pending_items]
             if progress_cb:
                 progress_cb("svs_rvc_f0", 25.0, f"批量 RMVPE 提取 {len(guide_audios)} 句音高（单次加载 GPU）...", "info")
-            f0_list, _ = extract_f0_rmvpe_batch(
+            f0_list, f0_backend_name = extract_f0_rmvpe_batch(
                 guide_audios, TARGET_SR, models_cache_dir=models_cache_dir, device=device, filter_radius=3
             )
-            # Apply per-phrase pitch adjustment:
+            if f0_backend_name:
+                f0_backends_used.add(str(f0_backend_name))
+            # Apply per-phrase pitch adjustment via single-transposition plan:
             # - Original lead_dry slices need `transpose_vocal` semitones applied in RVC.
             # - SoulX slices already sang at target key (restore octave_shift if any).
-            for (idx, _, _, _), f0 in zip(pending_items, f0_list):
-                if idx in orig_phrase_indices:
-                    shift_semi = float(transpose_vocal)
-                else:
-                    shift_semi = -float(phrase_octave_shifts.get(idx, 0))
+            transpose_plans: dict[int, dict[str, Any]] = {}
+            for (idx, *_), f0 in zip(pending_items, f0_list):
+                plan = compute_net_transpose_plan(
+                    is_direct_path=(idx in orig_phrase_indices),
+                    transpose_vocal=float(transpose_vocal),
+                    octave_shift=float(phrase_octave_shifts.get(idx, 0)),
+                )
+                transpose_plans[idx] = plan
+                shift_semi = float(plan["rvc_shift_semitones"])
                 if abs(shift_semi) > 1e-4:
                     voiced = f0 > 0
                     if np.any(voiced):
@@ -952,22 +1518,33 @@ def run_svs_render_pipeline(
 
             if progress_cb:
                 progress_cb("svs_rvc_feat", 45.0, f"批量 ContentVec 提取 {len(guide_audios)} 句 768 维特征（单次加载 GPU）...", "info")
-            orig_feats_list, _ = extract_768_features_batch(
+            orig_feats_list, feat_backend_name = extract_768_features_batch(
                 guide_audios, TARGET_SR, models_cache_dir=models_cache_dir, device=device
             )
+            if feat_backend_name:
+                feature_backends_used.add(str(feat_backend_name))
 
-            blended_feats_list = orig_feats_list
+            blended_feats_list = list(orig_feats_list)
             if rvc_index and Path(rvc_index).is_file():
                 if progress_cb:
                     progress_cb("svs_rvc_faiss", 60.0, f"单次加载 FAISS 索引并批量检索 {len(guide_audios)} 句...", "info")
-                blended_feats_list, _ = retrieve_batch_with_faiss_index(
-                    orig_feats_list,
-                    rvc_index,
-                    index_rate=rvc_params["index_rate"],
-                    k=8,
-                    expected_dim=FEATURE_DIM,
-                    log_fn=(lambda m: progress_cb("svs_rvc_faiss", 62.0, m, "info")) if progress_cb else None,
-                )
+                # Group by index_rate so rvc_retry overrides honor custom index_rate
+                rate_groups: dict[float, list[int]] = {}
+                for i_item, item in enumerate(pending_items):
+                    rate = round(float(item[7]["index_rate"]), 4)
+                    rate_groups.setdefault(rate, []).append(i_item)
+                for rate, idxs in rate_groups.items():
+                    sub_feats = [orig_feats_list[i] for i in idxs]
+                    sub_blended, _ = retrieve_batch_with_faiss_index(
+                        sub_feats,
+                        rvc_index,
+                        index_rate=rate,
+                        k=8,
+                        expected_dim=FEATURE_DIM,
+                        log_fn=(lambda m: progress_cb("svs_rvc_faiss", 62.0, m, "info")) if progress_cb else None,
+                    )
+                    for i_orig, b_feat in zip(idxs, sub_blended):
+                        blended_feats_list[i_orig] = b_feat
 
             if progress_cb:
                 progress_cb("svs_rvc_synth", 72.0, f"单次加载 RVC v2 声码器批量合成 {len(guide_audios)} 句...", "info")
@@ -975,52 +1552,114 @@ def run_svs_render_pipeline(
 
             dev = select_device(device)
             use_fp16 = str(dev).startswith("cuda")
+            rvc_meta = describe_rvc_backend(dev, use_fp16)
+            rvc_device = rvc_meta["device"]
+            rvc_precision = rvc_meta["precision"]
             ckpt = torch.load(rvc_ckpt, map_location="cpu", weights_only=False)
-            for i_item, ((_, phrase, cache_wav, guide_wav), f0, orig_f50, blend_f50) in enumerate(
+            for i_item, ((idx, phrase, cache_wav, guide_wav, action, sha, backend_name, eff_params), f0, orig_f50, blend_f50) in enumerate(
                 zip(pending_items, f0_list, orig_feats_list, blended_feats_list)
             ):
-                orig_f100 = np.repeat(orig_f50, 2, axis=0)
-                blend_f100 = np.repeat(blend_f50, 2, axis=0)
-                n_align = max(4, min(len(blend_f100), len(f0)))
-                if len(blend_f100) < n_align:
-                    blend_f100 = np.pad(blend_f100, ((0, n_align - len(blend_f100)), (0, 0)), mode="edge")
-                    orig_f100 = np.pad(orig_f100, ((0, n_align - len(orig_f100)), (0, 0)), mode="edge")
-                if len(f0) < n_align:
-                    f0 = np.pad(f0, (0, n_align - len(f0)), mode="edge")
-                feats_100 = _apply_protect_blend(orig_f100, blend_f100, f0, protect=rvc_params["protect"])
-                f0_100 = f0[: len(feats_100)]
+                t_rvc0 = time.perf_counter()
+                pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                try:
+                    orig_f100 = np.repeat(orig_f50, 2, axis=0)
+                    blend_f100 = np.repeat(blend_f50, 2, axis=0)
+                    n_align = max(4, min(len(blend_f100), len(f0)))
+                    if len(blend_f100) < n_align:
+                        blend_f100 = np.pad(blend_f100, ((0, n_align - len(blend_f100)), (0, 0)), mode="edge")
+                        orig_f100 = np.pad(orig_f100, ((0, n_align - len(orig_f100)), (0, 0)), mode="edge")
+                    if len(f0) < n_align:
+                        f0 = np.pad(f0, (0, n_align - len(f0)), mode="edge")
+                    feats_100 = _apply_protect_blend(orig_f100, blend_f100, f0, protect=eff_params["protect"])
+                    f0_100 = f0[: len(feats_100)]
 
-                if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
-                    synth, model_sr, _ = _synthesize_with_rvc_v2_net(
-                        ckpt, feats_100, f0_100, device=dev, use_fp16=use_fp16
+                    p_start_f = float(phrase.get("start") or 0.0)
+                    p_end_f = float(phrase.get("end") or (p_start_f + len(guide_wav) / float(TARGET_SR)))
+                    aligned_span: dict[str, Any] = {}
+                    if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
+                        synth, model_sr, phrase_peak_vram_gb = _synthesize_with_rvc_v2_net(
+                            ckpt, feats_100, f0_100, device=dev, use_fp16=use_fp16
+                        )
+                        peak_vram_gb = max(peak_vram_gb, float(phrase_peak_vram_gb or 0.0))
+                        rvc_applied = True
+                        rvc_b = rvc_meta["backend"]
+                        rvc_backends_used.add(rvc_b)
+                        synth, aligned_span = align_resampled_phrase_length(
+                            synth,
+                            src_sr=int(model_sr),
+                            target_sr=TARGET_SR,
+                            start_sec=p_start_f,
+                            end_sec=p_end_f,
+                        )
+                    elif _allow_test_fallback() and not require_rvc:
+                        synth = guide_wav
+                        rvc_b = "test_fallback_bypass"
+                        rvc_backends_used.add(rvc_b)
+                    else:
+                        raise ValueError(f"无效的 RVC v2 权重文件，无法执行声码器合成: {rvc_ckpt}")
+
+                    if len(synth) > len(guide_wav):
+                        synth = synth[: len(guide_wav)]
+                    elif len(synth) < len(guide_wav):
+                        synth = np.pad(synth, (0, len(guide_wav) - len(synth)))
+                    synth = match_rms_envelope(guide_wav, synth, TARGET_SR, rms_mix_rate=eff_params["rms_mix_rate"])
+                    peak = float(np.max(np.abs(synth)) + 1e-9)
+                    if peak > 0.98:
+                        synth = (synth / peak * 0.98).astype(np.float32)
+                    _write_cache_wav_atomic(cache_wav, synth)
+                    rvc_elapsed_ms = round((time.perf_counter() - t_rvc0) * 1000.0, 3)
+                    if not candidate_only:
+                        phrase["rendered_wav"] = str(cache_wav)
+                        phrase["dirty"] = False
+                    pitch_timeline = {
+                        **transpose_plans.get(idx, {}),
+                        "sample_rate": TARGET_SR,
+                        "hop_sec": 0.01,
+                        "start_sec": p_start_f,
+                        "end_sec": p_end_f,
+                        **aligned_span,
+                    }
+                    candidate_manifest[pid] = {
+                        "phrase_id": pid,
+                        "action": action,
+                        "cache_key": sha,
+                        "wav_path": str(cache_wav),
+                        "backend": backend_name,
+                        "rvc_backend": rvc_b,
+                        "rvc_device": rvc_device,
+                        "rvc_precision": rvc_precision,
+                        "peak_vram_gb": round(peak_vram_gb, 3),
+                        "source_tag": str(phrase.get("source_tag") or ("lead_raw" if phrase.get("reference_vocal_override") else "lead_dry")),
+                        "start": p_start_f,
+                        "end": p_end_f,
+                        "pitch_timeline": pitch_timeline,
+                    }
+                    tr = _ensure_phrase_trace(phrase, action)
+                    tr["pitch_timeline"] = pitch_timeline
+                    tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
+                        "candidate_b",
+                        wav_path=cache_wav,
+                        start_sec=p_start_f,
+                        end_sec=p_end_f,
+                        backend=rvc_b,
+                        elapsed_ms=rvc_elapsed_ms,
+                        is_phrase_clip=True,
                     )
-                    if model_sr != TARGET_SR:
-                        gcd = int(np.gcd(model_sr, TARGET_SR))
-                        synth = signal.resample_poly(synth, TARGET_SR // gcd, model_sr // gcd).astype(np.float32)
-                elif _allow_test_fallback():
-                    synth = guide_wav
-                else:
-                    raise ValueError(f"无效的 RVC v2 权重文件，无法执行声码器合成: {rvc_ckpt}")
-
-                if len(synth) > len(guide_wav):
-                    synth = synth[: len(guide_wav)]
-                elif len(synth) < len(guide_wav):
-                    synth = np.pad(synth, (0, len(guide_wav) - len(synth)))
-                synth = match_rms_envelope(guide_wav, synth, TARGET_SR, rms_mix_rate=rvc_params["rms_mix_rate"])
-                peak = float(np.max(np.abs(synth)) + 1e-9)
-                if peak > 0.98:
-                    synth = (synth / peak * 0.98).astype(np.float32)
-                sf.write(str(cache_wav), synth, TARGET_SR, subtype="PCM_16")
-                phrase["rendered_wav"] = str(cache_wav)
-                phrase["dirty"] = False
-                rendered_count += 1
-                clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
+                    rendered_count += 1
+                    clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
+                except Exception as exc:
+                    if not fallback_to_keep_direct:
+                        raise
+                    skipped_reasons[pid] = f"RVC 单句合成失败（已隔离并保留直出 A）: {exc}"
                 if progress_cb:
                     pct = 72.0 + 18.0 * ((i_item + 1) / len(pending_items))
                     progress_cb("svs_render_phrase", pct, f"合成乐句 {phrase.get('id')} ({i_item + 1}/{len(pending_items)})...", "info")
+    elif clips_for_stitch:
+        rvc_applied = has_rvc
+        rvc_backends_used.add("rvc_v2_cached" if has_rvc else "bypass_no_rvc")
 
     all_phrases_ready = len(phrases) > 0 and len(clips_for_stitch) == len(phrases)
-    is_partial_preview = (target_ids is not None) and (not all_phrases_ready)
+    is_partial_preview = candidate_only or ((target_ids is not None) and (not all_phrases_ready))
 
     stitched_str = ""
     if not is_partial_preview:
@@ -1029,7 +1668,7 @@ def run_svs_render_pipeline(
         stitched = stitch_phrases_on_timeline(clips_for_stitch, output_vocal_path, sr=TARGET_SR)
         stitched_str = str(stitched)
     elif progress_cb:
-        progress_cb("svs_stitch", 92.0, f"单句试听完成：已更新 {rendered_count} 句缓存（保留原整曲主唱轨）...", "info")
+        progress_cb("svs_stitch", 92.0, f"候选/单句试听完成：已更新 {rendered_count} 句缓存（完整直出 A 保持只读）...", "info")
 
     if progress_cb:
         progress_cb("svs_done", 100.0, f"句级渲染完成：重渲染 {rendered_count} 句，缓存命中 {cache_hits} 句", "info")
@@ -1037,8 +1676,20 @@ def run_svs_render_pipeline(
     return {
         "output_vocal_path": stitched_str,
         "is_partial_preview": is_partial_preview,
+        "candidate_only": candidate_only,
+        "candidate_manifest": candidate_manifest,
+        "skipped_reasons": skipped_reasons,
+        "phrase_traces": phrase_traces,
+        "phrase_checks": phrase_checks,
         "score": score,
         "rendered_phrases": rendered_count,
         "cache_hits": cache_hits,
         "svs_backends": sorted(backends_used),
+        "rvc_applied": rvc_applied,
+        "rvc_backends": sorted(rvc_backends_used),
+        "rvc_device": rvc_device,
+        "rvc_precision": rvc_precision,
+        "peak_vram_gb": round(peak_vram_gb, 3),
+        "f0_backends": sorted(f0_backends_used),
+        "feature_backends": sorted(feature_backends_used),
     }

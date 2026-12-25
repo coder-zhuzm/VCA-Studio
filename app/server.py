@@ -228,6 +228,9 @@ class ReflowPhraseRequest(BaseModel):
 class RenderPhrasesRequest(BaseModel):
     model_id: str | None = None
     phrase_ids: list[str] | None = None
+    phrase_actions: dict[str, str] | None = None
+    force_resing: bool = False
+    candidate_only: bool = False
     index_rate: float = 0.70
     protect: float = 0.33
     rms_mix_rate: float = 0.80
@@ -256,6 +259,7 @@ class DirectRvcRequest(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     yaohud_api_key: str | None = None
+    offline_mode: bool | None = None
 
 
 class TranscribeRequest(BaseModel):
@@ -266,7 +270,13 @@ class TranscribeRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # FastAPI App Factory
 # ---------------------------------------------------------------------------
-def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> FastAPI:
+def create_app(
+    db_path: Path | None = None,
+    data_dir: Path | None = None,
+    *,
+    v3_stage_runner: Any = None,
+    v3_auto_recover: bool = True,
+) -> FastAPI:
     dirs = config.ensure_data_dirs(data_dir)
     resolved_db = Path(db_path) if db_path else (dirs["data"] / "vca_v2.sqlite3")
     repo = SQLiteRepo(resolved_db)
@@ -358,9 +368,21 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         if node is None:
             raise HTTPException(status_code=404, detail=f"Compute node not found: {node_id}")
 
+        from app.services.offline_manifest import is_offline_mode
+
+        offline_enabled = is_offline_mode(repo.get_settings())
+        if offline_enabled and str(node.get("node_type") or "") != "local":
+            raise HTTPException(
+                status_code=503,
+                detail=f"离线模式已启用，已禁止远程云算力节点调度（节点 {node.get('name')} 类型为 {node.get('node_type')}，仅允许本地节点）。",
+            )
+        effective_payload = dict(payload)
+        if offline_enabled:
+            effective_payload["offline_mode"] = True
+
         job = repo.create_job(
             job_type=job_type,
-            payload=payload,
+            payload=effective_payload,
             node_id=node["id"],
             project_id=project_id,
             dataset_id=dataset_id,
@@ -402,7 +424,7 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
                 spec = {
                     "job_id": job_id,
                     "job_type": job_type,
-                    "payload": payload,
+                    "payload": effective_payload,
                     "work_dir": str(work_dir),
                     "models_cache_dir": str(dirs["models_cache"]),
                     "device": str(node.get("config", {}).get("device") or "auto"),
@@ -492,6 +514,8 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
 
     @app.get("/api/settings")
     def api_get_settings() -> dict[str, Any]:
+        from app.services.offline_manifest import is_offline_mode
+
         raw = repo.get_settings()
         key = str(raw.get("yaohud_api_key") or "")
         preview = f"{key[:4]}***{key[-3:]}" if len(key) >= 8 else ("已配置" if key else "")
@@ -500,6 +524,7 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             "settings": {
                 "has_yaohud_key": bool(key),
                 "yaohud_key_preview": preview,
+                "offline_mode": is_offline_mode(raw),
             },
         }
 
@@ -507,6 +532,8 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
     def api_update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         if req.yaohud_api_key is not None:
             repo.set_setting("yaohud_api_key", req.yaohud_api_key.strip())
+        if req.offline_mode is not None:
+            repo.set_setting("offline_mode", bool(req.offline_mode))
         return api_get_settings()
 
     @app.get("/api/lyrics/search")
@@ -515,6 +542,13 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         source: str = Query("auto"),
         api_key: str = Query(""),
     ) -> dict[str, Any]:
+        from app.services.offline_manifest import is_offline_mode
+
+        if is_offline_mode(repo.get_settings()):
+            raise HTTPException(
+                status_code=503,
+                detail="离线模式已启用，已禁止在线搜词。请直接粘贴本地歌词或 LRC 文本。",
+            )
         from app.services.lyric_lookup import search_songs
 
         key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
@@ -532,6 +566,13 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         source: str = Query("qq"),
         api_key: str = Query(""),
     ) -> dict[str, Any]:
+        from app.services.offline_manifest import is_offline_mode
+
+        if is_offline_mode(repo.get_settings()):
+            raise HTTPException(
+                status_code=503,
+                detail="离线模式已启用，已禁止在线拉取歌词。请直接粘贴本地歌词或 LRC 文本。",
+            )
         from app.services.lyric_lookup import fetch_lrc
 
         key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
@@ -1142,10 +1183,14 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         payload = {
             "score": proj.get("score") or {},
             "phrase_ids": req.phrase_ids,
+            "phrase_actions": req.phrase_actions or {},
+            "force_resing": bool(req.force_resing),
+            "candidate_only": bool(req.candidate_only),
             "cache_dir": str(cache_dir),
             "output_vocal_path": str(output_vocal),
             "reference_vocal_path": stems.get("ace_guide_vocal") or stems.get("lead_dry") or "",
             "model_id": (model or {}).get("id") or "",
+            "model_version": (model or {}).get("updated_at") or "",
             "rvc_checkpoint_path": (model or {}).get("checkpoint_path") or "",
             "rvc_index_path": (model or {}).get("index_path") or "",
             "index_rate": req.index_rate,
@@ -1157,11 +1202,11 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
             cur_proj = repo.get_project(project_id) or proj
             new_stems = dict(cur_proj.get("stems") or {})
             updated_score = output.get("score") or cur_proj.get("score") or {}
-            is_partial = bool(output.get("is_partial_preview"))
+            is_partial = bool(output.get("is_partial_preview")) or bool(output.get("candidate_only")) or bool(req.candidate_only)
             if output.get("output_vocal_path") and not is_partial:
                 new_stems["rendered_lead_vocal"] = output["output_vocal_path"]
                 repo.update_project(project_id, stems=new_stems, score=updated_score, status="rendered")
-            else:
+            elif not req.candidate_only:
                 repo.update_project(project_id, score=updated_score)
 
         job = _run_job_async(
@@ -1399,6 +1444,18 @@ def create_app(db_path: Path | None = None, data_dir: Path | None = None) -> Fas
         if not p:
             raise HTTPException(status_code=404, detail=f"Audio track '{kind}' not available")
         return build_range_response(Path(p).expanduser().resolve(), request.headers.get("range"))
+
+    # Register V3 cover queue, review, presets & offline endpoints
+    from app.v3_routes import register_v3_routes
+
+    register_v3_routes(
+        app,
+        repo=repo,
+        dirs=dirs,
+        build_range_response=build_range_response,
+        stage_runner=v3_stage_runner,
+        auto_recover=v3_auto_recover,
+    )
 
     # Serve built React frontend if present
     if config.DIST_DIR.is_dir():

@@ -1,6 +1,7 @@
-# VCA-Studio V2 最终定稿架构、现状台账与演进规划
+# VCA-Studio V2 最终定稿架构、现状台账与演进规划（历史归档）
 
-> **文档性质**：全仓唯一权威的架构规格、现状评估与施工路线图（**Single Source of Truth**），已合并并替代原 `VCA_V2_IMPLEMENTATION_PLAN.md`、`VCA_V2_STATUS_AND_ROADMAP.md` 及阶段评估文档。  
+> **V3 演进提示**：VCA-Studio 已演进至 **V3（一键入队翻唱、可解释乐句诊断、SoulX F0 局部自动精修、A/B 精修台与三层离线闭环）**，同时 100% 保留并兼容本文档描述的全部 V2 改词工作台、48kHz 训练中心与数据库记录。最新 V3 架构与接口规格请参阅 **[VCA_V3_ARCHITECTURE.md](./VCA_V3_ARCHITECTURE.md)** 与 **[README.md](../README.md)**。  
+> **文档性质**：V2 阶段历史架构规格与施工记录（归档参考）。  
 > **最后更新时间**：2026-11-30（Phase 1 ~ Phase 3 本地闭环已全部落地并通过 35 项自动化测试）  
 > **硬件基准**：Windows 台式机（`NVIDIA GeForce RTX 2060 SUPER, 8GB VRAM`）本地闭环优先；macOS 作为日常代码开发辅助机。
 
