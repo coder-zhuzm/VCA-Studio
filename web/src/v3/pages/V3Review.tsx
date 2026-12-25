@@ -107,18 +107,23 @@ export function V3Review() {
     if (scorePhrases.length > 0) {
       return scorePhrases.map((p, idx) => {
         const d = diagsById.get(p.id)
+        const raw = String(p.new_lyrics || p.orig_lyrics || d?.lyrics || '').trim()
+        const unconfirmed = p.lyrics_source === 'missing' ||
+          (/^啦+$/.test(raw) && !['confirmed', 'provided'].includes(p.lyrics_source ?? ''))
+        const candidate = cover.artifacts?.candidate_manifest?.[p.id]
+        const blocked = unconfirmed && candidate?.action.startsWith('resing_')
         return {
           phrase_id: p.id,
           index: idx,
           start: Number(p.start || 0),
           end: Number(p.end || 0),
-          lyrics: String(p.new_lyrics || p.orig_lyrics || d?.lyrics || ''),
+          lyrics: unconfirmed ? '' : raw,
           issue_type: d?.issue_type || 'clean',
           reason: d?.reason || '发音与音高稳定',
           severity: d?.severity || 'low',
           suggested_action: d?.suggested_action || 'keep_direct',
           flagged: Boolean(d?.flagged),
-          candidate_ready: Boolean(cover.artifacts?.candidate_manifest?.[p.id]?.wav_path),
+          candidate_ready: Boolean(candidate?.wav_path && !blocked),
           notes: p.notes || [],
         }
       })
@@ -178,6 +183,15 @@ export function V3Review() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cover?.id, cover?.playable_a, peaks.length])
 
+  const fallbackToA = useCallback((b: HTMLAudioElement) => {
+    if (audioBRef.current !== b) return
+    if (audioARef.current) audioARef.current.muted = false
+    b.muted = true
+    b.pause()
+    setActiveSide('A')
+    setNotice('候选 B 无法播放，已切回 A。请检查歌词后重新生成。')
+  }, [])
+
   const syncAudioBPosition = useCallback(
     (timelineSec: number) => {
       const a = audioARef.current
@@ -187,17 +201,28 @@ export function V3Review() {
       const inPhrase =
         selectedPhrase != null &&
         timelineSec >= selectedPhrase.start &&
-        timelineSec <= selectedPhrase.end
+        timelineSec < selectedPhrase.end
 
       if (activeSide === 'B' && hasCand && b && inPhrase) {
         const localT = Math.max(0, timelineSec - selectedPhrase.start)
-        if (Math.abs(b.currentTime - localT) > 0.08) {
-          b.currentTime = localT
+        if (b.error) {
+          fallbackToA(b)
+          return
         }
-        a.muted = true
-        b.muted = false
-        if (!a.paused && b.paused) {
-          void b.play().catch(() => {})
+        if (b.readyState < 1 || localT >= b.duration) {
+          a.muted = false
+          b.muted = true
+          return
+        }
+        if (!b.seeking && Math.abs(b.currentTime - localT) > 0.08) b.currentTime = localT
+        // Keep A audible until B has buffered data and is actually playing.
+        const ready = !a.paused && !b.paused && !b.seeking && !b.ended && b.readyState >= 3
+        a.muted = ready
+        b.muted = !ready
+        if (!a.paused && b.paused && !b.seeking && b.readyState >= 3) {
+          void b.play().catch((err) => {
+            if (err?.name !== 'AbortError') fallbackToA(b)
+          })
         }
       } else {
         a.muted = false
@@ -207,7 +232,7 @@ export function V3Review() {
         }
       }
     },
-    [activeSide, selectedPhrase],
+    [activeSide, selectedPhrase, fallbackToA],
   )
 
   // Live A/B seamless switching WITHOUT resetting playhead or triggering inference!
@@ -330,12 +355,14 @@ export function V3Review() {
     }
   }, [cover, upsertCover])
 
+  const needsLyrics = manualAction.startsWith('resing_')
   const handleForceResing = async () => {
     if (!cover || !selectedPhrase || resinging) return
     setResinging(true)
     setNotice(null)
     try {
-      const changedLyrics = manualLyrics.trim() !== selectedPhrase.lyrics.trim() ? manualLyrics.trim() : undefined
+      const changedLyrics = needsLyrics && manualLyrics.trim() !== selectedPhrase.lyrics.trim()
+        ? manualLyrics.trim() : undefined
       const res = await v3Api.resingPhrase(cover.id, {
         phrase_id: selectedPhrase.phrase_id,
         action: manualAction,
@@ -348,6 +375,7 @@ export function V3Review() {
       setManualOpen(false)
       setNotice(`已为该句生成新候选 B（${ACTION_BADGE[manualAction] || manualAction}），原直出 A 保持只读`)
     } catch (err) {
+      setActiveSide('A')
       setNotice(`单句重做失败：${String(err)}`)
     } finally {
       setResinging(false)
@@ -450,9 +478,12 @@ export function V3Review() {
       )}
       {cover && selectedPhrase?.candidate_ready && (
         <audio
-          key={`${cover.id}_${selectedPhrase.phrase_id}_${candMeta?.cache_key || ''}`}
+          key={`${cover.id}_${selectedPhrase.phrase_id}_${candMeta?.take_id || candMeta?.cache_key || ''}`}
           ref={audioBRef}
-          src={v3Api.audioUrl(cover.id, 'candidate', selectedPhrase.phrase_id)}
+          src={`${v3Api.audioUrl(cover.id, 'candidate', selectedPhrase.phrase_id)}&take=${encodeURIComponent(candMeta?.take_id || candMeta?.cache_key || '')}`}
+          onError={e => fallbackToA(e.currentTarget)}
+          onWaiting={() => { if (audioARef.current) audioARef.current.muted = false }}
+          onEnded={() => { if (audioARef.current) audioARef.current.muted = false }}
           preload="auto"
           className="hidden"
         />
@@ -710,6 +741,14 @@ export function V3Review() {
                 {/* Diagnostic Reason Banner */}
                 <div className="mb-3 text-xs text-[#8b94ab]">{selectedPhrase.reason}</div>
 
+                {(!selectedPhrase.lyrics || cover?.artifacts?.refine_skipped_reasons?.[selectedPhrase.phrase_id]) && (
+                  <div className="mb-3 text-xs leading-5 text-[#fbbf24]">
+                    {!selectedPhrase.lyrics
+                      ? '未识别到可信歌词。请在手动调整中填入本句歌词，或选择「仅重跑 RVC」。'
+                      : cover?.artifacts?.refine_skipped_reasons?.[selectedPhrase.phrase_id]}
+                  </div>
+                )}
+
                 {/* Canvas F0 + Per-Character Lyric Strip */}
                 <F0PhraseCanvas
                   startSec={selectedPhrase.start}
@@ -780,14 +819,15 @@ export function V3Review() {
                     </div>
                     <input
                       type="text"
+                      disabled={!needsLyrics}
                       value={manualLyrics}
                       onChange={(e) => setManualLyrics(e.target.value)}
-                      placeholder="保持原词或微调唱词（输入时自动禁用全局快捷键）"
+                      placeholder={needsLyrics ? "请输入本句完整歌词" : "此模式沿用原人声，不改词"}
                       className="w-full rounded-lg border border-[#252c3f] bg-[#161a24] px-3 py-2 text-xs text-white outline-none focus:border-[#6370f8]"
                     />
                     <div className="flex justify-end gap-2">
                       <V3GhostButton onClick={() => setManualOpen(false)}>收起</V3GhostButton>
-                      <V3PrimaryButton disabled={resinging} onClick={() => void handleForceResing()}>
+                      <V3PrimaryButton disabled={resinging || (needsLyrics && !manualLyrics.trim())} onClick={() => void handleForceResing()}>
                         <RefreshCw className={cn('h-3.5 w-3.5', resinging && 'animate-spin')} />
                         <span>{resinging ? '正在生成候选 B...' : '生成候选 B'}</span>
                       </V3PrimaryButton>

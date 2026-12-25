@@ -1146,7 +1146,12 @@ def run_svs_render_pipeline(
                 and str(phrase.get("id") or f"phr_{idx + 1:03d}") not in skipped_reasons
             ]
             if missing_items and not (_allow_test_fallback() and not bool(payload.get("require_real_svs", False))):
-                raise RuntimeError(f"SoulX-Singer 未能合成全部目标乐句（缺失 {len(missing_items)} 句）。")
+                if not (fallback_to_keep_direct and ref_audio is not None):
+                    raise RuntimeError(f"SoulX-Singer 未能生成 {len(missing_items)} 句，请检查歌词、音素和音符。")
+                for idx, phrase, _ in missing_items:
+                    pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
+                    skipped_reasons[pid] = "缺少可用的重唱结果，请检查歌词、音素和音符，已保留 A。"
+                missing_items = []
 
             use_batch_win_tts = sys.platform == "win32" and bool(missing_items)
             with tempfile.TemporaryDirectory(prefix="vca_tts_batch_") as batch_td:

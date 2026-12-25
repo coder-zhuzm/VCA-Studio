@@ -403,6 +403,9 @@ def build_soulx_segment_meta(
         note_pinyins=lyric_pinyins,
         note_tones=lyric_tones,
     )
+    # Do not turn unpronounceable lyric tokens into audible gaps.
+    if any(ph in {"<SP>", "<UNK>"} for ph in lyric_phones):
+        return None
     lyric_idx = 0
 
     durations: list[float] = []

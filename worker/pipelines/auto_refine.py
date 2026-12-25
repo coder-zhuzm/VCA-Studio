@@ -11,36 +11,11 @@ import copy
 from pathlib import Path
 from typing import Any, Callable
 
-import numpy as np
-import soundfile as sf
+from vca_candidate import RESING, check_candidate as _check_candidate_quality, lyric_error, retry_params
 
 from worker.pipelines.svs_render import _has_soulx_backend, run_svs_render_pipeline
 
 ProgressCallback = Callable[[str, float, str, str], None]
-
-
-def _check_candidate_quality(wav_path: Path, expected_dur_sec: float) -> tuple[bool, str]:
-    """Explainable sanity gate on generated candidate B (prevents adopting silent/corrupt clips)."""
-    if not wav_path.is_file():
-        return False, "候选文件未生成"
-    try:
-        wav, sr = sf.read(str(wav_path), dtype="float32")
-    except Exception as exc:
-        return False, f"候选文件不可读: {exc}"
-    if wav.ndim > 1:
-        wav = np.mean(wav, axis=1)
-    if len(wav) == 0 or sr <= 0:
-        return False, "候选音频为空"
-    dur = len(wav) / float(sr)
-    if expected_dur_sec > 0.2 and abs(dur - expected_dur_sec) > max(0.35, expected_dur_sec * 0.30):
-        return False, f"候选时长偏离原句过大 ({dur:.2f}s vs {expected_dur_sec:.2f}s)"
-    rms = float(np.sqrt(np.mean(wav * wav) + 1e-12))
-    if rms < 1e-4:
-        return False, "候选音频近乎静音，放弃采用"
-    peak = float(np.max(np.abs(wav)))
-    if not np.isfinite(peak) or peak > 1.5:
-        return False, "候选音频存在数值异常/严重削波"
-    return True, ""
 
 
 def run_v3_local_refine_pipeline(
@@ -77,6 +52,7 @@ def run_v3_local_refine_pipeline(
 
     # Group flagged phrases by resolved action (1 candidate B max per phrase by default)
     action_groups: dict[str, list[dict[str, Any]]] = {}
+    skipped_reasons: dict[str, str] = {}
     for d in flagged_diags:
         pid = str(d.get("phrase_id") or "")
         phrase = phrases_by_id.get(pid)
@@ -84,19 +60,18 @@ def run_v3_local_refine_pipeline(
             continue
         # Respect explicit user_action over auto suggestion
         act = str(phrase.get("user_action") or d.get("suggested_action") or "keep_direct").strip().lower()
+        if act in RESING and (reason := lyric_error(phrase)):
+            skipped_reasons[pid] = reason
+            d["candidate_ready"] = False
+            continue
         if act == "keep_direct":
             continue
         if act == "rvc_retry":
             # Tune protect & index_rate specifically for post-RVC swallowing recovery
-            phrase["rvc_params_override"] = {
-                "protect": min(0.48, round(float(preset.get("protect", 0.33)) + 0.12, 3)),
-                "index_rate": max(0.35, round(float(preset.get("index_rate", 0.70)) - 0.15, 3)),
-                "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
-            }
+            phrase["rvc_params_override"] = retry_params(preset)
         action_groups.setdefault(act, []).append(d)
 
     candidate_manifest: dict[str, dict[str, Any]] = {}
-    skipped_reasons: dict[str, str] = {}
     soulx_needed = any(a in ("resing_f0", "resing_midi") for a in action_groups)
     soulx_missing_only = False
 
@@ -135,13 +110,15 @@ def run_v3_local_refine_pipeline(
             for d in items:
                 pid = str(d["phrase_id"])
                 cand = raw_manifest.get(pid)
-                if not cand:
+                if not cand or pid in skipped_reasons:
                     d["candidate_ready"] = False
                     if pid not in skipped_reasons:
                         skipped_reasons[pid] = "未能生成有效候选，保留直出 A"
                     continue
                 exp_dur = max(0.1, float(d.get("end", 0.0)) - float(d.get("start", 0.0)))
-                ok_q, q_reason = _check_candidate_quality(Path(cand["wav_path"]), exp_dur)
+                ok_q, q_reason = _check_candidate_quality(
+                    Path(cand["wav_path"]), exp_dur, direct_vocal_a_path, float(d.get("start", 0.0))
+                )
                 if ok_q:
                     candidate_manifest[pid] = cand
                     d["candidate_ready"] = True

@@ -64,7 +64,11 @@ def splice_candidates_onto_direct_a(
         if len(clip) > seg_len:
             clip = clip[:seg_len]
         elif len(clip) < seg_len:
-            clip = np.pad(clip, (0, seg_len - len(clip)))
+            # Preserve the tail of A instead of replacing it with zero padding.
+            seg_len = len(clip)
+            if not seg_len:
+                continue
+            s1 = s0 + seg_len
 
         # Build smooth raised-cosine mask strictly inside [s0, s1] so outside samples stay untouched
         f = min(fade_n, seg_len // 3)

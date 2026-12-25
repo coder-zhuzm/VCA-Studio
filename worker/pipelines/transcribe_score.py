@@ -202,7 +202,7 @@ def _run_chinese_asr(
                     progress_cb(
                         "transcribe_asr",
                         68.0,
-                        f"离线模式下本地 Whisper 权重缺失 ({cache_root})，已跳过联网下载（建议使用粘贴歌词或占位词）。",
+                        f"离线模式下本地 Whisper 权重缺失 ({cache_root})，已跳过联网下载（请粘贴歌词后再重唱）。",
                         "warning",
                     )
                 return ""
@@ -218,6 +218,9 @@ def _run_chinese_asr(
         if progress_cb:
             progress_cb("transcribe_asr", 66.0, f"加载 faster-whisper ({model_name}) 识别带时间轴歌词...", "info")
         with VRAMGuard("asr_faster_whisper") as guard:
+            # The offline bundle may be a flat CTranslate2 model, not a Hub cache.
+            if all((cache_root / f).is_file() for f in ("model.bin", "config.json")):
+                model_name = str(cache_root)
             model = WhisperModel(
                 model_name,
                 device=dev,
@@ -237,7 +240,7 @@ def _run_chinese_asr(
             return "\n".join(lines)
     except Exception as exc:
         if progress_cb:
-            progress_cb("transcribe_asr", 68.0, f"中文 ASR 自动识词失败（将使用占位词，建议手动粘贴原歌词）: {exc}", "warning")
+            progress_cb("transcribe_asr", 68.0, f"中文 ASR 自动识词失败（保留音符，请手动粘贴原歌词）: {exc}", "warning")
         return ""
 
 
@@ -454,12 +457,22 @@ def align_lyrics_to_notes(
     phrases: list[dict[str, Any]] = []
     for p_idx, (grp, chars) in enumerate(zip(groups, phrase_char_lists)):
         pid = f"phr_{p_idx + 1:03d}"
-        if not chars:
-            chars = ["啦"] * len(grp)
+        # Preserve the timing for manual correction, never synthesize placeholder syllables.
+        if len(chars) > len(grp):
+            grp = list(grp)
+            while len(grp) < len(chars):
+                i = max(range(len(grp)), key=lambda j: grp[j]["end"] - grp[j]["start"])
+                note = grp[i]
+                if note["end"] - note["start"] < 0.14:
+                    break
+                mid = round((note["start"] + note["end"]) / 2, 4)
+                grp[i:i+1] = [dict(note, end=mid), dict(note, start=mid)]
         pinyins = lazy_pinyin("".join(chars), style=Style.NORMAL, errors="default")
         formatted_notes: list[dict[str, Any]] = []
         for n_idx, note in enumerate(grp):
-            if n_idx < len(chars):
+            if not chars:
+                ch, py, ntype = "", "", "lyric"
+            elif n_idx < len(chars):
                 ch = chars[n_idx]
                 py = pinyins[n_idx] if n_idx < len(pinyins) else ch
                 ntype = "lyric"
@@ -486,7 +499,8 @@ def align_lyrics_to_notes(
                 "start": formatted_notes[0]["start"],
                 "end": formatted_notes[-1]["end"],
                 "orig_lyrics": text,
-                "new_lyrics": text,
+                "new_lyrics": "".join(chars),
+                "lyrics_source": "provided" if chars else "missing",
                 "lyric_modified": False,
                 "pitch_modified": False,
                 "dirty": False,
@@ -844,6 +858,7 @@ def run_transcribe_score_pipeline(
         notes = _segment_notes_from_f0(f0_hz, hop_sec=HOP_SEC)
         note_backend = "rmvpe_vibrato_segmenter"
 
+    supplied = bool(lyrics_text)
     if not lyrics_text:
         if progress_cb:
             progress_cb("transcribe_asr", 65.0, "未提供原歌词，尝试中文 ASR 识别原词...", "info")
@@ -877,6 +892,8 @@ def run_transcribe_score_pipeline(
         else:
             phrases = align_lyrics_to_notes(notes, lyrics_text)
             align_backend = "deterministic_syllable_align"
+    for phrase in phrases:
+        phrase["lyrics_source"] = ("provided" if supplied else "asr") if phrase.get("new_lyrics") else "missing"
     detected_key = detect_key_krumhansl(notes)
 
     score = {

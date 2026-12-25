@@ -18,6 +18,8 @@ from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Reques
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from vca_candidate import RESING, check_candidate, lyric_error, retry_params
+
 from app.db.repo import SQLiteRepo, utc_now
 from app.services.offline_manifest import inspect_offline_capabilities, is_offline_mode
 from app.services.separation_install import MODELS, SeparationInstaller
@@ -99,7 +101,7 @@ class V3UndoDecisionRequest(BaseModel):
 
 class V3ForceResingPhraseRequest(BaseModel):
     phrase_id: str
-    action: str = "resing_f0"  # "resing_f0" | "resing_midi" | "rvc_retry" | "clean_local"
+    action: Literal["resing_f0", "resing_midi", "rvc_retry", "clean_local"] = "resing_f0"
     new_lyrics: str | None = None
     expected_version: int | None = None
 
@@ -135,6 +137,22 @@ def _attach_cover_view_fields(repo: SQLiteRepo, cover: dict[str, Any], include_s
         proj = repo.get_project(cover["project_id"])
         out["score"] = (proj or {}).get("score") or {}
     return out
+
+
+def _require_candidate(cover: dict, cand: dict, phrase: dict | None = None) -> None:
+    """Never promote a missing, silent or truncated take, including legacy candidates."""
+    if not cand.get("wav_path"):
+        raise HTTPException(422, "本次未生成可用的候选 B，请保留直出 A。")
+    if phrase and phrase.get("notes") and cand.get("action") in RESING:
+        if reason := lyric_error(phrase):
+            raise HTTPException(422, reason)
+    timing = phrase if phrase and "start" in phrase and "end" in phrase else cand
+    start = float(timing.get("start") or 0)
+    duration = float(timing.get("end") or 0) - start
+    ok, reason = check_candidate(Path(cand["wav_path"]), duration,
+                                 (cover.get("artifacts") or {}).get("direct_vocal_a"), start)
+    if not ok:
+        raise HTTPException(422, f"{reason}，请保留直出 A 或重新生成。")
 
 
 def register_v3_routes(
@@ -333,6 +351,10 @@ def register_v3_routes(
 
         cand_manifest = (cov.get("artifacts") or {}).get("candidate_manifest") or {}
         cand_info = cand_manifest.get(req.phrase_id) or {}
+        if choice == "B":
+            project = repo.get_project(cov["project_id"]) or {}
+            phrases = (project.get("score") or {}).get("phrases") or []
+            _require_candidate(cov, cand_info, next((p for p in phrases if p.get("id") == req.phrase_id), None))
         phrases_map[req.phrase_id] = {
             "choice": choice,
             "action": req.action or cand_info.get("action") or ("keep_direct" if choice == "A" else "resing_f0"),
@@ -414,21 +436,36 @@ def register_v3_routes(
         if target_phrase is None:
             raise HTTPException(status_code=404, detail=f"未找到乐句: {req.phrase_id}")
 
-        if req.new_lyrics is not None and req.new_lyrics.strip():
+        if req.expected_version is not None and req.expected_version != cov["version"]:
+            raise HTTPException(409, "任务已更新，请刷新后重试。")
+        if req.new_lyrics is not None:
+            if req.action not in RESING or not req.new_lyrics.strip():
+                raise HTTPException(422, "改词时请选择 SoulX 并填写完整歌词。")
             from app.services.score_reflow import reflow_score_phrase
 
             score, _ = reflow_score_phrase(score, req.phrase_id, req.new_lyrics.strip())
             target_phrase = next(p for p in score["phrases"] if str(p.get("id")) == req.phrase_id)
 
+            target_phrase["lyrics_source"] = "confirmed"
+
+        if req.action in RESING:
+            if reason := lyric_error(target_phrase):
+                raise HTTPException(422, reason)
         target_phrase["user_action"] = req.action
         target_phrase["dirty"] = True
 
         artifacts = copy.deepcopy(cov.get("artifacts") or {})
         proj_dir = Path(proj["project_dir"])
-        cand_dir = proj_dir / "v3" / "candidates"
+        # A forced retry can share its cache key with a previously approved take.
+        # Isolate each attempt so even a failed write can never replace that take.
+        attempt = uuid.uuid4().hex
+        cand_dir = proj_dir / "v3" / "candidates" / attempt
         cand_dir.mkdir(parents=True, exist_ok=True)
         model = repo.get_model(cov["model_id"]) if cov.get("model_id") else None
         preset = {**DEFAULT_V3_PRESET, **(cov.get("preset") or {})}
+
+        if req.action == "rvc_retry":
+            preset.update(retry_params(preset))
 
         try:
             res = orchestrator._dispatch_worker_stage(
@@ -438,6 +475,8 @@ def register_v3_routes(
                     "phrase_ids": [req.phrase_id],
                     "phrase_actions": {req.phrase_id: req.action},
                     "candidate_only": True,
+                    "require_real_svs": True,
+                    "require_rvc": True,
                     "cache_dir": str(cand_dir),
                     "output_vocal_path": str(artifacts.get("direct_vocal_a") or (proj_dir / "v3" / "direct_vocal_a.wav")),
                     "reference_vocal_path": str(artifacts.get("lead_dry") or cov["source_audio_path"]),
@@ -457,10 +496,15 @@ def register_v3_routes(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"单句重做失败（原直出 A 未受影响）: {exc}") from exc
 
+        candidate = (res.get("candidate_manifest") or {}).get(req.phrase_id)
+        skipped = (res.get("skipped_reasons") or {}).get(req.phrase_id)
+        if skipped or not candidate or candidate.get("action") != req.action:
+            raise HTTPException(422, skipped or "本次未生成指定候选，已保留直出 A。")
+        _require_candidate(cov, candidate, target_phrase)
         manifest = dict(artifacts.get("candidate_manifest") or {})
-        manifest.update(res.get("candidate_manifest") or {})
+        manifest[req.phrase_id] = {**candidate, "take_id": attempt}
         artifacts["candidate_manifest"] = manifest
-        repo.update_project(cov["project_id"], score=score)
+        (artifacts.get("refine_skipped_reasons") or {}).pop(req.phrase_id, None)
 
         # Ensure diagnostics contains an entry for this phrase so Review UI shows it immediately
         diagnostics = copy.deepcopy(cov.get("diagnostics") or [])
@@ -481,6 +525,7 @@ def register_v3_routes(
                 }
             )
         else:
+            existing_diag["lyrics"] = target_phrase.get("new_lyrics") or target_phrase.get("orig_lyrics") or ""
             existing_diag["flagged"] = True
             existing_diag["suggested_action"] = req.action
             existing_diag["candidate_ready"] = req.phrase_id in manifest
@@ -497,6 +542,7 @@ def register_v3_routes(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         assert updated is not None
+        repo.update_project(cov["project_id"], score=score)
         return {
             "ok": True,
             "candidate": manifest.get(req.phrase_id),
@@ -555,11 +601,13 @@ def register_v3_routes(
         decisions_map = (cov.get("decisions") or {}).get("phrases") or {}
         cand_manifest = artifacts.get("candidate_manifest") or {}
         replacements: list[dict[str, Any]] = []
+        score_by_id = {p["id"]: p for p in ((proj or {}).get("score") or {}).get("phrases", [])}
         for pid, dec in decisions_map.items():
             if dec.get("choice") == "B":
                 c_wav = dec.get("candidate_wav") or (cand_manifest.get(pid) or {}).get("wav_path")
                 c_meta = cand_manifest.get(pid) or {}
-                if c_wav and Path(c_wav).is_file():
+                _require_candidate(cov, {**c_meta, "wav_path": c_wav}, score_by_id.get(pid))
+                if c_wav:
                     replacements.append(
                         {
                             "phrase_id": pid,
@@ -633,6 +681,9 @@ def register_v3_routes(
             p = artifacts.get("backing_harmonies") or ""
         elif slot == "candidate":
             cand = (artifacts.get("candidate_manifest") or {}).get(phrase_id) or {}
+            project = repo.get_project(cov["project_id"]) or {}
+            phrases = (project.get("score") or {}).get("phrases") or []
+            _require_candidate(cov, cand, next((ph for ph in phrases if ph.get("id") == phrase_id), None))
             p = cand.get("wav_path") or ""
         else:
             raise HTTPException(status_code=400, detail=f"未知音频槽位: {slot}")

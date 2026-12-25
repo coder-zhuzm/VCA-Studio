@@ -85,6 +85,7 @@ export interface V3CoverRecord {
         phrase_id: string
         action: string
         cache_key: string
+        take_id?: string
         wav_path: string
         backend: string
         start: number
@@ -92,6 +93,7 @@ export interface V3CoverRecord {
       }
     >
     refine_skipped_reason?: string
+    refine_skipped_reasons?: Record<string, string>
     [key: string]: unknown
   }
   diagnostics: V3DiagnosticItem[]
@@ -128,6 +130,7 @@ export interface V3CoverRecord {
       start: number
       end: number
       orig_lyrics?: string
+      lyrics_source?: string
       new_lyrics?: string
       notes?: Array<{
         id?: string
