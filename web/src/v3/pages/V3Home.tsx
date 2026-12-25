@@ -279,6 +279,13 @@ export function V3Home() {
         </V3GhostButton>
       )
     }
+    if (cov.status === 'ready_a' && cov.playable_a) {
+      return (
+        <V3GhostButton onClick={() => navigate(`/review/${cov.id}`)}>
+          试听 A
+        </V3GhostButton>
+      )
+    }
     if (cov.status === 'running' || cov.status === 'queued' || cov.status === 'ready_a') {
       return (
         <V3GhostButton onClick={() => navigate('/queue')}>

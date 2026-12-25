@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Edit3,
   History,
   Pause,
   Play,
@@ -12,15 +13,19 @@ import {
   Repeat,
   SlidersHorizontal,
   Undo2,
+  Volume2,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import WaveSurfer from 'wavesurfer.js'
-import { type V3CoverRecord, type V3DiagnosticItem, v3Api } from '../../api/v3'
+import { type V3CoverRecord, type V3DiagnosticItem, V3ApiError, v3Api } from '../../api/v3'
 import { F0PhraseCanvas } from '../components/F0PhraseCanvas'
 import { V3GhostButton, V3PrimaryButton, formatDuration } from '../components/ui'
 import { cn } from '../lib/cn'
 import { useV3Store } from '../store/useV3Store'
+
+type ReviewBucket = 'needs_lyrics' | 'pending_listen' | 'kept_a' | 'adopted'
+type BucketFilter = 'judgment' | ReviewBucket | 'all'
 
 const ISSUE_LABELS: Record<string, { label: string; color: string }> = {
   harmony_bleed: { label: '和声残留', color: 'text-[#8691ff]' },
@@ -28,8 +33,19 @@ const ISSUE_LABELS: Record<string, { label: string; color: string }> = {
   rvc_mumble: { label: '换声吞字', color: 'text-[#fbbf24]' },
   source_mumble: { label: '咬字模糊', color: 'text-[#fbbf24]' },
   inter_phrase_noise: { label: '句缘残响', color: 'text-[#94a3b8]' },
+  model_new_spike: { label: '模型尖刺', color: 'text-[#fb7185]' },
+  sustained_narrowband: { label: '窄带啸叫', color: 'text-[#fbbf24]' },
+  monitor_feedback: { label: '监听回授', color: 'text-[#fb7185]' },
+  dereverb_damaged: { label: '去混响损伤', color: 'text-[#fbbf24]' },
   manual_resing: { label: '手动重做', color: 'text-[#a5b4fc]' },
   clean: { label: '稳定', color: 'text-[#34d399]' },
+}
+
+const BUCKET_META: Record<ReviewBucket, { label: string; pillClass: string }> = {
+  needs_lyrics: { label: '待补词', pillClass: 'border-[#fbbf24]/40 bg-[#fbbf24]/15 text-[#fbbf24]' },
+  pending_listen: { label: '待试听', pillClass: 'border-[#8691ff]/40 bg-[#6370f8]/15 text-[#a5b4fc]' },
+  kept_a: { label: '保留 A', pillClass: 'border-[#334155] bg-[#1e2433] text-[#94a3b8]' },
+  adopted: { label: '已采用', pillClass: 'border-[#34d399]/40 bg-[#34d399]/15 text-[#34d399]' },
 }
 
 const ACTION_BADGE: Record<string, string> = {
@@ -53,12 +69,15 @@ export function V3Review() {
   const [peaks, setPeaks] = useState<number[]>([])
   const [durationSec, setDurationSec] = useState(0)
 
-  const [showAllPhrases, setShowAllPhrases] = useState(false)
+  // Q09: Default shows ONLY phrases needing user judgment (needs_lyrics + pending_listen)
+  const [bucketFilter, setBucketFilter] = useState<BucketFilter>('judgment')
   const [selectedPhraseId, setSelectedPhraseId] = useState<string>('')
   const [activeSide, setActiveSide] = useState<'A' | 'B'>('B')
   const [loopPhrase, setLoopPhrase] = useState(true)
+  const [monitorLoudnessMatch, setMonitorLoudnessMatch] = useState(true)
   const [playing, setPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
+  const [bPlaybackErrorKey, setBPlaybackErrorKey] = useState<string | null>(null)
 
   // Manual resing controls
   const [manualOpen, setManualOpen] = useState(false)
@@ -70,26 +89,37 @@ export function V3Review() {
   const [exporting, setExporting] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
-  // Dual synced audio elements + WaveSurfer timeline
+  // Dual synced audio elements + WaveSurfer timeline + lifecycle safety refs
   const waveContainerRef = useRef<HTMLDivElement | null>(null)
   const wsRef = useRef<WaveSurfer | null>(null)
   const audioARef = useRef<HTMLAudioElement | null>(null)
   const audioBRef = useRef<HTMLAudioElement | null>(null)
   const rafRef = useRef<number | null>(null)
+  const lyricInputRef = useRef<HTMLInputElement | null>(null)
+  const mountedRef = useRef(true)
+  const resingSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const fetchCover = useCallback(async (id: string) => {
     if (!id) return
     setLoading(true)
     try {
       const [covRes, pkRes] = await Promise.all([v3Api.getCover(id), v3Api.getPeaks(id, 'direct_a', 220)])
+      if (!mountedRef.current) return
       setCover(covRes.cover)
       upsertCover(covRes.cover)
       setPeaks(pkRes.peaks || [])
       setDurationSec(pkRes.duration_sec || 0)
     } catch (err) {
-      setNotice(`加载精修任务失败：${String(err)}`)
+      if (mountedRef.current) setNotice(`加载精修任务失败：${String(err)}`)
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }, [upsertCover])
 
@@ -97,56 +127,153 @@ export function V3Review() {
     if (resolvedId) void fetchCover(resolvedId)
   }, [resolvedId, fetchCover])
 
-  // Build unified list of phrases (flagged diagnostics + all score phrases)
+  // Build unified list of phrases with Q09 review buckets, rejection reasons, and monitor-only gain hints
   const allPhrases = useMemo(() => {
     if (!cover) return []
     const diagsById = new Map<string, V3DiagnosticItem>()
     for (const d of cover.diagnostics || []) {
       diagsById.set(d.phrase_id, d)
     }
+    const decisionsMap = cover.decisions?.phrases || {}
+    const metaMap = cover.phrase_review_meta || {}
+    const skippedMap = cover.artifacts?.refine_skipped_reasons || {}
+    const latestHistReject = new Map<string, string>()
+    for (const h of cover.artifacts?.auto_attempt_history || []) {
+      if (h?.phrase_id && !h.accepted && h.rejection_reason) {
+        latestHistReject.set(h.phrase_id, h.rejection_reason)
+      }
+    }
+
+    const computeFallbackBucket = (
+      pid: string,
+      flagged: boolean,
+      unconfirmed: boolean,
+      lyricsSource: string,
+      lyricsConfirmed: boolean | null,
+      suggestedAction: string,
+      candidateReady: boolean,
+    ): ReviewBucket => {
+      const dec = decisionsMap[pid]
+      if (dec?.choice === 'B') return 'adopted'
+      if (dec?.choice === 'A') return 'kept_a'
+      if (!flagged && !candidateReady) return 'kept_a'
+      if (
+        (unconfirmed && !candidateReady) ||
+        (lyricsSource === 'asr' && !lyricsConfirmed && suggestedAction.startsWith('resing_') && !candidateReady)
+      ) {
+        return 'needs_lyrics'
+      }
+      return 'pending_listen'
+    }
+
     const scorePhrases = cover.score?.phrases || []
     if (scorePhrases.length > 0) {
       return scorePhrases.map((p, idx) => {
         const d = diagsById.get(p.id)
+        const m = metaMap[p.id]
         const raw = String(p.new_lyrics || p.orig_lyrics || d?.lyrics || '').trim()
-        const unconfirmed = p.lyrics_source === 'missing' ||
-          (/^啦+$/.test(raw) && !['confirmed', 'provided'].includes(p.lyrics_source ?? ''))
+        const lyricsSource = p.lyrics_source || ''
+        const lyricsConfirmed = p.lyrics_confirmed ?? null
+        const unconfirmed =
+          lyricsSource === 'missing' ||
+          (!raw && (Boolean(d?.flagged) || lyricsSource !== '')) ||
+          (/^啦+$/.test(raw) && !['confirmed', 'provided'].includes(lyricsSource)) ||
+          (lyricsConfirmed === false && !['confirmed', 'provided'].includes(lyricsSource))
         const candidate = cover.artifacts?.candidate_manifest?.[p.id]
-        const blocked = unconfirmed && candidate?.action.startsWith('resing_')
+        const blocked = unconfirmed && Boolean(candidate?.action?.startsWith('resing_'))
+        const candidateReady = m ? m.candidate_playable : Boolean(candidate?.wav_path && !blocked)
+        const suggestedAction = d?.suggested_action || 'keep_direct'
+        const flagged = Boolean(d?.flagged)
+        const bucket: ReviewBucket =
+          m?.bucket ||
+          computeFallbackBucket(p.id, flagged, unconfirmed, lyricsSource, lyricsConfirmed, suggestedAction, candidateReady)
+        const rejectionReason =
+          m?.rejection_reason ?? (skippedMap[p.id] || latestHistReject.get(p.id) || '')
         return {
           phrase_id: p.id,
           index: idx,
           start: Number(p.start || 0),
           end: Number(p.end || 0),
           lyrics: unconfirmed ? '' : raw,
-          lyrics_source: p.lyrics_source || '',
+          lyrics_source: lyricsSource,
           lyrics_language: p.lyrics_language || '',
-          lyrics_confirmed: p.lyrics_confirmed ?? null,
+          lyrics_confirmed: lyricsConfirmed,
           issue_type: d?.issue_type || 'clean',
           reason: d?.reason || '发音与音高稳定',
           severity: d?.severity || 'low',
-          suggested_action: d?.suggested_action || 'keep_direct',
-          flagged: Boolean(d?.flagged),
-          candidate_ready: Boolean(candidate?.wav_path && !blocked),
+          suggested_action: suggestedAction,
+          flagged,
+          candidate_ready: candidateReady,
+          bucket,
+          rejection_reason: rejectionReason,
+          monitor_gain_b: typeof m?.monitor_gain_b === 'number' ? m.monitor_gain_b : 1.0,
           notes: p.notes || [],
         }
       })
     }
-    return (cover.diagnostics || []).map((d, idx) => ({
-      ...d,
-      index: idx,
-      lyrics_source: '',
-      lyrics_language: '',
-      lyrics_confirmed: null as boolean | null,
-      candidate_ready: Boolean(cover.artifacts?.candidate_manifest?.[d.phrase_id]?.wav_path),
-      notes: [],
-    }))
+    return (cover.diagnostics || []).map((d, idx) => {
+      const m = metaMap[d.phrase_id]
+      const candidateReady = m
+        ? m.candidate_playable
+        : Boolean(cover.artifacts?.candidate_manifest?.[d.phrase_id]?.wav_path)
+      const unconfirmed = !String(d.lyrics || '').trim() && Boolean(d.flagged)
+      const bucket: ReviewBucket =
+        m?.bucket ||
+        computeFallbackBucket(d.phrase_id, Boolean(d.flagged), unconfirmed, '', null, d.suggested_action || 'keep_direct', candidateReady)
+      return {
+        ...d,
+        index: idx,
+        lyrics_source: '',
+        lyrics_language: '',
+        lyrics_confirmed: null as boolean | null,
+        candidate_ready: candidateReady,
+        bucket,
+        rejection_reason: m?.rejection_reason ?? (skippedMap[d.phrase_id] || latestHistReject.get(d.phrase_id) || ''),
+        monitor_gain_b: typeof m?.monitor_gain_b === 'number' ? m.monitor_gain_b : 1.0,
+        notes: [],
+      }
+    })
   }, [cover])
 
+  const bucketCounts = useMemo(() => {
+    const counts: Record<ReviewBucket, number> = {
+      needs_lyrics: 0,
+      pending_listen: 0,
+      kept_a: 0,
+      adopted: 0,
+    }
+    for (const p of allPhrases) counts[p.bucket] += 1
+    return counts
+  }, [allPhrases])
+
+  const judgmentPhrases = useMemo(
+    () => allPhrases.filter((p) => p.bucket === 'needs_lyrics' || p.bucket === 'pending_listen'),
+    [allPhrases],
+  )
   const flaggedPhrases = useMemo(() => allPhrases.filter((p) => p.flagged), [allPhrases])
-  const visibleList = showAllPhrases ? allPhrases : flaggedPhrases.length > 0 ? flaggedPhrases : allPhrases
+
+  const visibleList = useMemo(() => {
+    if (bucketFilter === 'all') return allPhrases
+    if (bucketFilter === 'judgment') return judgmentPhrases
+    return allPhrases.filter((p) => p.bucket === bucketFilter)
+  }, [allPhrases, judgmentPhrases, bucketFilter])
+
   const selectedPhrase =
-    allPhrases.find((p) => p.phrase_id === selectedPhraseId) ?? flaggedPhrases[0] ?? allPhrases[0] ?? null
+    allPhrases.find((p) => p.phrase_id === selectedPhraseId) ??
+    visibleList[0] ??
+    judgmentPhrases[0] ??
+    allPhrases[0] ??
+    null
+
+  const candMeta = selectedPhrase ? cover?.artifacts?.candidate_manifest?.[selectedPhrase.phrase_id] : undefined
+  const previewTakeId = selectedPhrase
+    ? cover?.artifacts?.preview_takes?.[selectedPhrase.phrase_id] || candMeta?.take_id || ''
+    : ''
+  const currentBKey = selectedPhrase
+    ? `${cover?.id || ''}_${selectedPhrase.phrase_id}_${previewTakeId || candMeta?.cache_key || ''}`
+    : ''
+  const bHasPlaybackError = Boolean(bPlaybackErrorKey && bPlaybackErrorKey === currentBKey)
+  const canAdoptB = Boolean(selectedPhrase?.candidate_ready && !bHasPlaybackError)
 
   useEffect(() => {
     if (selectedPhrase && selectedPhrase.phrase_id !== selectedPhraseId) {
@@ -155,6 +282,40 @@ export function V3Review() {
       setActiveSide(selectedPhrase.candidate_ready ? 'B' : 'A')
     }
   }, [selectedPhrase, selectedPhraseId])
+
+  // Clear stale playback error whenever phrase or take changes, and make sure A is never left muted on switch
+  useEffect(() => {
+    const a = audioARef.current
+    const b = audioBRef.current
+    if (b) {
+      b.muted = true
+      if (!b.paused) b.pause()
+    }
+    if (a) a.muted = false
+  }, [currentBKey])
+
+  // Q09: Monitoring-only A/B loudness matching (adjusts HTMLAudioElement.volume ONLY, never mutates exported audio!)
+  useEffect(() => {
+    const a = audioARef.current
+    const b = audioBRef.current
+    const rawGainB = selectedPhrase?.monitor_gain_b ?? 1.0
+    if (!monitorLoudnessMatch || !selectedPhrase?.candidate_ready || !Number.isFinite(rawGainB) || rawGainB <= 0) {
+      if (a) a.volume = 1.0
+      if (b) b.volume = 1.0
+      return
+    }
+    let volA = 1.0
+    let volB = 1.0
+    if (rawGainB <= 1.0) {
+      volA = 1.0
+      volB = Math.max(0.25, Math.min(1.0, rawGainB))
+    } else {
+      volA = Math.max(0.25, Math.min(1.0, 1.0 / rawGainB))
+      volB = 1.0
+    }
+    if (a) a.volume = volA
+    if (b) b.volume = volB
+  }, [monitorLoudnessMatch, selectedPhrase?.candidate_ready, selectedPhrase?.monitor_gain_b, currentBKey])
 
   // Initialize WaveSurfer with precomputed peaks so scrubbing never jumps back or downloads huge files eagerly
   useEffect(() => {
@@ -190,12 +351,15 @@ export function V3Review() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cover?.id, cover?.playable_a, peaks.length])
 
-  const fallbackToA = useCallback((b: HTMLAudioElement, reason?: string) => {
+  const fallbackToA = useCallback((b: HTMLAudioElement, reason?: string, markUnplayable = true) => {
     if (audioBRef.current !== b) return
     if (audioARef.current) audioARef.current.muted = false
     b.muted = true
     b.pause()
     setActiveSide('A')
+    if (markUnplayable && currentBKey) {
+      setBPlaybackErrorKey(currentBKey)
+    }
     const fallbackReason = reason || '候选 B 无法播放，已切回 A。请检查歌词后重新生成。'
     setNotice(fallbackReason)
     if (cover && selectedPhrase) {
@@ -213,14 +377,14 @@ export function V3Review() {
           // Non-blocking diagnostic trace report
         })
     }
-  }, [cover, selectedPhrase])
+  }, [cover, selectedPhrase, currentBKey])
 
   const syncAudioBPosition = useCallback(
     (timelineSec: number) => {
       const a = audioARef.current
       const b = audioBRef.current
       if (!a) return
-      const hasCand = Boolean(selectedPhrase?.candidate_ready)
+      const hasCand = Boolean(canAdoptB)
       const inPhrase =
         selectedPhrase != null &&
         timelineSec >= selectedPhrase.start &&
@@ -229,10 +393,10 @@ export function V3Review() {
       if (activeSide === 'B' && hasCand && b && inPhrase) {
         const localT = Math.max(0, timelineSec - selectedPhrase.start)
         if (b.error) {
-          fallbackToA(b, `候选 B 媒体解码失败（code=${b.error.code}），已切回 A。`)
+          fallbackToA(b, `候选 B 媒体解码失败（code=${b.error.code}），已切回 A。`, true)
           return
         }
-        if (b.readyState < 1 || localT >= b.duration) {
+        if (b.readyState < 1 || (Number.isFinite(b.duration) && localT >= b.duration)) {
           a.muted = false
           b.muted = true
           return
@@ -244,7 +408,7 @@ export function V3Review() {
         b.muted = !ready
         if (!a.paused && b.paused && !b.seeking && b.readyState >= 3) {
           void b.play().catch((err) => {
-            if (err?.name !== 'AbortError') fallbackToA(b, `候选 B 播放启动失败：${String(err)}`)
+            if (err?.name !== 'AbortError') fallbackToA(b, `候选 B 播放启动失败：${String(err)}`, true)
           })
         }
       } else {
@@ -255,7 +419,7 @@ export function V3Review() {
         }
       }
     },
-    [activeSide, selectedPhrase, fallbackToA],
+    [activeSide, selectedPhrase, canAdoptB, fallbackToA],
   )
 
   // Live A/B seamless switching WITHOUT resetting playhead or triggering inference!
@@ -325,8 +489,17 @@ export function V3Review() {
   }, [loopPhrase, selectedPhrase, durationSec, syncAudioBPosition])
 
   const handleSelectPhrase = (phraseId: string) => {
+    // Always restore A unmuted and pause old B before switching phrases so rapid switching never leaves silence
+    const b = audioBRef.current
+    if (b) {
+      b.muted = true
+      if (!b.paused) b.pause()
+    }
+    if (audioARef.current) audioARef.current.muted = false
+
     const ph = allPhrases.find((p) => p.phrase_id === phraseId)
     setSelectedPhraseId(phraseId)
+    setPreflightWarning(null)
     if (ph) {
       setManualLyrics(ph.lyrics)
       setActiveSide(ph.candidate_ready ? 'B' : 'A')
@@ -334,28 +507,42 @@ export function V3Review() {
     }
   }
 
+  const handleApiError = useCallback(
+    (prefix: string, err: unknown) => {
+      if (err instanceof V3ApiError && err.status === 409 && cover?.id) {
+        setNotice(`${prefix}：检测到其他窗口已修改该任务（409 冲突），已自动刷新最新状态，请确认后再操作。`)
+        void fetchCover(cover.id)
+        return
+      }
+      setNotice(`${prefix}：${err instanceof Error ? err.message : String(err)}`)
+    },
+    [cover?.id, fetchCover],
+  )
+
   const handleAdopt = useCallback(
     async (choice: 'A' | 'B', advanceNext: boolean) => {
       if (!cover || !selectedPhrase || savingDecision) return
+      if (choice === 'B' && !canAdoptB) {
+        setActiveSide('A')
+        setNotice('当前候选 B 无法播放或未就绪，已阻止采用。请保留 A 或重新生成。')
+        return
+      }
       setSavingDecision(true)
       setNotice(null)
       try {
-        const previewTakeId =
-          cover.artifacts?.preview_takes?.[selectedPhrase.phrase_id] ||
-          cover.artifacts?.candidate_manifest?.[selectedPhrase.phrase_id]?.take_id ||
-          undefined
         const res = await v3Api.setDecision(cover.id, {
           phrase_id: selectedPhrase.phrase_id,
           choice,
-          take_id: choice === 'B' ? previewTakeId : null,
+          take_id: choice === 'B' ? previewTakeId || undefined : null,
           expected_version: cover.version,
         })
+        if (!mountedRef.current) return
         setCover(res.cover)
         upsertCover(res.cover)
         if (advanceNext && visibleList.length > 1) {
           const curIdx = visibleList.findIndex((p) => p.phrase_id === selectedPhrase.phrase_id)
           const next = visibleList[(curIdx + 1) % visibleList.length]
-          if (next) {
+          if (next && next.phrase_id !== selectedPhrase.phrase_id) {
             setSelectedPhraseId(next.phrase_id)
             setManualLyrics(next.lyrics)
             setActiveSide(next.candidate_ready ? 'B' : 'A')
@@ -363,64 +550,92 @@ export function V3Review() {
           }
         }
       } catch (err) {
-        setNotice(`保存选择失败：${String(err)}`)
+        if (mountedRef.current) handleApiError('保存选择失败', err)
       } finally {
-        setSavingDecision(false)
+        if (mountedRef.current) setSavingDecision(false)
       }
     },
-    [cover, selectedPhrase, savingDecision, upsertCover, visibleList, seekTo],
+    [cover, selectedPhrase, savingDecision, canAdoptB, previewTakeId, upsertCover, visibleList, seekTo, handleApiError],
   )
 
   const handleUndo = useCallback(async () => {
     if (!cover) return
     try {
       const res = await v3Api.undoDecision(cover.id, cover.version)
+      if (!mountedRef.current) return
       setCover(res.cover)
       upsertCover(res.cover)
       if (res.undone) setNotice('已撤销上一次 A/B 选择')
     } catch (err) {
-      setNotice(`撤销失败：${String(err)}`)
+      if (mountedRef.current) handleApiError('撤销失败', err)
     }
-  }, [cover, upsertCover])
+  }, [cover, upsertCover, handleApiError])
+
+  const executeResing = useCallback(
+    async (action: string, lyricsOverride?: string) => {
+      if (!cover || !selectedPhrase || resinging) return
+      const reqSeq = ++resingSeqRef.current
+      const reqPhraseId = selectedPhrase.phrase_id
+      const requiresLyrics = action.startsWith('resing_')
+      const targetLyrics = (lyricsOverride ?? manualLyrics).trim()
+      if (requiresLyrics && !targetLyrics) {
+        setManualAction(action)
+        setManualOpen(true)
+        setNotice('该模式需要先填写本句歌词，补词后再生成候选 B。')
+        setTimeout(() => lyricInputRef.current?.focus(), 0)
+        return
+      }
+      setResinging(true)
+      setNotice(null)
+      setPreflightWarning(null)
+      try {
+        const changedLyrics =
+          requiresLyrics && targetLyrics !== selectedPhrase.lyrics.trim() ? targetLyrics : undefined
+        if (changedLyrics) {
+          const pf = await v3Api.preflightLyrics(cover.id, {
+            phrase_id: reqPhraseId,
+            new_lyrics: changedLyrics,
+          })
+          if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
+          if (!pf.ok) {
+            setManualOpen(true)
+            setPreflightWarning(pf.warning || `最多容纳 ${pf.max_capacity} 字，请调整歌词或时长范围`)
+            setNotice(`改词未完成：${pf.warning || '字数超出本句可容纳范围'}`)
+            return
+          }
+        }
+        const res = await v3Api.resingPhrase(cover.id, {
+          phrase_id: reqPhraseId,
+          action,
+          new_lyrics: changedLyrics,
+          expected_version: cover.version,
+        })
+        if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
+        setCover(res.cover)
+        upsertCover(res.cover)
+        setBPlaybackErrorKey(null)
+        setActiveSide('B')
+        setManualOpen(false)
+        setPreflightWarning(null)
+        setNotice(`已为该句生成新候选 B（${ACTION_BADGE[action] || action}），原直出 A 保持只读`)
+      } catch (err) {
+        if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
+        setActiveSide('A')
+        handleApiError('单句重做失败', err)
+      } finally {
+        if (mountedRef.current && resingSeqRef.current === reqSeq) setResinging(false)
+      }
+    },
+    [cover, selectedPhrase, resinging, manualLyrics, upsertCover, handleApiError],
+  )
 
   const needsLyrics = manualAction.startsWith('resing_')
-  const handleForceResing = async () => {
-    if (!cover || !selectedPhrase || resinging) return
-    setResinging(true)
-    setNotice(null)
-    setPreflightWarning(null)
-    try {
-      const changedLyrics = needsLyrics && manualLyrics.trim() !== selectedPhrase.lyrics.trim()
-        ? manualLyrics.trim() : undefined
-      if (changedLyrics) {
-        const pf = await v3Api.preflightLyrics(cover.id, {
-          phrase_id: selectedPhrase.phrase_id,
-          new_lyrics: changedLyrics,
-        })
-        if (!pf.ok) {
-          setPreflightWarning(pf.warning || `最多容纳 ${pf.max_capacity} 字，请调整歌词或时长范围`)
-          setNotice(`改词未完成：${pf.warning || '字数超出本句可容纳范围'}`)
-          return
-        }
-      }
-      const res = await v3Api.resingPhrase(cover.id, {
-        phrase_id: selectedPhrase.phrase_id,
-        action: manualAction,
-        new_lyrics: changedLyrics,
-        expected_version: cover.version,
-      })
-      setCover(res.cover)
-      upsertCover(res.cover)
-      setActiveSide('B')
-      setManualOpen(false)
-      setPreflightWarning(null)
-      setNotice(`已为该句生成新候选 B（${ACTION_BADGE[manualAction] || manualAction}），原直出 A 保持只读`)
-    } catch (err) {
-      setActiveSide('A')
-      setNotice(`单句重做失败：${String(err)}`)
-    } finally {
-      setResinging(false)
-    }
+  const handleForceResing = () => void executeResing(manualAction, manualLyrics)
+
+  const openLyricEditor = () => {
+    if (!manualAction.startsWith('resing_')) setManualAction('resing_f0')
+    setManualOpen(true)
+    setTimeout(() => lyricInputRef.current?.focus(), 0)
   }
 
   const handleExport = async () => {
@@ -428,15 +643,16 @@ export function V3Review() {
     setExporting(true)
     setNotice(null)
     try {
-      const res = await v3Api.exportCover(cover.id, {})
+      const res = await v3Api.exportCover(cover.id, { export_mode: 'vocal_pcm' })
+      if (!mountedRef.current) return
       setCover(res.cover)
       upsertCover(res.cover)
       setNotice(`已导出新版本 v${res.export.version}（替换 ${res.export.replaced_phrases.length} 句），原始 A 可随时回退`)
       window.open(v3Api.downloadUrl(cover.id, res.export.version), '_blank')
     } catch (err) {
-      setNotice(`导出失败：${String(err)}`)
+      if (mountedRef.current) handleApiError('导出失败', err)
     } finally {
-      setExporting(false)
+      if (mountedRef.current) setExporting(false)
     }
   }
 
@@ -444,17 +660,19 @@ export function V3Review() {
     if (!cover) return
     try {
       const res = await v3Api.exportCover(cover.id, { rollback_version: version })
+      if (!mountedRef.current) return
       setCover(res.cover)
       upsertCover(res.cover)
       setNotice(`已回退当前导出版本至 v${version}`)
     } catch (err) {
-      setNotice(`回退失败：${String(err)}`)
+      if (mountedRef.current) handleApiError('回退失败', err)
     }
   }
 
-  // Global keyboard shortcuts (Space / A / B / Enter / Ctrl+Z) — STRICTLY disabled in text inputs!
+  // Global keyboard shortcuts (Space / A / B / Enter / Ctrl+Z) — STRICTLY disabled in text inputs & IME!
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return
       const el = e.target as HTMLElement | null
       if (
         el &&
@@ -473,10 +691,10 @@ export function V3Review() {
         setActiveSide('A')
       } else if (e.key === 'b' || e.key === 'B') {
         e.preventDefault()
-        if (selectedPhrase?.candidate_ready) setActiveSide('B')
+        if (canAdoptB) setActiveSide('B')
       } else if (e.key === 'Enter') {
         e.preventDefault()
-        const choice: 'A' | 'B' = activeSide === 'B' && selectedPhrase?.candidate_ready ? 'B' : 'A'
+        const choice: 'A' | 'B' = activeSide === 'B' && canAdoptB ? 'B' : 'A'
         void handleAdopt(choice, true)
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
@@ -485,7 +703,7 @@ export function V3Review() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [togglePlay, selectedPhrase, activeSide, handleAdopt, handleUndo])
+  }, [togglePlay, canAdoptB, activeSide, handleAdopt, handleUndo])
 
   if (!resolvedId) {
     return (
@@ -502,11 +720,8 @@ export function V3Review() {
   const decisionsMap = cover?.decisions?.phrases || {}
   const undoCount = cover?.decisions?.undo_stack?.length || 0
   const exportVersions = cover?.artifacts?.export_versions || []
+  const activeExportVer = cover?.active_export_version ?? null
   const cleanCount = Math.max(0, allPhrases.length - flaggedPhrases.length)
-  const candMeta = selectedPhrase ? cover?.artifacts?.candidate_manifest?.[selectedPhrase.phrase_id] : undefined
-  const previewTakeId = selectedPhrase
-    ? cover?.artifacts?.preview_takes?.[selectedPhrase.phrase_id] || candMeta?.take_id || ''
-    : ''
   const adoptedDecision = selectedPhrase ? decisionsMap[selectedPhrase.phrase_id] : undefined
   const hasUnadoptedPreview = Boolean(
     adoptedDecision?.choice === 'B' &&
@@ -516,7 +731,7 @@ export function V3Review() {
   )
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Hidden synced audio players (Range 206 streaming) */}
       {cover?.playable_a && (
         <audio
@@ -529,46 +744,60 @@ export function V3Review() {
       )}
       {cover && selectedPhrase?.candidate_ready && (
         <audio
-          key={`${cover.id}_${selectedPhrase.phrase_id}_${previewTakeId || candMeta?.cache_key || ''}`}
+          key={currentBKey}
           ref={audioBRef}
           data-take-id={previewTakeId || candMeta?.cache_key || ''}
           src={v3Api.audioUrl(cover.id, 'candidate', selectedPhrase.phrase_id, previewTakeId || undefined)}
-          onError={(e) => fallbackToA(e.currentTarget, '候选 B 音频请求或解码失败，已切回 A。')}
-          onWaiting={() => { if (audioARef.current) audioARef.current.muted = false }}
-          onEnded={() => { if (audioARef.current) audioARef.current.muted = false }}
+          onError={(e) => fallbackToA(e.currentTarget, '候选 B 音频请求或解码失败，已切回 A 且禁止采用该版本。', true)}
+          onStalled={() => {
+            if (audioARef.current) audioARef.current.muted = false
+            if (audioBRef.current) audioBRef.current.muted = true
+            setNotice('候选 B 缓冲卡顿，已临时切回 A 保证连续播放。')
+          }}
+          onWaiting={() => {
+            if (audioARef.current) audioARef.current.muted = false
+            if (audioBRef.current) audioBRef.current.muted = true
+          }}
+          onEnded={() => {
+            if (audioARef.current) audioARef.current.muted = false
+            if (audioBRef.current) audioBRef.current.muted = true
+          }}
           preload="auto"
           className="hidden"
         />
       )}
 
       {/* Top Song Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3.5">
           <Link
             to="/queue"
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#232838] bg-[#14171f] text-[#9aa4bd] hover:text-white"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#232838] bg-[#14171f] text-[#9aa4bd] hover:text-white"
           >
             <ArrowLeft className="h-4 w-4" />
           </Link>
-          <div>
-            <div className="flex items-baseline gap-3">
-              <h1 className="m-0 text-[24px] font-semibold tracking-tight text-white">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <h1 className="m-0 truncate text-[22px] font-semibold tracking-tight text-white">
                 {cover?.title || (loading ? '加载中...' : '精修台')}
               </h1>
-              <span className="text-xs text-[#8b94ab]">
+              <span className="shrink-0 text-xs text-[#8b94ab]">
                 {cover?.model_name || '默认模型'} · {formatDuration(durationSec)}
+              </span>
+              <span className="shrink-0 rounded-md border border-[#242b3e] bg-[#121621] px-2 py-0.5 text-[11px] text-[#9aa4bd]">
+                {activeExportVer ? `当前导出：v${activeExportVer}` : '当前导出：直出 A'}
               </span>
             </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           {exportVersions.length > 0 && (
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <button
                   type="button"
-                  className="v3-ghost-btn inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium"
+                  className="v3-ghost-btn inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium"
                 >
                   <History className="h-3.5 w-3.5" />
                   <span>版本 ({exportVersions.length})</span>
@@ -611,20 +840,20 @@ export function V3Review() {
       </div>
 
       {notice && (
-        <div className="rounded-xl border border-[#6370f8]/35 bg-[#6370f8]/10 px-4 py-2.5 text-xs text-[#c7ccff]">
+        <div className="break-words rounded-xl border border-[#6370f8]/35 bg-[#6370f8]/10 px-4 py-2.5 text-xs text-[#c7ccff]">
           {notice}
         </div>
       )}
 
       {/* Full-Song Waveform Timeline Card */}
-      <section className="v3-card p-5">
+      <section className="v3-card p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3.5">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={togglePlay}
               disabled={!cover?.playable_a}
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white text-[#0e1015] shadow transition-transform active:scale-95 disabled:opacity-40"
+              className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#0e1015] shadow transition-transform active:scale-95 disabled:opacity-40"
             >
               {playing ? <Pause className="h-4 w-4" /> : <Play className="ml-0.5 h-4 w-4" />}
             </button>
@@ -634,14 +863,22 @@ export function V3Review() {
             </span>
           </div>
 
-          <div className="flex items-center gap-5 text-xs text-[#9aa4bd]">
+          <div className="flex flex-wrap items-center gap-4 text-xs text-[#9aa4bd]">
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-[#7f89ff]" />
-              无需修复 {cleanCount} 句
+              <span className="h-2 w-2 rounded-full bg-[#fbbf24]" />
+              待补词 {bucketCounts.needs_lyrics}
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-[#f59e0b]" />
-              建议试听 {flaggedPhrases.length} 句
+              <span className="h-2 w-2 rounded-full bg-[#8691ff]" />
+              待试听 {bucketCounts.pending_listen}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-[#34d399]" />
+              已采用 {bucketCounts.adopted}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-[#64748b]" />
+              无需修复 {cleanCount}
             </span>
           </div>
         </div>
@@ -663,7 +900,9 @@ export function V3Review() {
                       'absolute top-0 bottom-0 rounded-sm border-l-2 transition-colors',
                       isSel
                         ? 'border-[#8691ff] bg-[#6370f8]/25'
-                        : 'border-[#f59e0b] bg-[#f59e0b]/18',
+                        : p.bucket === 'adopted'
+                          ? 'border-[#34d399] bg-[#34d399]/18'
+                          : 'border-[#f59e0b] bg-[#f59e0b]/18',
                     )}
                   />
                 )
@@ -674,28 +913,60 @@ export function V3Review() {
       </section>
 
       {/* Bottom Two-Column A/B Review Workspace */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[310px_1fr]">
-        {/* Left: Flagged Phrases & All Phrases Switcher */}
-        <aside className="v3-card flex flex-col justify-between p-4">
-          <div>
-            <div className="mb-3 flex items-center justify-between px-1">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[310px_minmax(0,1fr)]">
+        {/* Left: Categorized Phrases Switcher (Default: Needs User Judgment Only) */}
+        <aside className="v3-card flex min-w-0 flex-col justify-between p-4">
+          <div className="min-w-0">
+            <div className="mb-2.5 flex items-center justify-between px-1">
               <span className="text-sm font-semibold text-white">
-                {showAllPhrases ? '全部乐句' : '建议试听'}
+                {bucketFilter === 'judgment'
+                  ? '需判断乐句'
+                  : bucketFilter === 'all'
+                    ? '全部乐句'
+                    : BUCKET_META[bucketFilter].label}
               </span>
-              <span className="text-xs text-[#7c859c]">
-                {showAllPhrases ? `${allPhrases.length} 句` : `${flaggedPhrases.length} 句`}
-              </span>
+              <span className="text-xs text-[#7c859c]">{visibleList.length} 句</span>
+            </div>
+
+            {/* Q09 Category Filter Pills: 需判断 / 待补词 / 待试听 / 保留 A / 已采用 */}
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {(
+                [
+                  { key: 'judgment', label: `需判断 (${judgmentPhrases.length})` },
+                  { key: 'needs_lyrics', label: `待补词 (${bucketCounts.needs_lyrics})` },
+                  { key: 'pending_listen', label: `待试听 (${bucketCounts.pending_listen})` },
+                  { key: 'kept_a', label: `保留 A (${bucketCounts.kept_a})` },
+                  { key: 'adopted', label: `已采用 (${bucketCounts.adopted})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setBucketFilter(tab.key)}
+                  className={cn(
+                    'cursor-pointer rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors',
+                    bucketFilter === tab.key
+                      ? 'border-[#6370f8]/70 bg-[#6370f8]/20 text-white'
+                      : 'border-[#232838] bg-[#10131a] text-[#8b94ab] hover:text-white',
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
             <div className="max-h-[340px] space-y-2 overflow-y-auto pr-1">
               {visibleList.length === 0 ? (
                 <div className="rounded-xl border border-[#1f2433] bg-[#10131a] p-4 text-center text-xs text-[#7c859c]">
-                  暂无乐句数据（关闭精修时仅交付直出 A）
+                  {bucketFilter === 'judgment'
+                    ? '当前没有需要你判断的乐句，可直接导出或切换分类查看全部。'
+                    : '当前分类下暂无乐句'}
                 </div>
               ) : (
                 visibleList.map((ph) => {
                   const isSel = selectedPhrase?.phrase_id === ph.phrase_id
                   const issueMeta = ISSUE_LABELS[ph.issue_type] || ISSUE_LABELS.clean
+                  const bMeta = BUCKET_META[ph.bucket]
                   const dec = decisionsMap[ph.phrase_id]
                   return (
                     <button
@@ -703,23 +974,33 @@ export function V3Review() {
                       type="button"
                       onClick={() => handleSelectPhrase(ph.phrase_id)}
                       className={cn(
-                        'w-full cursor-pointer rounded-xl border p-3.5 text-left transition-colors duration-150',
+                        'w-full cursor-pointer rounded-xl border p-3 text-left transition-colors duration-150',
                         isSel
                           ? 'border-[#6370f8]/65 bg-[#6370f8]/14'
                           : 'border-[#1f2433] bg-[#10131a] hover:border-[#2e364d]',
                       )}
                     >
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="tabular-nums text-[#8b94ab]">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="shrink-0 tabular-nums text-[#8b94ab]">
                           {formatDuration(ph.start)} – {formatDuration(ph.end)}
                         </span>
-                        <span className={cn('font-medium', issueMeta.color)}>{issueMeta.label}</span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className={cn('truncate font-medium', issueMeta.color)}>{issueMeta.label}</span>
+                          <span className={cn('shrink-0 rounded border px-1.5 py-0.2 text-[10px]', bMeta.pillClass)}>
+                            {bMeta.label}
+                          </span>
+                        </div>
                       </div>
                       <div className="mt-1.5 truncate text-sm font-medium text-white">
-                        {ph.lyrics || `乐句 ${ph.index + 1}`}
+                        {ph.lyrics || `（待补词）乐句 ${ph.index + 1}`}
                       </div>
+                      {ph.rejection_reason && (
+                        <div className="mt-1 truncate text-[11px] text-[#fbbf24]">
+                          {ph.rejection_reason}
+                        </div>
+                      )}
                       {dec && (
-                        <div className="mt-1.5 text-[11px] text-[#34d399]">
+                        <div className="mt-1 text-[11px] text-[#34d399]">
                           ✓ 已确认采用 {dec.choice} 版
                         </div>
                       )}
@@ -733,31 +1014,39 @@ export function V3Review() {
           <div className="mt-4 border-t border-[#1e2331] pt-3">
             <button
               type="button"
-              onClick={() => setShowAllPhrases((v) => !v)}
+              onClick={() => setBucketFilter((v) => (v === 'all' ? 'judgment' : 'all'))}
               className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-2 text-xs text-[#9aa4bd] hover:bg-[#1a1f2d] hover:text-white"
             >
               <span>
-                {showAllPhrases ? `仅看建议试听 · ${flaggedPhrases.length}` : `全部乐句 · ${allPhrases.length}`}
+                {bucketFilter === 'all' ? `仅看需判断 · ${judgmentPhrases.length}` : `查看全部乐句 · ${allPhrases.length}`}
               </span>
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
-            <p className="mt-2 mb-0 px-2 text-[11px] text-[#64748b]">
-              未确认的乐句默认保留直接换声版。快捷键：空格播放 · A/B 切换 · 回车采用 · Ctrl+Z 撤销
+            <p className="mt-2 mb-0 px-2 text-[11px] leading-4 text-[#64748b]">
+              未确认的乐句默认保留 A。快捷键（输入歌词时自动停用）：空格播放 · A/B 切换 · 回车采用 · Ctrl+Z 撤销
             </p>
           </div>
         </aside>
 
         {/* Right: Phrase Comparison Panel */}
-        <section className="v3-card flex flex-col justify-between p-5">
+        <section className="v3-card flex min-w-0 flex-col justify-between p-4 sm:p-5">
           {selectedPhrase ? (
             <>
-              <div>
-                {/* Header + Mode Pill + A/B Segmented Switch */}
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
+              <div className="min-w-0">
+                {/* Header + Category + Action Pill + A/B Segmented Switch */}
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <h2 className="m-0 text-base font-semibold text-white">乐句对比</h2>
+                    <span
+                      className={cn(
+                        'rounded-md border px-2 py-0.5 text-[11px] font-medium',
+                        BUCKET_META[selectedPhrase.bucket].pillClass,
+                      )}
+                    >
+                      {BUCKET_META[selectedPhrase.bucket].label}
+                    </span>
                     <span className="rounded-lg border border-[#2a3146] bg-[#171b26] px-2.5 py-0.5 text-xs text-[#9aa4bd]">
-                      {ACTION_BADGE[candMeta?.action || selectedPhrase.suggested_action] || '直接换声'}
+                      推荐：{ACTION_BADGE[candMeta?.action || selectedPhrase.suggested_action] || '直接换声'}
                     </span>
                     {selectedPhrase.lyrics_source && (
                       <span className="rounded-lg border border-[#242b3e] bg-[#121621] px-2 py-0.5 text-[11px] text-[#8b94ab]">
@@ -777,12 +1066,12 @@ export function V3Review() {
                     )}
                   </div>
 
-                  <div className="inline-flex rounded-xl border border-[#24293a] bg-[#0f1219] p-1">
+                  <div className="inline-flex shrink-0 rounded-xl border border-[#24293a] bg-[#0f1219] p-1">
                     <button
                       type="button"
                       onClick={() => setActiveSide('A')}
                       className={cn(
-                        'cursor-pointer rounded-lg px-4 py-1.5 text-xs font-medium transition-colors',
+                        'cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors',
                         activeSide === 'A'
                           ? 'bg-[#2a3042] text-white shadow-xs'
                           : 'text-[#8b94ab] hover:text-white',
@@ -792,10 +1081,10 @@ export function V3Review() {
                     </button>
                     <button
                       type="button"
-                      disabled={!selectedPhrase.candidate_ready}
+                      disabled={!canAdoptB}
                       onClick={() => setActiveSide('B')}
                       className={cn(
-                        'cursor-pointer rounded-lg px-4 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                        'cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40',
                         activeSide === 'B'
                           ? 'bg-[#2a3042] text-white shadow-xs'
                           : 'text-[#8b94ab] hover:text-white',
@@ -806,20 +1095,35 @@ export function V3Review() {
                   </div>
                 </div>
 
-                {/* Diagnostic Reason Banner */}
-                <div className="mb-3 text-xs text-[#8b94ab]">{selectedPhrase.reason}</div>
+                {/* Phrase Lyrics + Diagnostic Reason + Rejection Reason */}
+                <div className="mb-3 space-y-1.5 rounded-xl border border-[#1f2433] bg-[#10131a] p-3">
+                  <div className="break-words text-sm font-medium text-white">
+                    {selectedPhrase.lyrics || '（尚未填写本句歌词）'}
+                  </div>
+                  <div className="break-words text-xs text-[#8b94ab]">
+                    诊断原因：{selectedPhrase.reason}
+                  </div>
+                  {selectedPhrase.rejection_reason && (
+                    <div className="break-words text-xs leading-5 text-[#fbbf24]">
+                      拒收 / 跳过说明：{selectedPhrase.rejection_reason}
+                    </div>
+                  )}
+                  {!selectedPhrase.lyrics && !selectedPhrase.rejection_reason && (
+                    <div className="text-xs leading-5 text-[#fbbf24]">
+                      未识别到可信歌词。请点击下方「补词」填入本句歌词，或选择「仅重跑 RVC」。
+                    </div>
+                  )}
+                </div>
 
                 {hasUnadoptedPreview && (
-                  <div className="mb-3 text-xs leading-5 text-[#9aa5ff]">
+                  <div className="mb-3 break-words rounded-lg border border-[#6370f8]/30 bg-[#6370f8]/10 px-3 py-2 text-xs leading-5 text-[#9aa5ff]">
                     当前试听的是新生成的候选 B（未采用），导出仍将使用此前已采用的版本；点击「采用 B」后才会切换导出版本。
                   </div>
                 )}
 
-                {(!selectedPhrase.lyrics || cover?.artifacts?.refine_skipped_reasons?.[selectedPhrase.phrase_id]) && (
-                  <div className="mb-3 text-xs leading-5 text-[#fbbf24]">
-                    {!selectedPhrase.lyrics
-                      ? '未识别到可信歌词。请在手动调整中填入本句歌词，或选择「仅重跑 RVC」。'
-                      : cover?.artifacts?.refine_skipped_reasons?.[selectedPhrase.phrase_id]}
+                {bHasPlaybackError && (
+                  <div className="mb-3 break-words rounded-lg border border-[#fb7185]/35 bg-[#fb7185]/10 px-3 py-2 text-xs leading-5 text-[#fda4af]">
+                    候选 B 播放异常，已切回 A 且禁止采用该候选。请保留 A 或重新生成。
                   </div>
                 )}
 
@@ -836,13 +1140,13 @@ export function V3Review() {
                   onSeek={seekTo}
                 />
 
-                {/* Phrase Playback Controls + Legend */}
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
+                {/* Phrase Playback Controls + Monitoring-Only Loudness Match + Legend */}
+                <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={togglePlay}
-                      className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-white text-[#0e1015] shadow transition-transform active:scale-95"
+                      className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#0e1015] shadow transition-transform active:scale-95"
                     >
                       {playing ? <Pause className="h-4 w-4" /> : <Play className="ml-0.5 h-4 w-4" />}
                     </button>
@@ -857,7 +1161,21 @@ export function V3Review() {
                       )}
                     >
                       <Repeat className="h-3.5 w-3.5" />
-                      <span>循环本句（±0.5s 上下文）</span>
+                      <span>循环本句（±0.5s）</span>
+                    </button>
+                    <button
+                      type="button"
+                      title="仅调整试听播放增益用于公平对比 A/B，绝不修改导出文件电平"
+                      onClick={() => setMonitorLoudnessMatch((v) => !v)}
+                      className={cn(
+                        'inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs transition-colors',
+                        monitorLoudnessMatch
+                          ? 'bg-[#34d399]/15 text-[#6ee7b7]'
+                          : 'text-[#7c859c] hover:text-white',
+                      )}
+                    >
+                      <Volume2 className="h-3.5 w-3.5" />
+                      <span>监听等响度（仅试听）</span>
                     </button>
                   </div>
 
@@ -873,12 +1191,57 @@ export function V3Review() {
                   </div>
                 </div>
 
+                {/* Q09 Quick Repair Action Bar: 补词 / 仅重跑 RVC / F0 / MIDI */}
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#1e2331] pt-3">
+                  <button
+                    type="button"
+                    onClick={openLyricEditor}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#2a3146] bg-[#141822] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#6370f8]/60 hover:text-white"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                    <span>{selectedPhrase.lyrics ? '改词' : '补词'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resinging}
+                    onClick={() => void executeResing('rvc_retry')}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#2a3146] bg-[#141822] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#6370f8]/60 hover:text-white disabled:opacity-45"
+                  >
+                    <RefreshCw className={cn('h-3 w-3', resinging && 'animate-spin')} />
+                    <span>仅重跑 RVC</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resinging}
+                    onClick={() => void executeResing('resing_f0')}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#2a3146] bg-[#141822] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#6370f8]/60 hover:text-white disabled:opacity-45"
+                  >
+                    <span>F0 重唱</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resinging}
+                    onClick={() => void executeResing('resing_midi')}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#2a3146] bg-[#141822] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#6370f8]/60 hover:text-white disabled:opacity-45"
+                  >
+                    <span>MIDI 重唱</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualOpen((v) => !v)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-[#8b94ab] hover:bg-[#1a1f2d] hover:text-white"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>{manualOpen ? '收起调整' : '更多参数'}</span>
+                  </button>
+                </div>
+
                 {/* Collapsible Manual Resing Panel (Supports Same-Lyric Force Resing!) */}
                 {manualOpen && (
-                  <div className="mt-4 space-y-3 rounded-xl border border-[#242b3e] bg-[#10131a] p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="mt-3 space-y-3 rounded-xl border border-[#242b3e] bg-[#10131a] p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-medium text-white">
-                        手动重做本句（可保持原词强制重唱，绝不覆盖直出 A）
+                        手动重做本句（可补词/改词或保持原词强制重唱，绝不覆盖直出 A）
                       </span>
                       <select
                         value={manualAction}
@@ -892,6 +1255,7 @@ export function V3Review() {
                       </select>
                     </div>
                     <input
+                      ref={lyricInputRef}
                       type="text"
                       disabled={!needsLyrics}
                       value={manualLyrics}
@@ -899,17 +1263,17 @@ export function V3Review() {
                         setManualLyrics(e.target.value)
                         if (preflightWarning) setPreflightWarning(null)
                       }}
-                      placeholder={needsLyrics ? "请输入本句完整歌词" : "此模式沿用原人声，不改词"}
+                      placeholder={needsLyrics ? '请输入本句完整歌词' : '此模式沿用原人声，不改词'}
                       className="w-full rounded-lg border border-[#252c3f] bg-[#161a24] px-3 py-2 text-xs text-white outline-none focus:border-[#6370f8]"
                     />
                     {preflightWarning && (
-                      <div className="rounded-lg border border-[#fbbf24]/30 bg-[#fbbf24]/10 px-3 py-2 text-xs text-[#fbbf24]">
+                      <div className="break-words rounded-lg border border-[#fbbf24]/30 bg-[#fbbf24]/10 px-3 py-2 text-xs text-[#fbbf24]">
                         {preflightWarning}
                       </div>
                     )}
                     <div className="flex justify-end gap-2">
                       <V3GhostButton onClick={() => setManualOpen(false)}>收起</V3GhostButton>
-                      <V3PrimaryButton disabled={resinging || (needsLyrics && !manualLyrics.trim())} onClick={() => void handleForceResing()}>
+                      <V3PrimaryButton disabled={resinging || (needsLyrics && !manualLyrics.trim())} onClick={handleForceResing}>
                         <RefreshCw className={cn('h-3.5 w-3.5', resinging && 'animate-spin')} />
                         <span>{resinging ? '正在生成候选 B...' : '生成候选 B'}</span>
                       </V3PrimaryButton>
@@ -919,16 +1283,8 @@ export function V3Review() {
               </div>
 
               {/* Footer Action Bar */}
-              <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-[#1e2331] pt-4">
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#1e2331] pt-4">
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setManualOpen((v) => !v)}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3 py-2 text-xs text-[#9aa4bd] hover:bg-[#1a1f2d] hover:text-white"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" />
-                    <span>手动调整</span>
-                  </button>
                   <button
                     type="button"
                     disabled={undoCount === 0}
@@ -940,7 +1296,7 @@ export function V3Review() {
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <V3GhostButton
                     disabled={savingDecision}
                     onClick={() => void handleAdopt('A', true)}
@@ -949,7 +1305,7 @@ export function V3Review() {
                     保留 A
                   </V3GhostButton>
                   <V3PrimaryButton
-                    disabled={!selectedPhrase.candidate_ready || savingDecision}
+                    disabled={!canAdoptB || savingDecision}
                     onClick={() => void handleAdopt('B', true)}
                     className="px-5 py-2 text-xs"
                   >

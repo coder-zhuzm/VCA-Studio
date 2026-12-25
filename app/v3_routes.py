@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import os
+import re
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 import soundfile as sf
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
@@ -135,6 +137,176 @@ class V3PlaybackTraceRequest(BaseModel):
     fallback_reason: str = ""
 
 
+def _is_wav_playable(wav_path: Path) -> bool:
+    if not wav_path.is_file():
+        return False
+    try:
+        info = sf.info(str(wav_path))
+        return int(info.frames) > 0 and int(info.samplerate) > 0
+    except Exception:
+        return False
+
+
+def _compute_monitor_gain_b(
+    direct_a_path: Path | None,
+    cand_path: Path,
+    start_sec: float,
+    end_sec: float,
+) -> float:
+    """Compute a read-only client monitoring volume gain for B relative to A.
+
+    Strictly for preview loudness matching; NEVER modifies any audio file on disk.
+    """
+    if direct_a_path is None or not direct_a_path.is_file() or not cand_path.is_file():
+        return 1.0
+    try:
+        a_info = sf.info(str(direct_a_path))
+        sr = int(a_info.samplerate)
+        if sr <= 0 or a_info.frames <= 0:
+            return 1.0
+        s0 = max(0, int(round(max(0.0, start_sec) * sr)))
+        s1 = min(int(a_info.frames), int(round(max(start_sec + 0.05, end_sec) * sr)))
+        if s1 <= s0:
+            return 1.0
+        a_wav, _ = sf.read(str(direct_a_path), start=s0, frames=s1 - s0, dtype="float32", always_2d=False)
+        b_wav, _ = sf.read(str(cand_path), dtype="float32", always_2d=False)
+        if getattr(a_wav, "ndim", 1) > 1:
+            a_wav = np.mean(a_wav, axis=-1)
+        if getattr(b_wav, "ndim", 1) > 1:
+            b_wav = np.mean(b_wav, axis=-1)
+        a_rms = float(np.sqrt(np.mean(np.square(a_wav.astype(np.float64))) + 1e-12))
+        b_rms = float(np.sqrt(np.mean(np.square(b_wav.astype(np.float64))) + 1e-12))
+        if a_rms < 1e-5 or b_rms < 1e-5:
+            return 1.0
+        return round(min(2.0, max(0.5, a_rms / b_rms)), 3)
+    except Exception:
+        return 1.0
+
+
+def classify_cover_phrases(
+    cover: dict[str, Any],
+    score: dict[str, Any] | None = None,
+    *,
+    include_audio_metrics: bool = False,
+) -> dict[str, Any]:
+    """Classify phrases into Q09 review buckets: needs_lyrics / pending_listen / kept_a / adopted."""
+    artifacts = cover.get("artifacts") or {}
+    diags = cover.get("diagnostics") or []
+    diags_by_id = {str(d.get("phrase_id")): d for d in diags if d.get("phrase_id")}
+    decisions_map = (cover.get("decisions") or {}).get("phrases") or {}
+    cand_manifest = artifacts.get("candidate_manifest") or {}
+    preview_takes = artifacts.get("preview_takes") or {}
+    skipped_reasons = artifacts.get("refine_skipped_reasons") or {}
+    attempt_history = artifacts.get("auto_attempt_history") or []
+
+    latest_reject: dict[str, str] = {}
+    for entry in attempt_history:
+        if not isinstance(entry, dict):
+            continue
+        pid_h = str(entry.get("phrase_id") or "")
+        rej = str(entry.get("rejection_reason") or "").strip()
+        if pid_h and not entry.get("accepted") and rej:
+            latest_reject[pid_h] = rej
+
+    score_phrases = (score or {}).get("phrases") or []
+    ordered_ids: list[str] = []
+    score_by_id: dict[str, dict[str, Any]] = {}
+    for p in score_phrases:
+        pid = str(p.get("id") or "")
+        if pid:
+            score_by_id[pid] = p
+            if pid not in ordered_ids:
+                ordered_ids.append(pid)
+    for d in diags:
+        pid = str(d.get("phrase_id") or "")
+        if pid and pid not in ordered_ids:
+            ordered_ids.append(pid)
+
+    direct_a_raw = str(artifacts.get("direct_vocal_a") or "")
+    direct_a_path = Path(direct_a_raw) if direct_a_raw and Path(direct_a_raw).is_file() else None
+
+    buckets: dict[str, list[str]] = {
+        "needs_lyrics": [],
+        "pending_listen": [],
+        "kept_a": [],
+        "adopted": [],
+    }
+    meta: dict[str, dict[str, Any]] = {}
+
+    for pid in ordered_ids:
+        p_obj = score_by_id.get(pid) or {}
+        d_obj = diags_by_id.get(pid) or {}
+        dec = decisions_map.get(pid) or {}
+        cand = cand_manifest.get(pid) or {}
+
+        raw_lyrics = str(p_obj.get("new_lyrics") or p_obj.get("orig_lyrics") or d_obj.get("lyrics") or "").strip()
+        lyrics_source = str(p_obj.get("lyrics_source") or "")
+        lyrics_confirmed = p_obj.get("lyrics_confirmed")
+        suggested_action = str(d_obj.get("suggested_action") or "keep_direct")
+        flagged = bool(d_obj.get("flagged"))
+
+        is_placeholder = bool(re.fullmatch(r"啦+", raw_lyrics)) and lyrics_source not in ("confirmed", "provided")
+        unconfirmed_lyrics = (
+            lyrics_source == "missing"
+            or (not raw_lyrics and (flagged or lyrics_source != ""))
+            or is_placeholder
+            or (lyrics_confirmed is False and lyrics_source not in ("confirmed", "provided"))
+        )
+
+        cand_wav_raw = str(cand.get("wav_path") or "")
+        cand_path = Path(cand_wav_raw) if cand_wav_raw else None
+        cand_action = str(cand.get("action") or "")
+        blocked_resing = unconfirmed_lyrics and cand_action.startswith("resing_")
+        cand_playable = bool(cand_path and not blocked_resing and _is_wav_playable(cand_path))
+
+        skip_msg = str(skipped_reasons.get(pid) or "").strip()
+        hist_msg = latest_reject.get(pid, "")
+        if skip_msg and hist_msg and hist_msg not in skip_msg:
+            rejection_reason = f"{skip_msg}（{hist_msg}）"
+        else:
+            rejection_reason = skip_msg or hist_msg
+
+        choice = str(dec.get("choice") or "")
+        if choice == "B":
+            bucket = "adopted"
+        elif choice == "A":
+            bucket = "kept_a"
+        elif not flagged and not cand_playable:
+            bucket = "kept_a"
+        elif (
+            (unconfirmed_lyrics and not cand_playable)
+            or (lyrics_source == "asr" and not lyrics_confirmed and suggested_action.startswith("resing_") and not cand_playable)
+        ):
+            bucket = "needs_lyrics"
+        else:
+            bucket = "pending_listen"
+
+        buckets[bucket].append(pid)
+
+        monitor_gain_b = 1.0
+        if include_audio_metrics and cand_playable and cand_path is not None:
+            p_start = float(p_obj.get("start") if p_obj.get("start") is not None else d_obj.get("start") or 0.0)
+            p_end = float(p_obj.get("end") if p_obj.get("end") is not None else d_obj.get("end") or p_start)
+            monitor_gain_b = _compute_monitor_gain_b(direct_a_path, cand_path, p_start, p_end)
+
+        meta[pid] = {
+            "bucket": bucket,
+            "rejection_reason": rejection_reason,
+            "candidate_playable": cand_playable,
+            "monitor_gain_b": monitor_gain_b,
+            "preview_take_id": str(preview_takes.get(pid) or cand.get("take_id") or "") or None,
+            "adopted_take_id": str(dec.get("take_id") or "") or None if choice == "B" else None,
+        }
+
+    counts = {k: len(v) for k, v in buckets.items()}
+    return {
+        "review_buckets": buckets,
+        "review_bucket_counts": counts,
+        "phrase_review_meta": meta,
+        "pending_review_count": counts["needs_lyrics"] + counts["pending_listen"],
+    }
+
+
 def _attach_cover_view_fields(repo: SQLiteRepo, cover: dict[str, Any], include_score: bool = False) -> dict[str, Any]:
     out = copy.deepcopy(cover)
     model = repo.get_model(cover["model_id"]) if cover.get("model_id") else None
@@ -145,16 +317,32 @@ def _attach_cover_view_fields(repo: SQLiteRepo, cover: dict[str, Any], include_s
     out["playable_a"] = bool(artifacts.get("direct_vocal_a") and Path(artifacts["direct_vocal_a"]).is_file())
     out["playable_export"] = bool(artifacts.get("active_export_path") and Path(artifacts["active_export_path"]).is_file())
 
+    active_exp_path = str(artifacts.get("active_export_path") or "")
+    active_exp_ver: int | None = None
+    for ver in artifacts.get("export_versions") or []:
+        if isinstance(ver, dict) and str(ver.get("path") or "") == active_exp_path and active_exp_path:
+            try:
+                active_exp_ver = int(ver.get("version"))
+            except (TypeError, ValueError):
+                pass
+            break
+    out["active_export_version"] = active_exp_ver
+
+    proj = repo.get_project(cover["project_id"]) if cover.get("project_id") else None
+    score_obj = (proj or {}).get("score") or {}
+
     diags = out.get("diagnostics") or []
-    decisions_map = (out.get("decisions") or {}).get("phrases") or {}
     flagged = [d for d in diags if d.get("flagged")]
-    pending_review = [d for d in flagged if str(d.get("phrase_id")) not in decisions_map]
     out["flagged_count"] = len(flagged)
-    out["pending_review_count"] = len(pending_review)
+
+    review_view = classify_cover_phrases(out, score_obj, include_audio_metrics=include_score)
+    out["review_buckets"] = review_view["review_buckets"]
+    out["review_bucket_counts"] = review_view["review_bucket_counts"]
+    out["phrase_review_meta"] = review_view["phrase_review_meta"]
+    out["pending_review_count"] = review_view["pending_review_count"]
 
     if include_score:
-        proj = repo.get_project(cover["project_id"])
-        out["score"] = (proj or {}).get("score") or {}
+        out["score"] = score_obj
     return out
 
 
@@ -901,7 +1089,7 @@ def register_v3_routes(
                 append_log={"level": "info", "message": f"已回退当前导出版本至 v{req.rollback_version}"},
             )
             assert updated is not None
-            return {"ok": True, "export": target_v, "cover": _attach_cover_view_fields(repo, updated)}
+            return {"ok": True, "export": target_v, "cover": _attach_cover_view_fields(repo, updated, include_score=True)}
 
         if not direct_a or not Path(direct_a).is_file():
             raise HTTPException(status_code=400, detail="基础直出 A 尚未生成，无法导出")
@@ -1025,7 +1213,7 @@ def register_v3_routes(
             append_log={"level": "info", "message": f"已导出新版本 v{next_ver}（替换 {len(replacements)} 句，原始 A 保持只读）"},
         )
         assert updated is not None
-        return {"ok": True, "export": ver_entry, "cover": _attach_cover_view_fields(repo, updated)}
+        return {"ok": True, "export": ver_entry, "cover": _attach_cover_view_fields(repo, updated, include_score=True)}
 
     @router.get("/covers/{cover_id}/download")
     def api_v3_download_export(cover_id: str, version: int | None = Query(None)) -> FileResponse:

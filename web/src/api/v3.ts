@@ -96,6 +96,13 @@ export interface V3CoverRecord {
     preview_takes?: Record<string, string>
     refine_skipped_reason?: string
     refine_skipped_reasons?: Record<string, string>
+    auto_attempt_history?: Array<{
+      phrase_id: string
+      method?: string
+      accepted?: boolean
+      rejection_reason?: string
+      elapsed_ms?: number
+    }>
     [key: string]: unknown
   }
   diagnostics: V3DiagnosticItem[]
@@ -124,8 +131,32 @@ export interface V3CoverRecord {
   logs: Array<{ ts: string; level: string; message: string }>
   playable_a?: boolean
   playable_export?: boolean
+  active_export_version?: number | null
   flagged_count?: number
   pending_review_count?: number
+  review_buckets?: {
+    needs_lyrics: string[]
+    pending_listen: string[]
+    kept_a: string[]
+    adopted: string[]
+  }
+  review_bucket_counts?: {
+    needs_lyrics: number
+    pending_listen: number
+    kept_a: number
+    adopted: number
+  }
+  phrase_review_meta?: Record<
+    string,
+    {
+      bucket: 'needs_lyrics' | 'pending_listen' | 'kept_a' | 'adopted'
+      rejection_reason: string
+      candidate_playable: boolean
+      monitor_gain_b: number
+      preview_take_id: string | null
+      adopted_take_id: string | null
+    }
+  >
   score?: {
     f0_reference?: { hop_sec: number; start_offset_sec?: number; hz: number[] }
     phrases?: Array<{
@@ -217,6 +248,15 @@ export interface V3OfflineStatus {
   }
 }
 
+export class V3ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'V3ApiError'
+    this.status = status
+  }
+}
+
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
   if (!res.ok) {
@@ -227,7 +267,7 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-json error body
     }
-    throw new Error(msg)
+    throw new V3ApiError(res.status, msg)
   }
   return (await res.json()) as T
 }
@@ -330,7 +370,16 @@ export const v3Api = {
       body: JSON.stringify(body),
     }),
 
-  exportCover: (coverId: string, body: { label?: string; output_dir?: string; rollback_version?: number } = {}) =>
+  exportCover: (
+    coverId: string,
+    body: {
+      label?: string
+      output_dir?: string
+      rollback_version?: number
+      export_mode?: 'vocal_pcm' | 'master_mix'
+      loudness_preset?: 'streaming' | 'hot'
+    } = {},
+  ) =>
     reqJson<{ ok: boolean; export: V3ExportVersion; cover: V3CoverRecord }>(`/api/v3/covers/${coverId}/export`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
