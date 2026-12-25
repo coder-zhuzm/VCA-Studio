@@ -66,34 +66,44 @@ def main(argv: list[str] | None = None) -> None:
     use_colors = bool(sys.stdout and hasattr(sys.stdout, "isatty") and sys.stdout.isatty())
 
     if args.desktop:
-        server_thread = threading.Thread(
-            target=uvicorn.run,
-            args=("app.server:create_app",),
-            kwargs={
-                "host": args.host,
-                "port": args.port,
-                "log_level": "info",
-                "factory": True,
-                "use_colors": use_colors,
-            },
-            daemon=True,
-        )
-        server_thread.start()
-        _wait_server_ready(url, timeout_sec=15.0)
-        import webview
+        try:
+            import webview  # type: ignore
+        except Exception as exc:
+            print(f"[VCA-Studio] 未检测到桌面壳依赖 pywebview（{exc}），自动切换为浏览器打开 {url} ...")
+            args.desktop = False
+            args.browser = True
+        else:
+            server_thread = threading.Thread(
+                target=uvicorn.run,
+                args=("app.server:create_app",),
+                kwargs={
+                    "host": args.host,
+                    "port": args.port,
+                    "log_level": "info",
+                    "factory": True,
+                    "use_colors": use_colors,
+                },
+                daemon=True,
+            )
+            server_thread.start()
+            _wait_server_ready(url, timeout_sec=15.0)
 
-        webview.create_window(
-            config.APP_TITLE,
-            url,
-            width=1360,
-            height=860,
-            min_size=(1024, 680),
-        )
-        webview.start()
-        return
+            webview.create_window(
+                config.APP_TITLE,
+                url,
+                width=1360,
+                height=860,
+                min_size=(1024, 680),
+            )
+            webview.start()
+            return
 
     if not args.no_open and (args.browser or not args.desktop):
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+        def _open_when_ready() -> None:
+            if _wait_server_ready(url, timeout_sec=20.0):
+                webbrowser.open(url)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
 
     uvicorn.run(
         "app.server:create_app",
