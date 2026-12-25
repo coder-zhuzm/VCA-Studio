@@ -18,11 +18,21 @@ A_ACTIVE_RMS_THRESHOLD: float = 0.003
 B_DROPOUT_REL_RATIO: float = 0.02
 SILENT_RMS_THRESHOLD: float = 1e-4
 CLIP_PEAK_THRESHOLD: float = 1.5
+MIN_SINGABLE_NOTE_SEC: float = 0.06
+
+_LYRIC_STRIP_RE = re.compile(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()【】\[\]《》<>—…·~～\-]+")
+_HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
+_NON_MANDARIN_DIALECTS = {"yue", "nan"}
 
 ERROR_RECOVERY_ACTIONS: dict[str, str] = {
-    "lyrics_unconfirmed": "请先填写并确认本句歌词，或改选「仅重跑 RVC」。",
+    "lyrics_unconfirmed": "请先填写并确认本句歌词，或改选「仅重跑 RVC」/保留直出 A。",
     "lyric_reflow_incomplete": "改词未完成：请缩短或调整本句歌词字数/音符时长后重试，原直出 A 仍可听。",
-    "phoneme_unsupported": "当前包含不支持的音素，请改用可发音汉字或改选「仅重跑 RVC」。",
+    "cross_phrase_overflow": "本句音符时间越过下一句边界，请先调整句尾时长或精简字数。",
+    "note_too_short": "存在过短无法清晰发音的音符（<60ms），请精简字数或延长本句时长，或改选「仅重跑 RVC」。",
+    "phoneme_unsupported": "当前包含不支持的音素或非普通话语种，请改用可发音汉字或改选「仅重跑 RVC」。",
     "pitch_unreliable": "该句音高参考不可靠，请先核对音高或改用 MIDI 重唱 / 保留 A。",
     "new_dropout": "候选在原人声有声处出现明显断音，请保留直出 A 或重新生成。",
     "silent_candidate": "候选音频近乎静音，请保留直出 A 或检查歌词与模型后重试。",
@@ -45,57 +55,301 @@ def retry_params(preset: dict) -> dict:
     }
 
 
-def evaluate_lyrics(phrase: dict, *, is_lyric_edit: bool = False) -> dict[str, Any]:
-    """Structured lyric & note-alignment check shared across auto and manual paths."""
-    text = "".join(
-        str(n.get("char") or "").strip()
-        for n in phrase.get("notes", [])
-        if n.get("type") not in ("rest", "slur") and n.get("char") != "-"
+def strip_lyric_punctuation(text: str) -> str:
+    return _LYRIC_STRIP_RE.sub("", str(text or ""))
+
+
+def detect_lyrics_language(text: str, *, requested_language: str = "") -> str:
+    """Classify lyric text language: zh, yue, nan, en, ja, ko, mixed, or unknown."""
+    req = str(requested_language or "").strip().lower()
+    if req in ("yue", "cantonese", "zh-hk", "zh-yue"):
+        return "yue"
+    if req in ("nan", "hokkien", "minnan", "zh-tw-nan"):
+        return "nan"
+    cleaned = strip_lyric_punctuation(text)
+    if not cleaned:
+        return req if req in ("zh", "en", "ja", "ko", "mixed") else "unknown"
+
+    has_hanzi = bool(_HANZI_RE.search(cleaned))
+    has_latin = bool(_LATIN_RE.search(cleaned))
+    has_kana = bool(_KANA_RE.search(cleaned))
+    has_hangul = bool(_HANGUL_RE.search(cleaned))
+    has_other = any(
+        not (
+            _HANZI_RE.fullmatch(ch)
+            or _LATIN_RE.fullmatch(ch)
+            or _KANA_RE.fullmatch(ch)
+            or _HANGUL_RE.fullmatch(ch)
+        )
+        for ch in cleaned
     )
-    source = str(phrase.get("lyrics_source") or "")
+
+    script_count = sum(1 for flag in (has_hanzi, has_latin, has_kana, has_hangul) if flag)
+    if script_count >= 2 or (has_hanzi and has_other):
+        return "mixed"
+    if has_hanzi:
+        return "zh"
+    if has_latin:
+        return "en"
+    if has_kana:
+        return "ja"
+    if has_hangul:
+        return "ko"
+    return "unknown"
+
+
+def normalize_lyric_provenance(phrase: dict[str, Any], *, requested_language: str = "") -> dict[str, Any]:
+    """Normalize lyrics_source / lyrics_language / lyrics_confirmed / pronunciation_verified safely.
+
+    Hard invariant (Q04): Chinese ASR (`lyrics_source == "asr"`) can NEVER be auto-marked
+    as Cantonese (`yue`) or Min-Nan (`nan`) pronunciation-verified.
+    """
+    notes = phrase.get("notes") or []
+    aligned_text = "".join(
+        str(n.get("char") or "").strip()
+        for n in notes
+        if n.get("type") not in ("rest", "slur") and str(n.get("char") or "").strip() != "-"
+    )
+    raw_text = str(phrase.get("new_lyrics") or phrase.get("orig_lyrics") or aligned_text or "")
+    source = str(phrase.get("lyrics_source") or "").strip().lower()
+    req_lang = str(requested_language or phrase.get("lyrics_language") or "").strip().lower()
+    lang = detect_lyrics_language(raw_text or aligned_text, requested_language=req_lang)
+
+    if "lyrics_confirmed" in phrase and phrase["lyrics_confirmed"] is not None:
+        confirmed = bool(phrase["lyrics_confirmed"])
+    elif source in ("confirmed", "provided"):
+        confirmed = True
+    elif source in ("asr", "missing"):
+        confirmed = False
+    else:
+        # Legacy phrase without provenance: confirmed is None (backward-compatible unless placeholder)
+        confirmed = None
+
+    raw_pron = phrase.get("pronunciation_verified")
+    if source == "asr" and lang in _NON_MANDARIN_DIALECTS:
+        # Hard guard: Chinese ASR output MUST NEVER be auto-marked as Cantonese/Min-Nan verified
+        pron_verified = False
+    elif raw_pron is not None:
+        pron_verified = bool(raw_pron)
+    elif lang == "zh" and source in ("confirmed", "provided"):
+        pron_verified = True
+    elif lang in _NON_MANDARIN_DIALECTS:
+        pron_verified = False
+    else:
+        pron_verified = bool(lang == "zh" and confirmed is not False)
+
+    return {
+        "lyrics_source": source or ("missing" if not (aligned_text or raw_text) else "legacy"),
+        "lyrics_language": lang,
+        "lyrics_confirmed": confirmed,
+        "pronunciation_verified": pron_verified,
+        "lyrics_revision": int(phrase.get("lyrics_revision") or 0),
+    }
+
+
+def evaluate_lyrics(
+    phrase: dict,
+    *,
+    is_lyric_edit: bool = False,
+    next_phrase_start: float | None = None,
+    allow_unconfirmed_asr: bool = False,
+) -> dict[str, Any]:
+    """Structured lyric & note-alignment check shared across auto and manual paths."""
+    notes = phrase.get("notes") or []
+    lyric_notes = [
+        n
+        for n in notes
+        if n.get("type") not in ("rest", "slur") and str(n.get("char") or "").strip() != "-"
+    ]
+    text = "".join(str(n.get("char") or "").strip() for n in lyric_notes)
+    source = str(phrase.get("lyrics_source") or "").strip().lower()
+    prov = normalize_lyric_provenance(phrase)
+    lang = str(prov["lyrics_language"])
+    confirmed = prov["lyrics_confirmed"]
+    pron_verified = bool(prov["pronunciation_verified"])
+
     p_start = float(phrase.get("start") or 0.0)
     p_end = float(phrase.get("end") or p_start)
     span = {"start": p_start, "end": p_end, "sr": None, "start_sample": None, "end_sample_exclusive": None}
+    issues: list[dict[str, Any]] = []
 
+    def _reject(
+        code: str,
+        msg: str,
+        *,
+        reasons: list[str] | None = None,
+        recommended_fallback: str = "keep_direct",
+        extra_metrics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        full_msg = f"改词未完成：{msg}" if is_lyric_edit and "改词未完成" not in msg else msg
+        m: dict[str, Any] = {
+            "aligned_char_count": len(text),
+            "lyrics_source": prov["lyrics_source"],
+            "lyrics_language": lang,
+            "lyrics_confirmed": confirmed,
+            "pronunciation_verified": pron_verified,
+            "lyrics_revision": prov["lyrics_revision"],
+        }
+        if extra_metrics:
+            m.update(extra_metrics)
+        return {
+            "ok": False,
+            "status": "rejected",
+            "code": code,
+            "reasons": reasons or [code],
+            "message": full_msg,
+            "recovery_action": ERROR_RECOVERY_ACTIONS.get(code, ERROR_RECOVERY_ACTIONS["lyrics_unconfirmed"]),
+            "recommended_fallback": recommended_fallback,
+            "provenance": prov,
+            "issues": issues,
+            "span": span,
+            "metrics": m,
+            "a_needs_review": False,
+            "a_review_reason": "",
+            "first_fault": "lyrics",
+        }
+
+    # 1. Missing text / legacy unmarked all-啦 placeholder
     if not text or source == "missing" or (
         re.fullmatch("啦+", text) and source not in ("provided", "confirmed")
     ):
-        msg = "本句缺少可信歌词，请先填写并确认本句歌词，或选「仅重跑 RVC」。"
-        if is_lyric_edit:
-            msg = f"改词未完成：{msg}"
-        return {
-            "ok": False,
-            "status": "rejected",
-            "code": "lyrics_unconfirmed",
-            "reasons": ["lyrics_unconfirmed"],
-            "message": msg,
-            "recovery_action": ERROR_RECOVERY_ACTIONS["lyrics_unconfirmed"],
-            "span": span,
-            "metrics": {"aligned_char_count": len(text), "lyrics_source": source or "missing"},
-            "a_needs_review": False,
-            "a_review_reason": "",
-            "first_fault": "lyrics",
-        }
-    if phrase.get("new_lyrics") and phrase["new_lyrics"] != text:
-        msg = "歌词与音符未完整对齐，继续重唱可能漏字。请核对本句歌词与时长。"
-        if is_lyric_edit:
-            msg = f"改词未完成：{msg}"
-        return {
-            "ok": False,
-            "status": "rejected",
-            "code": "lyric_reflow_incomplete",
-            "reasons": ["lyric_reflow_incomplete"],
-            "message": msg,
-            "recovery_action": ERROR_RECOVERY_ACTIONS["lyric_reflow_incomplete"],
-            "span": span,
-            "metrics": {
-                "aligned_char_count": len(text),
-                "target_char_count": len(str(phrase.get("new_lyrics") or "")),
+        issues.append({"index": 0, "char": text, "code": "lyrics_unconfirmed", "detail": "缺少可信歌词或存在未确认旧占位"})
+        return _reject(
+            "lyrics_unconfirmed",
+            "本句缺少可信歌词，请先填写并确认本句歌词，或选「仅重跑 RVC」。",
+            recommended_fallback="keep_direct",
+        )
+
+    # 2. Dialect pronunciation verification guard (Chinese ASR MUST NEVER pass as verified yue/nan)
+    if lang in _NON_MANDARIN_DIALECTS and (source == "asr" or not pron_verified):
+        issues.append(
+            {
+                "index": 0,
+                "char": text,
+                "code": "lyrics_unconfirmed",
+                "detail": f"语种 {lang} 发音未经核验（中文 ASR 结果不可自动标为粤语/闽南语已验证）",
+            }
+        )
+        return _reject(
+            "lyrics_unconfirmed",
+            f"当前乐句标记为 {lang} 方言但发音未验证，已主动降级优先直换或仅重跑 RVC。",
+            reasons=["lyrics_unconfirmed", "dialect_unverified"],
+            recommended_fallback="keep_direct",
+        )
+
+    # 3. Unconfirmed ASR or explicitly unconfirmed phrase -> degrade to keep_direct / rvc_retry
+    if (source == "asr" and not allow_unconfirmed_asr and confirmed is not True) or (confirmed is False):
+        issues.append(
+            {
+                "index": 0,
+                "char": text,
+                "code": "lyrics_unconfirmed",
+                "detail": "自动识词尚未人工确认，不直接触发普通话重唱",
+            }
+        )
+        return _reject(
+            "lyrics_unconfirmed",
+            "本句歌词来自自动识词且尚未人工确认，建议先核对歌词，或优先保留直出 A / 仅重跑 RVC。",
+            recommended_fallback="rvc_retry",
+        )
+
+    # 4. Per-character missing/extra check against new_lyrics
+    target_text = strip_lyric_punctuation(str(phrase.get("new_lyrics") or ""))
+    if target_text and target_text != text:
+        missing_cnt = max(0, len(target_text) - len(text))
+        extra_cnt = max(0, len(text) - len(target_text))
+        issues.append(
+            {
+                "index": 0,
+                "char": target_text,
+                "code": "lyric_reflow_incomplete",
+                "detail": f"目标 {len(target_text)} 字 vs 对齐 {len(text)} 字（漏字 {missing_cnt} / 多字 {extra_cnt}）",
+            }
+        )
+        return _reject(
+            "lyric_reflow_incomplete",
+            "歌词与音符未完整对齐，继续重唱可能漏字或多字。请核对本句歌词与时长。",
+            recommended_fallback="keep_direct",
+            extra_metrics={
+                "target_char_count": len(target_text),
+                "missing_char_count": missing_cnt,
+                "extra_char_count": extra_cnt,
             },
-            "a_needs_review": False,
-            "a_review_reason": "",
-            "first_fault": "lyrics",
-        }
+        )
+
+    # 5. Per-character language / unsupported phoneme check (Mandarin SoulX requires Hanzi)
+    unsupported_chars: list[str] = []
+    for idx, n in enumerate(lyric_notes):
+        ch = str(n.get("char") or "").strip()
+        if not ch:
+            continue
+        if not _HANZI_RE.fullmatch(ch):
+            unsupported_chars.append(ch)
+            issues.append(
+                {
+                    "index": idx,
+                    "char": ch,
+                    "code": "phoneme_unsupported",
+                    "detail": f"字符「{ch}」不属于普通话可读汉字音素",
+                }
+            )
+    if unsupported_chars or lang in ("en", "ja", "ko", "mixed", "unknown"):
+        return _reject(
+            "phoneme_unsupported",
+            f"检测到混合语种或不支持的音素字符（{''.join(unsupported_chars[:8]) or lang}），建议保留直出 A 或仅重跑 RVC。",
+            recommended_fallback="rvc_retry",
+            extra_metrics={"unsupported_chars": unsupported_chars},
+        )
+
+    # 6. Cross-phrase boundary overflow check
+    if next_phrase_start is not None:
+        limit = float(next_phrase_start)
+        overflowed = False
+        if p_end > limit + 1e-4:
+            overflowed = True
+        for idx, n in enumerate(notes):
+            ne = float(n.get("end") or 0.0)
+            if ne > limit + 1e-4:
+                overflowed = True
+                issues.append(
+                    {
+                        "index": idx,
+                        "char": str(n.get("char") or ""),
+                        "code": "cross_phrase_overflow",
+                        "detail": f"音符结束 {ne:.3f}s 越过下一句起点 {limit:.3f}s",
+                    }
+                )
+        if overflowed:
+            return _reject(
+                "cross_phrase_overflow",
+                f"本句时间轴越过下一句起点（{limit:.2f}s），请调整字数或时长后再重唱。",
+                recommended_fallback="keep_direct",
+                extra_metrics={"next_phrase_start": round(limit, 4)},
+            )
+
+    # 7. Overly short lyric note duration check (< 60 ms)
+    short_indices: list[int] = []
+    for idx, n in enumerate(lyric_notes):
+        if "start" in n and "end" in n:
+            ndur = float(n.get("end") or 0.0) - float(n.get("start") or 0.0)
+            if ndur < MIN_SINGABLE_NOTE_SEC - 1e-6:
+                short_indices.append(idx)
+                issues.append(
+                    {
+                        "index": idx,
+                        "char": str(n.get("char") or ""),
+                        "code": "note_too_short",
+                        "detail": f"「{n.get('char', '')}」时长 {ndur * 1000:.0f}ms 低于 {int(MIN_SINGABLE_NOTE_SEC * 1000)}ms",
+                    }
+                )
+    if short_indices:
+        return _reject(
+            "note_too_short",
+            f"存在 {len(short_indices)} 个过短音符（<{int(MIN_SINGABLE_NOTE_SEC * 1000)}ms），强行重唱易吞字，建议精简字数或仅重跑 RVC。",
+            recommended_fallback="rvc_retry",
+            extra_metrics={"short_note_count": len(short_indices)},
+        )
+
     return {
         "ok": True,
         "status": "valid",
@@ -103,8 +357,18 @@ def evaluate_lyrics(phrase: dict, *, is_lyric_edit: bool = False) -> dict[str, A
         "reasons": [],
         "message": "",
         "recovery_action": "",
+        "recommended_fallback": "none",
+        "provenance": prov,
+        "issues": [],
         "span": span,
-        "metrics": {"aligned_char_count": len(text), "lyrics_source": source or "unknown"},
+        "metrics": {
+            "aligned_char_count": len(text),
+            "lyrics_source": prov["lyrics_source"],
+            "lyrics_language": lang,
+            "lyrics_confirmed": confirmed,
+            "pronunciation_verified": pron_verified,
+            "lyrics_revision": prov["lyrics_revision"],
+        },
         "a_needs_review": False,
         "a_review_reason": "",
         "first_fault": "none",

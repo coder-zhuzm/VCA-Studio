@@ -64,6 +64,7 @@ export function V3Review() {
   const [manualOpen, setManualOpen] = useState(false)
   const [manualAction, setManualAction] = useState('resing_f0')
   const [manualLyrics, setManualLyrics] = useState('')
+  const [preflightWarning, setPreflightWarning] = useState<string | null>(null)
   const [resinging, setResinging] = useState(false)
   const [savingDecision, setSavingDecision] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -118,6 +119,9 @@ export function V3Review() {
           start: Number(p.start || 0),
           end: Number(p.end || 0),
           lyrics: unconfirmed ? '' : raw,
+          lyrics_source: p.lyrics_source || '',
+          lyrics_language: p.lyrics_language || '',
+          lyrics_confirmed: p.lyrics_confirmed ?? null,
           issue_type: d?.issue_type || 'clean',
           reason: d?.reason || '发音与音高稳定',
           severity: d?.severity || 'low',
@@ -131,6 +135,9 @@ export function V3Review() {
     return (cover.diagnostics || []).map((d, idx) => ({
       ...d,
       index: idx,
+      lyrics_source: '',
+      lyrics_language: '',
+      lyrics_confirmed: null as boolean | null,
       candidate_ready: Boolean(cover.artifacts?.candidate_manifest?.[d.phrase_id]?.wav_path),
       notes: [],
     }))
@@ -381,9 +388,21 @@ export function V3Review() {
     if (!cover || !selectedPhrase || resinging) return
     setResinging(true)
     setNotice(null)
+    setPreflightWarning(null)
     try {
       const changedLyrics = needsLyrics && manualLyrics.trim() !== selectedPhrase.lyrics.trim()
         ? manualLyrics.trim() : undefined
+      if (changedLyrics) {
+        const pf = await v3Api.preflightLyrics(cover.id, {
+          phrase_id: selectedPhrase.phrase_id,
+          new_lyrics: changedLyrics,
+        })
+        if (!pf.ok) {
+          setPreflightWarning(pf.warning || `最多容纳 ${pf.max_capacity} 字，请调整歌词或时长范围`)
+          setNotice(`改词未完成：${pf.warning || '字数超出本句可容纳范围'}`)
+          return
+        }
+      }
       const res = await v3Api.resingPhrase(cover.id, {
         phrase_id: selectedPhrase.phrase_id,
         action: manualAction,
@@ -394,6 +413,7 @@ export function V3Review() {
       upsertCover(res.cover)
       setActiveSide('B')
       setManualOpen(false)
+      setPreflightWarning(null)
       setNotice(`已为该句生成新候选 B（${ACTION_BADGE[manualAction] || manualAction}），原直出 A 保持只读`)
     } catch (err) {
       setActiveSide('A')
@@ -739,6 +759,22 @@ export function V3Review() {
                     <span className="rounded-lg border border-[#2a3146] bg-[#171b26] px-2.5 py-0.5 text-xs text-[#9aa4bd]">
                       {ACTION_BADGE[candMeta?.action || selectedPhrase.suggested_action] || '直接换声'}
                     </span>
+                    {selectedPhrase.lyrics_source && (
+                      <span className="rounded-lg border border-[#242b3e] bg-[#121621] px-2 py-0.5 text-[11px] text-[#8b94ab]">
+                        {selectedPhrase.lyrics_source === 'confirmed'
+                          ? '歌词已确认'
+                          : selectedPhrase.lyrics_source === 'provided'
+                            ? '外部歌词'
+                            : selectedPhrase.lyrics_source === 'asr'
+                              ? 'ASR 待确认'
+                              : selectedPhrase.lyrics_source === 'missing'
+                                ? '缺少歌词'
+                                : selectedPhrase.lyrics_source}
+                        {selectedPhrase.lyrics_language && selectedPhrase.lyrics_language !== 'zh'
+                          ? ` · ${selectedPhrase.lyrics_language}`
+                          : ''}
+                      </span>
+                    )}
                   </div>
 
                   <div className="inline-flex rounded-xl border border-[#24293a] bg-[#0f1219] p-1">
@@ -859,10 +895,18 @@ export function V3Review() {
                       type="text"
                       disabled={!needsLyrics}
                       value={manualLyrics}
-                      onChange={(e) => setManualLyrics(e.target.value)}
+                      onChange={(e) => {
+                        setManualLyrics(e.target.value)
+                        if (preflightWarning) setPreflightWarning(null)
+                      }}
                       placeholder={needsLyrics ? "请输入本句完整歌词" : "此模式沿用原人声，不改词"}
                       className="w-full rounded-lg border border-[#252c3f] bg-[#161a24] px-3 py-2 text-xs text-white outline-none focus:border-[#6370f8]"
                     />
+                    {preflightWarning && (
+                      <div className="rounded-lg border border-[#fbbf24]/30 bg-[#fbbf24]/10 px-3 py-2 text-xs text-[#fbbf24]">
+                        {preflightWarning}
+                      </div>
+                    )}
                     <div className="flex justify-end gap-2">
                       <V3GhostButton onClick={() => setManualOpen(false)}>收起</V3GhostButton>
                       <V3PrimaryButton disabled={resinging || (needsLyrics && !manualLyrics.trim())} onClick={() => void handleForceResing()}>

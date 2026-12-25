@@ -353,6 +353,103 @@ def resample_f0_to_timeline(
     return out
 
 
+_HANZI_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def validate_phrase_phonemes(
+    phrase: dict[str, Any],
+    valid_phones: set[str],
+    *,
+    min_note_sec: float = 0.06,
+    next_phrase_start: float | None = None,
+) -> dict[str, Any]:
+    """Per-character phoneme, duration, and phrase-boundary check prior to SoulX synthesis."""
+    notes = phrase.get("notes") or []
+    lyric_notes: list[dict[str, Any]] = []
+    lyric_chars: list[str] = []
+    lyric_pinyins: list[str | None] = []
+    lyric_tones: list[int | None] = []
+    for n in notes:
+        if n.get("type") in ("rest", "slur"):
+            continue
+        ch = str(n.get("char") or "").strip()
+        if ch and ch != "-":
+            lyric_notes.append(n)
+            lyric_chars.append(ch)
+            lyric_pinyins.append(str(n.get("pinyin") or "").strip() or None)
+            t_raw = n.get("tone")
+            lyric_tones.append(int(t_raw) if isinstance(t_raw, (int, float)) and int(t_raw) in (1, 2, 3, 4, 5) else None)
+
+    issues: list[dict[str, Any]] = []
+    if not lyric_chars:
+        return {
+            "ok": False,
+            "code": "lyrics_unconfirmed",
+            "message": "本句没有可发音汉字音符",
+            "phones": [],
+            "issues": [{"index": 0, "char": "", "code": "lyrics_unconfirmed", "detail": "无歌词音符"}],
+        }
+
+    phones = mandarin_chars_to_soulx_phones(
+        lyric_chars,
+        valid_phones,
+        note_pinyins=lyric_pinyins,
+        note_tones=lyric_tones,
+    )
+
+    first_code = "ok"
+    for idx, (n, ch, ph) in enumerate(zip(lyric_notes, lyric_chars, phones)):
+        if not _HANZI_CHAR_RE.fullmatch(ch) or ph in {"<SP>", "<UNK>"}:
+            if first_code == "ok":
+                first_code = "phoneme_unsupported"
+            issues.append(
+                {
+                    "index": idx,
+                    "char": ch,
+                    "phone": ph,
+                    "code": "phoneme_unsupported",
+                    "detail": f"字符「{ch}」无法映射到可用普通话音素（{ph}）",
+                }
+            )
+        if "start" in n and "end" in n:
+            ns = float(n.get("start") or 0.0)
+            ne = float(n.get("end") or ns)
+            if ne - ns < min_note_sec - 1e-6:
+                if first_code == "ok":
+                    first_code = "note_too_short"
+                issues.append(
+                    {
+                        "index": idx,
+                        "char": ch,
+                        "phone": ph,
+                        "code": "note_too_short",
+                        "detail": f"字符「{ch}」时长 {(ne - ns) * 1000:.0f}ms 过短（<{int(min_note_sec * 1000)}ms）",
+                    }
+                )
+            if next_phrase_start is not None and ne > float(next_phrase_start) + 1e-4:
+                if first_code == "ok":
+                    first_code = "cross_phrase_overflow"
+                issues.append(
+                    {
+                        "index": idx,
+                        "char": ch,
+                        "phone": ph,
+                        "code": "cross_phrase_overflow",
+                        "detail": f"字符「{ch}」结束时间 {ne:.3f}s 越过下一句起点 {float(next_phrase_start):.3f}s",
+                    }
+                )
+
+    ok = not issues
+    msg = "" if ok else "; ".join(str(it["detail"]) for it in issues[:3])
+    return {
+        "ok": ok,
+        "code": first_code,
+        "message": msg,
+        "phones": phones,
+        "issues": issues,
+    }
+
+
 def build_soulx_segment_meta(
     phrase: dict[str, Any],
     valid_phones: set[str],
@@ -381,31 +478,10 @@ def build_soulx_segment_meta(
     p_end = float(phrase.get("end") or (p_start + 1.0))
     dur = max(0.15, p_end - p_start)
 
-    lyric_chars: list[str] = []
-    lyric_pinyins: list[str | None] = []
-    lyric_tones: list[int | None] = []
-    for n in notes:
-        if n.get("type") in ("rest", "slur"):
-            continue
-        ch = str(n.get("char") or "").strip()
-        if ch and ch != "-":
-            lyric_chars.append(ch)
-            lyric_pinyins.append(str(n.get("pinyin") or "").strip() or None)
-            t_raw = n.get("tone")
-            lyric_tones.append(int(t_raw) if isinstance(t_raw, (int, float)) and int(t_raw) in (1, 2, 3, 4, 5) else None)
-
-    if not lyric_chars:
+    phone_check = validate_phrase_phonemes(phrase, valid_phones, min_note_sec=0.005)
+    if not phone_check["ok"]:
         return None
-
-    lyric_phones = mandarin_chars_to_soulx_phones(
-        lyric_chars,
-        valid_phones,
-        note_pinyins=lyric_pinyins,
-        note_tones=lyric_tones,
-    )
-    # Do not turn unpronounceable lyric tokens into audible gaps.
-    if any(ph in {"<SP>", "<UNK>"} for ph in lyric_phones):
-        return None
+    lyric_phones = list(phone_check["phones"])
     lyric_idx = 0
 
     durations: list[float] = []

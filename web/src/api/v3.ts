@@ -135,6 +135,10 @@ export interface V3CoverRecord {
       end: number
       orig_lyrics?: string
       lyrics_source?: string
+      lyrics_language?: string
+      lyrics_confirmed?: boolean | null
+      pronunciation_verified?: boolean
+      lyrics_revision?: number
       new_lyrics?: string
       notes?: Array<{
         id?: string
@@ -382,6 +386,31 @@ export const v3Api = {
     },
   ) =>
     reqJson<{ ok: boolean; trace: Record<string, unknown> }>(`/api/v3/covers/${coverId}/trace/playback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  preflightLyrics: (coverId: string, body: { phrase_id: string; new_lyrics: string }) =>
+    reqJson<{
+      ok: boolean
+      requested_chars: number
+      current_slots: number
+      max_capacity: number
+      overflow_chars: number
+      warning: string
+      adjustable_range: {
+        start: number
+        end: number
+        max_end: number
+        current_duration: number
+        min_required_duration: number
+        recommended_max_chars: number
+      }
+      crosses_next_phrase: boolean
+      lyrics_language: string
+      unsupported_chars: string[]
+    }>(`/api/v3/covers/${coverId}/lyrics_preflight`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

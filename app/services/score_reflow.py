@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Any
 
 from pypinyin import Style, lazy_pinyin
+
+from vca_candidate import detect_lyrics_language
 
 # Built-in singing polyphone phrase dictionary (common Chinese song lyrics)
 SINGING_POLYPHONE_DICT: dict[str, list[str]] = {
@@ -145,13 +148,107 @@ def _renumber_note_ids(phrase_id: str, notes: list[dict[str, Any]]) -> list[dict
     return notes
 
 
+def _note_split_capacity(duration: float, min_note_sec: float = MIN_SPLIT_DURATION) -> int:
+    """Maximum number of notes producible from one note via binary halving >= min_note_sec."""
+    dur = max(0.0, float(duration))
+    if dur < min_note_sec:
+        return 1 if dur > 0.0 else 0
+    if dur < 2.0 * min_note_sec:
+        return 1
+    levels = int(math.floor(math.log2(dur / min_note_sec)))
+    return max(1, 1 << levels)
+
+
+def preflight_lyric_reflow(
+    phrase: dict[str, Any],
+    new_lyrics: str,
+    *,
+    next_phrase_start: float | None = None,
+    min_note_sec: float = MIN_SPLIT_DURATION,
+) -> dict[str, Any]:
+    """Pre-check how many characters a phrase can hold without truncating or crossing next_phrase_start."""
+    chars = extract_singable_chars(new_lyrics)
+    requested = len(chars)
+    p_start = float(phrase.get("start") or 0.0)
+    raw_end = float(phrase.get("end") or p_start)
+    upper_bound = min(raw_end, float(next_phrase_start)) if next_phrase_start is not None else raw_end
+    upper_bound = max(p_start, upper_bound)
+
+    notes = phrase.get("notes") or []
+    active_notes = [n for n in notes if n.get("type") != "rest"]
+    crosses_next = bool(
+        next_phrase_start is not None
+        and (
+            raw_end > float(next_phrase_start) + 1e-4
+            or any(float(n.get("end") or 0.0) > float(next_phrase_start) + 1e-4 for n in notes)
+        )
+    )
+
+    if active_notes:
+        current_slots = len(active_notes)
+        max_capacity = 0
+        for n in active_notes:
+            ns = max(p_start, float(n.get("start") or p_start))
+            ne = min(upper_bound, float(n.get("end") or ns))
+            max_capacity += _note_split_capacity(max(0.0, ne - ns), min_note_sec=min_note_sec)
+    else:
+        current_slots = 0
+        avail = max(0.0, upper_bound - p_start)
+        max_capacity = int(math.floor(avail / min_note_sec)) if avail >= min_note_sec else 0
+
+    overflow = max(0, requested - max_capacity)
+    lang = detect_lyrics_language("".join(chars), requested_language=str(phrase.get("lyrics_language") or ""))
+    unsupported_chars = [ch for ch in chars if not re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", ch)]
+    min_required_dur = round(requested * min_note_sec, 3)
+    cur_dur = round(max(0.0, upper_bound - p_start), 3)
+
+    warnings_parts: list[str] = []
+    if requested == 0:
+        warnings_parts.append("请输入有效歌词后再改词。")
+    if overflow > 0:
+        warnings_parts.append(
+            f"当前句时间区间 [{p_start:.2f}s, {upper_bound:.2f}s] 最多容纳 {max_capacity} 字，"
+            f"新歌词共 {requested} 字（超出 {overflow} 字），请精简字数或调整句尾范围（至少需 {min_required_dur:.2f}s）。"
+        )
+    if unsupported_chars:
+        warnings_parts.append(
+            f"检测到不支持普通话重唱的字符（{''.join(unsupported_chars[:8])}），建议改用汉字或仅重跑 RVC。"
+        )
+    if crosses_next and next_phrase_start is not None:
+        warnings_parts.append(f"原音符结束位置接近或越过下一句起点（{float(next_phrase_start):.2f}s），已限定最大边界。")
+
+    ok = requested > 0 and overflow == 0 and not unsupported_chars
+    return {
+        "ok": ok,
+        "requested_chars": requested,
+        "current_slots": current_slots,
+        "max_capacity": max_capacity,
+        "overflow_chars": overflow,
+        "warning": " ".join(warnings_parts),
+        "adjustable_range": {
+            "start": round(p_start, 3),
+            "end": round(raw_end, 3),
+            "max_end": round(upper_bound, 3),
+            "current_duration": cur_dur,
+            "min_required_duration": min_required_dur,
+            "recommended_max_chars": max_capacity,
+        },
+        "crosses_next_phrase": crosses_next,
+        "lyrics_language": lang,
+        "unsupported_chars": unsupported_chars,
+    }
+
+
 def reflow_phrase_notes(
     phrase: dict[str, Any],
     new_lyrics: str,
+    *,
+    next_phrase_start: float | None = None,
+    mark_confirmed: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Reflow a single phrase's notes to fit `new_lyrics` with arbitrary add/remove chars.
 
-    Rules (Section 4.4.2):
+    Rules (Section 4.4.2 + Q04 boundary safety):
       - K == M_lyric: keep slurs intact, 1:1 replace lyric chars & pinyin.
       - K > M_lyric (Add):
           1) Convert longest existing `slur` ("-") notes to `lyric` first.
@@ -160,35 +257,59 @@ def reflow_phrase_notes(
       - K < M_lyric (Remove):
           1) Merge adjacent same-pitch short fragment notes if possible.
           2) Convert trailing / shortest transitional lyric notes into `slur` ("-").
+      - Never allows any note or phrase end to cross `next_phrase_start`.
     """
     updated = copy.deepcopy(phrase)
     phrase_id = str(updated.get("id") or "phr")
+    p_start = float(updated.get("start") or 0.0)
+    raw_end = float(updated.get("end") or p_start)
+    upper_bound = min(raw_end, float(next_phrase_start)) if next_phrase_start is not None else None
     notes: list[dict[str, Any]] = [copy.deepcopy(n) for n in (updated.get("notes") or [])]
+
+    if upper_bound is not None:
+        updated["end"] = round(max(p_start, upper_bound), 4)
+        for n in notes:
+            if float(n.get("end") or 0.0) > upper_bound:
+                n["end"] = round(upper_bound, 4)
+            if float(n.get("start") or 0.0) > float(n.get("end") or 0.0):
+                n["start"] = float(n.get("end") or 0.0)
 
     chars = extract_singable_chars(new_lyrics)
     k = len(chars)
     updated["new_lyrics"] = "".join(chars)
     updated["dirty"] = True
+    lang = detect_lyrics_language("".join(chars), requested_language=str(updated.get("lyrics_language") or ""))
+    updated["lyrics_language"] = lang
+    updated["lyrics_revision"] = int(phrase.get("lyrics_revision") or 0) + 1
+    if mark_confirmed and k > 0:
+        updated["lyrics_source"] = "confirmed"
+        updated["lyrics_confirmed"] = True
+        updated["pronunciation_verified"] = bool(lang == "zh")
 
     if not notes:
         if k > 0:
-            p_start = float(updated.get("start") or 0.0)
             p_end = float(updated.get("end") or (p_start + k * 0.35))
-            step = max(MIN_SPLIT_DURATION, (p_end - p_start) / k)
+            if upper_bound is not None:
+                p_end = min(p_end, upper_bound)
+            avail = max(0.05, p_end - p_start)
+            step = avail / k if upper_bound is not None else max(MIN_SPLIT_DURATION, avail / k)
             pinyins, tones = lyrics_to_pinyins(chars)
             notes = [
                 {
                     "id": f"{phrase_id}_n{i + 1:03d}",
                     "start": round(p_start + i * step, 3),
-                    "end": round(p_start + (i + 1) * step, 3),
+                    "end": round(min(p_end, p_start + (i + 1) * step) if upper_bound is not None else (p_start + (i + 1) * step), 3),
                     "midi": 60,
                     "char": ch,
                     "pinyin": py,
+                    "tone": int(tones[i]) if i < len(tones) else 5,
                     "type": "lyric",
                 }
                 for i, (ch, py) in enumerate(zip(chars, pinyins))
             ]
             updated["notes"] = notes
+            if notes:
+                updated["end"] = min(float(notes[-1]["end"]), upper_bound) if upper_bound is not None else float(notes[-1]["end"])
             return updated, detect_daozi_warnings(notes, tones)
         return updated, []
 
@@ -307,11 +428,15 @@ def reflow_phrase_notes(
             n["char"] = "-"
             n["pinyin"] = "-"
             n["tone"] = 0
+        if upper_bound is not None and float(n.get("end") or 0.0) > upper_bound:
+            n["end"] = round(upper_bound, 4)
 
     orig_clean = "".join(extract_singable_chars(str(phrase.get("orig_lyrics") or "")))
     new_clean = "".join(use_chars)
     updated["lyric_modified"] = bool(orig_clean and new_clean != orig_clean)
     updated["notes"] = _renumber_note_ids(phrase_id, notes)
+    if notes and upper_bound is not None:
+        updated["end"] = round(min(upper_bound, max(float(n["end"]) for n in notes)), 4)
     warnings = detect_daozi_warnings(updated["notes"], tones)
     return updated, warnings
 
@@ -321,12 +446,13 @@ def reflow_score_phrase(
     phrase_id: str,
     new_lyrics: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Update a target phrase inside a full `VocalScore` dict."""
+    """Update a target phrase inside a full `VocalScore` dict without crossing the next phrase."""
     out = copy.deepcopy(score)
     phrases = out.get("phrases") or []
     for idx, phr in enumerate(phrases):
         if str(phr.get("id")) == str(phrase_id):
-            new_phr, warnings = reflow_phrase_notes(phr, new_lyrics)
+            next_start = float(phrases[idx + 1]["start"]) if (idx + 1 < len(phrases) and phrases[idx + 1].get("start") is not None) else None
+            new_phr, warnings = reflow_phrase_notes(phr, new_lyrics, next_phrase_start=next_start)
             phrases[idx] = new_phr
             out["phrases"] = phrases
             return out, warnings

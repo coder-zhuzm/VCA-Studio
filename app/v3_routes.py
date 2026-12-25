@@ -109,6 +109,11 @@ class V3ForceResingPhraseRequest(BaseModel):
     expected_version: int | None = None
 
 
+class V3LyricsPreflightRequest(BaseModel):
+    phrase_id: str
+    new_lyrics: str = ""
+
+
 class V3ExportRequest(BaseModel):
     label: str = ""
     output_dir: str = ""
@@ -637,6 +642,28 @@ def register_v3_routes(
         v3_hub.publish_threadsafe({"type": "v3_cover_update", "cover": _attach_cover_view_fields(repo, updated)})
         return {"ok": True, "undone": True, "cover": _attach_cover_view_fields(repo, updated, include_score=True)}
 
+    @router.post("/covers/{cover_id}/lyrics_preflight")
+    def api_v3_lyrics_preflight(cover_id: str, req: V3LyricsPreflightRequest) -> dict[str, Any]:
+        """Pre-check phrase capacity, adjustable time range, and character validity before lyric editing."""
+        cov = repo.get_v3_cover(cover_id)
+        if cov is None:
+            raise HTTPException(status_code=404, detail="Cover task not found")
+        proj = repo.get_project(cov["project_id"])
+        phrases = (proj or {}).get("score", {}).get("phrases") or []
+        if not phrases:
+            raise HTTPException(status_code=400, detail="当前任务尚未生成乐句信息")
+        idx = next((i for i, p in enumerate(phrases) if str(p.get("id")) == req.phrase_id), None)
+        if idx is None:
+            raise HTTPException(status_code=404, detail=f"未找到乐句: {req.phrase_id}")
+        next_start = (
+            float(phrases[idx + 1]["start"])
+            if (idx + 1 < len(phrases) and phrases[idx + 1].get("start") is not None)
+            else None
+        )
+        from app.services.score_reflow import preflight_lyric_reflow
+
+        return preflight_lyric_reflow(phrases[idx], req.new_lyrics, next_phrase_start=next_start)
+
     @router.post("/covers/{cover_id}/resing_phrase")
     def api_v3_force_resing_phrase(cover_id: str, req: V3ForceResingPhraseRequest) -> dict[str, Any]:
         """Force-generate candidate B for ANY phrase (even with unchanged lyrics/pitch) without touching A."""
@@ -648,9 +675,16 @@ def register_v3_routes(
             raise HTTPException(status_code=400, detail="当前任务尚未生成乐句信息，无法单句重唱")
 
         score = copy.deepcopy(proj["score"])
-        target_phrase = next((p for p in score["phrases"] if str(p.get("id")) == req.phrase_id), None)
-        if target_phrase is None:
+        phrases_list = score["phrases"]
+        target_idx = next((i for i, p in enumerate(phrases_list) if str(p.get("id")) == req.phrase_id), None)
+        if target_idx is None:
             raise HTTPException(status_code=404, detail=f"未找到乐句: {req.phrase_id}")
+        target_phrase = phrases_list[target_idx]
+        next_phrase_start = (
+            float(phrases_list[target_idx + 1]["start"])
+            if (target_idx + 1 < len(phrases_list) and phrases_list[target_idx + 1].get("start") is not None)
+            else None
+        )
 
         if req.expected_version is not None and req.expected_version != cov["version"]:
             raise HTTPException(409, "任务已更新，请刷新后重试。")
@@ -658,15 +692,29 @@ def register_v3_routes(
         if is_lyric_edit:
             if req.action not in RESING or not (req.new_lyrics or "").strip():
                 raise HTTPException(422, "改词未完成：改词时请选择 SoulX 并填写完整歌词。")
-            from app.services.score_reflow import reflow_score_phrase
+            from app.services.score_reflow import preflight_lyric_reflow, reflow_score_phrase
+
+            pf = preflight_lyric_reflow(
+                target_phrase,
+                (req.new_lyrics or "").strip(),
+                next_phrase_start=next_phrase_start,
+            )
+            if not pf["ok"]:
+                warn = pf.get("warning") or "新歌词超出当前句可容纳范围，请精简字数或调整范围。"
+                raise HTTPException(422, f"改词未完成：{warn}")
 
             score, _ = reflow_score_phrase(score, req.phrase_id, (req.new_lyrics or "").strip())
             target_phrase = next(p for p in score["phrases"] if str(p.get("id")) == req.phrase_id)
 
             target_phrase["lyrics_source"] = "confirmed"
+            target_phrase["lyrics_confirmed"] = True
 
         if req.action in RESING:
-            l_check = evaluate_lyrics(target_phrase, is_lyric_edit=is_lyric_edit)
+            l_check = evaluate_lyrics(
+                target_phrase,
+                is_lyric_edit=is_lyric_edit,
+                next_phrase_start=next_phrase_start,
+            )
             if not l_check["ok"]:
                 raise HTTPException(422, str(l_check["message"]))
         target_phrase["user_action"] = req.action

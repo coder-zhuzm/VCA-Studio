@@ -395,6 +395,21 @@ def diagnose_cover_phrases(
                 suggested_action = "clean_local"
                 reason = "句缘存在较明显残响/底噪，建议尝试温和局部衰减（保留气口与淡入淡出）"
 
+        # Q04: if suggested_action requires Mandarin SVS but lyrics are unconfirmed / missing / unsupported,
+        # proactively degrade to keep_direct or rvc_retry (never claim "确定漏词" from spectral anomalies).
+        from vca_candidate import RESING, evaluate_lyrics
+
+        lyric_eval: dict[str, Any] | None = None
+        if suggested_action in RESING:
+            next_start = float(phrases[idx + 1]["start"]) if (idx + 1 < len(phrases) and phrases[idx + 1].get("start") is not None) else None
+            lyric_eval = evaluate_lyrics(phrase, next_phrase_start=next_start)
+            if not lyric_eval["ok"]:
+                fallback_act = str(lyric_eval.get("recommended_fallback") or "keep_direct")
+                if fallback_act == "rvc_retry" and dir_wav is None:
+                    fallback_act = "keep_direct"
+                suggested_action = fallback_act
+                reason = f"{reason}；{lyric_eval['message']}"
+
         metrics: dict[str, Any] = {
             "src_rms": round(src_rms, 4),
             "direct_rms": round(dir_rms, 4),
@@ -406,6 +421,8 @@ def diagnose_cover_phrases(
             "octave_jumps": f0_stats["octave_jumps"],
             "chars_per_sec": round(chars_per_sec, 2),
         }
+        if lyric_eval is not None and not lyric_eval["ok"]:
+            metrics["lyric_gate_code"] = str(lyric_eval.get("code") or "")
         # Only emit similarity metric when an explicit reference singer recording is provided
         if has_singer_ref:
             metrics["reference_sample_provided"] = True
@@ -417,6 +434,9 @@ def diagnose_cover_phrases(
                 "start": round(p_start, 3),
                 "end": round(p_end, 3),
                 "lyrics": lyrics,
+                "lyrics_source": str(phrase.get("lyrics_source") or ""),
+                "lyrics_language": str(phrase.get("lyrics_language") or ""),
+                "lyrics_confirmed": phrase.get("lyrics_confirmed"),
                 "issue_type": issue_type,
                 "reason": reason,
                 "severity": severity,
