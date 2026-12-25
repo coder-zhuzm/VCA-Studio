@@ -19,7 +19,7 @@ from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Reques
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from vca_candidate import RESING, check_candidate, lyric_error, retry_params
+from vca_candidate import RESING, evaluate_candidate, evaluate_lyrics, retry_params
 from vca_trace import build_audio_checkpoint, file_sha256_digest, is_diagnostics_trace_enabled, localize_first_fault
 
 from app.db.repo import SQLiteRepo, utc_now
@@ -294,20 +294,35 @@ def _resolve_take_for_phrase(
     return manifest_entry, cur_phrase
 
 
-def _require_candidate(cover: dict, cand: dict, phrase: dict | None = None) -> None:
+def _require_candidate(
+    cover: dict,
+    cand: dict,
+    phrase: dict | None = None,
+    *,
+    is_lyric_edit: bool = False,
+) -> dict[str, Any]:
     """Never promote a missing, silent or truncated take, including legacy candidates."""
     if not cand.get("wav_path"):
-        raise HTTPException(422, "本次未生成可用的候选 B，请保留直出 A。")
-    if phrase and phrase.get("notes") and cand.get("action") in RESING:
-        if reason := lyric_error(phrase):
-            raise HTTPException(422, reason)
+        msg = "改词未完成：本次未生成可用的候选 B，请保留直出 A。" if is_lyric_edit else "本次未生成可用的候选 B，请保留直出 A。"
+        raise HTTPException(422, msg)
     timing = phrase if phrase and "start" in phrase and "end" in phrase else cand
     start = float(timing.get("start") or 0)
     duration = float(timing.get("end") or 0) - start
-    ok, reason = check_candidate(Path(cand["wav_path"]), duration,
-                                 (cover.get("artifacts") or {}).get("direct_vocal_a"), start)
-    if not ok:
-        raise HTTPException(422, f"{reason}，请保留直出 A 或重新生成。")
+    check_res = evaluate_candidate(
+        Path(cand["wav_path"]),
+        duration,
+        direct_a=(cover.get("artifacts") or {}).get("direct_vocal_a") or "",
+        start=start,
+        phrase=phrase,
+        action=str(cand.get("action") or ""),
+        is_lyric_edit=is_lyric_edit,
+    )
+    if not check_res["ok"]:
+        msg = str(check_res["message"])
+        if check_res["code"] in ("lyrics_unconfirmed", "lyric_reflow_incomplete"):
+            raise HTTPException(422, msg)
+        raise HTTPException(422, f"{msg}，请保留直出 A 或重新生成。")
+    return check_res
 
 
 def register_v3_routes(
@@ -639,19 +654,21 @@ def register_v3_routes(
 
         if req.expected_version is not None and req.expected_version != cov["version"]:
             raise HTTPException(409, "任务已更新，请刷新后重试。")
-        if req.new_lyrics is not None:
-            if req.action not in RESING or not req.new_lyrics.strip():
-                raise HTTPException(422, "改词时请选择 SoulX 并填写完整歌词。")
+        is_lyric_edit = req.new_lyrics is not None
+        if is_lyric_edit:
+            if req.action not in RESING or not (req.new_lyrics or "").strip():
+                raise HTTPException(422, "改词未完成：改词时请选择 SoulX 并填写完整歌词。")
             from app.services.score_reflow import reflow_score_phrase
 
-            score, _ = reflow_score_phrase(score, req.phrase_id, req.new_lyrics.strip())
+            score, _ = reflow_score_phrase(score, req.phrase_id, (req.new_lyrics or "").strip())
             target_phrase = next(p for p in score["phrases"] if str(p.get("id")) == req.phrase_id)
 
             target_phrase["lyrics_source"] = "confirmed"
 
         if req.action in RESING:
-            if reason := lyric_error(target_phrase):
-                raise HTTPException(422, reason)
+            l_check = evaluate_lyrics(target_phrase, is_lyric_edit=is_lyric_edit)
+            if not l_check["ok"]:
+                raise HTTPException(422, str(l_check["message"]))
         target_phrase["user_action"] = req.action
         target_phrase["dirty"] = True
 
@@ -698,19 +715,24 @@ def register_v3_routes(
                 cover_id=cover_id,
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"单句重做失败（原直出 A 未受影响）: {exc}") from exc
+            prefix = "改词未完成（原直出 A 仍可听）" if is_lyric_edit else "单句重做失败（原直出 A 未受影响）"
+            raise HTTPException(status_code=422 if is_lyric_edit else 400, detail=f"{prefix}: {exc}") from exc
 
         candidate = (res.get("candidate_manifest") or {}).get(req.phrase_id)
         skipped = (res.get("skipped_reasons") or {}).get(req.phrase_id)
         if skipped or not candidate or candidate.get("action") != req.action:
-            raise HTTPException(422, skipped or "本次未生成指定候选，已保留直出 A。")
-        _require_candidate(cov, candidate, target_phrase)
+            base_msg = skipped or "本次未生成指定候选，已保留直出 A。"
+            if is_lyric_edit and "改词未完成" not in base_msg:
+                base_msg = f"改词未完成：{base_msg}"
+            raise HTTPException(422, base_msg)
+        check_res = _require_candidate(cov, candidate, target_phrase, is_lyric_edit=is_lyric_edit)
         take_rec = _build_take_record(
             cover_id=cover_id,
             phrase_id=req.phrase_id,
             take_id=attempt,
             cand=candidate,
             phrase=target_phrase,
+            check_result=check_res,
         )
         manifest = dict(artifacts.get("candidate_manifest") or {})
         manifest[req.phrase_id] = take_rec
@@ -726,6 +748,7 @@ def register_v3_routes(
             p_traces = dict(artifacts.get("phrase_traces") or {})
             tr = copy.deepcopy(res["phrase_traces"][req.phrase_id])
             tr["take_id"] = attempt
+            tr["candidate_check"] = check_res
             p_start = float(target_phrase.get("start") or 0.0)
             p_end = float(target_phrase.get("end") or p_start)
             cps = tr.setdefault("checkpoints", {})
@@ -747,25 +770,30 @@ def register_v3_routes(
         diagnostics = copy.deepcopy(cov.get("diagnostics") or [])
         existing_diag = next((d for d in diagnostics if str(d.get("phrase_id")) == req.phrase_id), None)
         if existing_diag is None:
-            diagnostics.append(
-                {
-                    "phrase_id": req.phrase_id,
-                    "start": float(target_phrase.get("start") or 0.0),
-                    "end": float(target_phrase.get("end") or 0.0),
-                    "lyrics": str(target_phrase.get("new_lyrics") or target_phrase.get("orig_lyrics") or ""),
-                    "issue_type": "manual_resing",
-                    "reason": f"手动指定重做（{req.action}）",
-                    "severity": "medium",
-                    "suggested_action": req.action,
-                    "flagged": True,
-                    "candidate_ready": req.phrase_id in manifest,
-                }
-            )
+            new_diag: dict[str, Any] = {
+                "phrase_id": req.phrase_id,
+                "start": float(target_phrase.get("start") or 0.0),
+                "end": float(target_phrase.get("end") or 0.0),
+                "lyrics": str(target_phrase.get("new_lyrics") or target_phrase.get("orig_lyrics") or ""),
+                "issue_type": "manual_resing",
+                "reason": f"手动指定重做（{req.action}）",
+                "severity": "medium",
+                "suggested_action": req.action,
+                "flagged": True,
+                "candidate_ready": req.phrase_id in manifest,
+            }
+            if check_res.get("a_needs_review"):
+                new_diag["a_needs_review"] = True
+                new_diag["a_review_reason"] = str(check_res.get("a_review_reason") or "直出 A 异常，请复核")
+            diagnostics.append(new_diag)
         else:
             existing_diag["lyrics"] = target_phrase.get("new_lyrics") or target_phrase.get("orig_lyrics") or ""
             existing_diag["flagged"] = True
             existing_diag["suggested_action"] = req.action
             existing_diag["candidate_ready"] = req.phrase_id in manifest
+            if check_res.get("a_needs_review"):
+                existing_diag["a_needs_review"] = True
+                existing_diag["a_review_reason"] = str(check_res.get("a_review_reason") or "直出 A 异常，请复核")
 
         try:
             updated = repo.update_v3_cover(
@@ -783,6 +811,8 @@ def register_v3_routes(
         return {
             "ok": True,
             "take_id": attempt,
+            "check_result": check_res,
+            "a_needs_review": bool(check_res.get("a_needs_review")),
             "candidate": manifest.get(req.phrase_id),
             "cover": _attach_cover_view_fields(repo, updated, include_score=True),
         }

@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 import soundfile as sf
 
-from vca_candidate import RESING, check_candidate as _check_candidate_quality, lyric_error, retry_params
+from vca_candidate import RESING, evaluate_candidate, evaluate_lyrics, retry_params
 from vca_trace import (
     build_audio_checkpoint,
     build_not_applicable_checkpoint,
@@ -119,15 +119,18 @@ def run_v3_local_refine_pipeline(
         # Respect explicit user_action over auto suggestion
         act = str(phrase.get("user_action") or d.get("suggested_action") or "keep_direct").strip().lower()
         tr = _init_trace(pid, phrase, d, act)
-        if act in RESING and (reason := lyric_error(phrase)):
-            skipped_reasons[pid] = reason
-            d["candidate_ready"] = False
-            tr["lyrics"]["error"] = reason
-            tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
-                "pre_rvc_guide", reason="blocked_by_lyrics"
-            )
-            tr.update(localize_first_fault(tr))
-            continue
+        if act in RESING:
+            l_check = evaluate_lyrics(phrase)
+            if not l_check["ok"]:
+                skipped_reasons[pid] = str(l_check["message"])
+                d["candidate_ready"] = False
+                tr["lyrics"]["error"] = str(l_check["message"])
+                tr["candidate_check"] = l_check
+                tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
+                    "pre_rvc_guide", reason="blocked_by_lyrics"
+                )
+                tr.update(localize_first_fault(tr))
+                continue
         if act == "keep_direct":
             continue
         if act == "rvc_retry":
@@ -139,102 +142,134 @@ def run_v3_local_refine_pipeline(
     soulx_needed = any(a in ("resing_f0", "resing_midi") for a in action_groups)
     soulx_missing_only = False
 
+    def _run_render_subset(act_name: str, sub_items: list[dict[str, Any]], batch_dir: Path) -> None:
+        pids = [str(d["phrase_id"]) for d in sub_items]
+        res = run_svs_render_pipeline(
+            {
+                "score": score,
+                "phrase_ids": pids,
+                "phrase_actions": {pid: act_name for pid in pids},
+                "candidate_only": True,
+                "fallback_to_keep_direct_on_error": True,
+                "cache_dir": str(batch_dir),
+                "output_vocal_path": direct_vocal_a_path or str(batch_dir / "_unused_master.wav"),
+                "reference_vocal_path": reference_vocal_path,
+                "model_id": model_id,
+                "model_version": model_version,
+                "rvc_checkpoint_path": rvc_ckpt,
+                "rvc_index_path": rvc_index,
+                "index_rate": float(preset.get("index_rate", 0.70)),
+                "protect": float(preset.get("protect", 0.33)),
+                "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
+                "models_cache_dir": models_cache_dir,
+                "device": device,
+                "diagnostics_trace": diagnostics_trace,
+                "trace_dir": trace_dir,
+            }
+        )
+        skipped_reasons.update(res.get("skipped_reasons") or {})
+        raw_manifest = res.get("candidate_manifest") or {}
+        svs_traces = res.get("phrase_traces") or {}
+        svs_checks = res.get("phrase_checks") or {}
+        for d in sub_items:
+            pid = str(d["phrase_id"])
+            tr = phrase_traces.get(pid)
+            if tr is not None and pid in svs_traces:
+                tr["checkpoints"].update((svs_traces[pid] or {}).get("checkpoints") or {})
+                if (svs_traces[pid] or {}).get("candidate_check"):
+                    tr["candidate_check"] = svs_traces[pid]["candidate_check"]
+            cand = raw_manifest.get(pid)
+            if not cand or pid in skipped_reasons:
+                d["candidate_ready"] = False
+                if pid not in skipped_reasons:
+                    skipped_reasons[pid] = "未能生成有效候选，保留直出 A"
+                if tr is not None:
+                    if pid in svs_checks:
+                        tr["candidate_check"] = svs_checks[pid]
+                    tr.update(localize_first_fault(tr))
+                continue
+            p_start = float(d.get("start", cand.get("start") or 0.0))
+            p_end = float(d.get("end", cand.get("end") or p_start))
+            exp_dur = max(0.1, p_end - p_start)
+            phrase_snap = copy.deepcopy(phrases_by_id.get(pid) or {})
+            check_res = evaluate_candidate(
+                Path(cand["wav_path"]),
+                exp_dur,
+                direct_a=direct_vocal_a_path,
+                start=p_start,
+                phrase=phrase_snap,
+                action=act_name,
+            )
+            if check_res.get("a_needs_review"):
+                d["a_needs_review"] = True
+                d["a_review_reason"] = str(check_res.get("a_review_reason") or "直出 A 异常，请复核")
+            if check_res["ok"]:
+                take_id = f"take_{uuid.uuid4().hex[:12]}"
+                c_path = Path(cand["wav_path"])
+                enriched = {
+                    **cand,
+                    "take_id": take_id,
+                    "content_digest": file_sha256_digest(c_path, prefix_len=0),
+                    "span": _build_span(c_path, p_start, p_end),
+                    "lyrics_snapshot": {
+                        "orig_lyrics": str(phrase_snap.get("orig_lyrics") or ""),
+                        "new_lyrics": str(phrase_snap.get("new_lyrics") or ""),
+                        "lyrics_source": str(phrase_snap.get("lyrics_source") or ""),
+                    },
+                    "score_snapshot": phrase_snap,
+                    "check_result": check_res,
+                }
+                candidate_manifest[pid] = enriched
+                d["candidate_ready"] = True
+                if tr is not None:
+                    tr["take_id"] = take_id
+                    tr["candidate_check"] = check_res
+                    tr.update(localize_first_fault(tr))
+            else:
+                d["candidate_ready"] = False
+                skipped_reasons[pid] = str(check_res["message"])
+                if tr is not None:
+                    tr["candidate_check"] = check_res
+                    tr.update(localize_first_fault(tr))
+
     # Process each action group in batch (single model load per batch, strictly candidate_only=True)
     # Write each run into a unique attempt directory so earlier takes are NEVER overwritten.
     total_groups = max(1, len(action_groups))
     for g_idx, (act, items) in enumerate(action_groups.items()):
-        pids = [str(d["phrase_id"]) for d in items]
         batch_attempt = f"auto_{uuid.uuid4().hex[:12]}"
         batch_dir = candidates_dir / batch_attempt
         batch_dir.mkdir(parents=True, exist_ok=True)
         if progress_cb:
             pct = 10.0 + 80.0 * (g_idx / total_groups)
-            progress_cb("local_refine", pct, f"批量生成 {len(pids)} 句局部候选（模式: {act}）...", "info")
+            progress_cb("local_refine", pct, f"批量生成 {len(items)} 句局部候选（模式: {act}）...", "info")
 
         try:
-            res = run_svs_render_pipeline(
-                {
-                    "score": score,
-                    "phrase_ids": pids,
-                    "phrase_actions": {pid: act for pid in pids},
-                    "candidate_only": True,
-                    "fallback_to_keep_direct_on_error": True,
-                    "cache_dir": str(batch_dir),
-                    "output_vocal_path": direct_vocal_a_path or str(batch_dir / "_unused_master.wav"),
-                    "reference_vocal_path": reference_vocal_path,
-                    "model_id": model_id,
-                    "model_version": model_version,
-                    "rvc_checkpoint_path": rvc_ckpt,
-                    "rvc_index_path": rvc_index,
-                    "index_rate": float(preset.get("index_rate", 0.70)),
-                    "protect": float(preset.get("protect", 0.33)),
-                    "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
-                    "models_cache_dir": models_cache_dir,
-                    "device": device,
-                    "diagnostics_trace": diagnostics_trace,
-                    "trace_dir": trace_dir,
-                }
-            )
-            skipped_reasons.update(res.get("skipped_reasons") or {})
-            raw_manifest = res.get("candidate_manifest") or {}
-            svs_traces = res.get("phrase_traces") or {}
-            for d in items:
-                pid = str(d["phrase_id"])
-                tr = phrase_traces.get(pid)
-                if tr is not None and pid in svs_traces:
-                    tr["checkpoints"].update((svs_traces[pid] or {}).get("checkpoints") or {})
-                cand = raw_manifest.get(pid)
-                if not cand or pid in skipped_reasons:
-                    d["candidate_ready"] = False
-                    if pid not in skipped_reasons:
-                        skipped_reasons[pid] = "未能生成有效候选，保留直出 A"
-                    if tr is not None:
-                        tr.update(localize_first_fault(tr))
-                    continue
-                p_start = float(d.get("start", cand.get("start") or 0.0))
-                p_end = float(d.get("end", cand.get("end") or p_start))
-                exp_dur = max(0.1, p_end - p_start)
-                ok_q, q_reason = _check_candidate_quality(
-                    Path(cand["wav_path"]), exp_dur, direct_vocal_a_path, p_start
-                )
-                if ok_q:
-                    take_id = f"take_{uuid.uuid4().hex[:12]}"
-                    c_path = Path(cand["wav_path"])
-                    phrase_snap = copy.deepcopy(phrases_by_id.get(pid) or {})
-                    enriched = {
-                        **cand,
-                        "take_id": take_id,
-                        "content_digest": file_sha256_digest(c_path, prefix_len=0),
-                        "span": _build_span(c_path, p_start, p_end),
-                        "lyrics_snapshot": {
-                            "orig_lyrics": str(phrase_snap.get("orig_lyrics") or ""),
-                            "new_lyrics": str(phrase_snap.get("new_lyrics") or ""),
-                            "lyrics_source": str(phrase_snap.get("lyrics_source") or ""),
-                        },
-                        "score_snapshot": phrase_snap,
-                        "check_result": {"ok": True, "code": "ok", "message": ""},
-                    }
-                    candidate_manifest[pid] = enriched
-                    d["candidate_ready"] = True
-                    if tr is not None:
-                        tr["take_id"] = take_id
-                        tr["candidate_check"] = {"ok": True, "code": "ok", "message": ""}
-                        tr.update(localize_first_fault(tr))
-                else:
-                    d["candidate_ready"] = False
-                    skipped_reasons[pid] = q_reason
-                    if tr is not None:
-                        tr["candidate_check"] = {"ok": False, "code": "new_dropout", "message": q_reason}
-                        tr.update(localize_first_fault(tr))
+            _run_render_subset(act, items, batch_dir)
         except Exception as exc:
-            for d in items:
-                pid = str(d["phrase_id"])
-                d["candidate_ready"] = False
-                skipped_reasons[pid] = f"候选生成失败（保留直出 A）: {exc}"
-                tr = phrase_traces.get(pid)
-                if tr is not None:
-                    tr["candidate_check"] = {"ok": False, "code": "render_error", "message": str(exc)}
-                    tr.update(localize_first_fault(tr))
+            if len(items) > 1:
+                # Q03: isolate single-phrase failures so sibling phrases in the batch can still succeed
+                for item in items:
+                    pid = str(item["phrase_id"])
+                    iso_dir = candidates_dir / f"iso_{uuid.uuid4().hex[:10]}"
+                    iso_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        _run_render_subset(act, [item], iso_dir)
+                    except Exception as sub_exc:
+                        item["candidate_ready"] = False
+                        skipped_reasons[pid] = f"候选生成失败（保留直出 A）: {sub_exc}"
+                        tr = phrase_traces.get(pid)
+                        if tr is not None:
+                            tr["candidate_check"] = {"ok": False, "code": "render_error", "message": str(sub_exc)}
+                            tr.update(localize_first_fault(tr))
+            else:
+                for d in items:
+                    pid = str(d["phrase_id"])
+                    d["candidate_ready"] = False
+                    skipped_reasons[pid] = f"候选生成失败（保留直出 A）: {exc}"
+                    tr = phrase_traces.get(pid)
+                    if tr is not None:
+                        tr["candidate_check"] = {"ok": False, "code": "render_error", "message": str(exc)}
+                        tr.update(localize_first_fault(tr))
 
     if soulx_needed and not candidate_manifest and not _has_soulx_backend(models_cache_dir):
         if any("SoulX-Singer" in r for r in skipped_reasons.values()):

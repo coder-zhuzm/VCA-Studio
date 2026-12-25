@@ -24,6 +24,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from vca_candidate import evaluate_guide_audio
 from vca_trace import (
     build_audio_checkpoint,
     build_not_applicable_checkpoint,
@@ -954,6 +955,7 @@ def run_svs_render_pipeline(
     clips_for_stitch: list[tuple[float, float, Path]] = []
     candidate_manifest: dict[str, dict[str, Any]] = {}
     skipped_reasons: dict[str, str] = {}
+    phrase_checks: dict[str, dict[str, Any]] = {}
     diagnostics_trace = is_diagnostics_trace_enabled(payload.get("diagnostics_trace"))
     trace_dir = Path(str(payload.get("trace_dir") or (cache_dir / "_trace"))).expanduser().resolve()
     phrase_traces: dict[str, dict[str, Any]] = {}
@@ -1278,6 +1280,21 @@ def run_svs_render_pipeline(
                         slice_path=slice_p,
                     )
 
+                    # Q03: If the guide vocal already failed (silent/empty/corrupt/bad duration),
+                    # skip downstream RMVPE/ContentVec/FAISS/RVC compute immediately!
+                    if candidate_only or fallback_to_keep_direct:
+                        g_check = evaluate_guide_audio(
+                            guide_wav,
+                            TARGET_SR,
+                            expected_duration=max(0.1, p_end - p_start),
+                            start=p_start,
+                        )
+                        if not g_check["ok"]:
+                            skipped_reasons[pid] = str(g_check["message"])
+                            phrase_checks[pid] = g_check
+                            tr["candidate_check"] = g_check
+                            continue
+
                     backends_used.add(backend)
                     pending_items.append((idx, phrase, cache_wav, guide_wav, action, sha, backend, eff_params))
                     if progress_cb and not backend.startswith("soulx_singer"):
@@ -1292,6 +1309,27 @@ def run_svs_render_pipeline(
         pending_items.sort(key=lambda item: item[0])
 
     if not clips_for_stitch and not pending_items:
+        if (candidate_only or fallback_to_keep_direct) and skipped_reasons:
+            return {
+                "output_vocal_path": "",
+                "is_partial_preview": True,
+                "candidate_only": candidate_only,
+                "candidate_manifest": candidate_manifest,
+                "skipped_reasons": skipped_reasons,
+                "phrase_traces": phrase_traces,
+                "phrase_checks": phrase_checks,
+                "score": score,
+                "rendered_phrases": 0,
+                "cache_hits": cache_hits,
+                "svs_backends": sorted(backends_used),
+                "rvc_applied": False,
+                "rvc_backends": [],
+                "rvc_device": "",
+                "rvc_precision": "",
+                "peak_vram_gb": 0.0,
+                "f0_backends": [],
+                "feature_backends": [],
+            }
         raise ValueError("未找到需要渲染的目标乐句。")
 
     def _write_cache_wav_atomic(target: Path, data: np.ndarray) -> None:
@@ -1436,74 +1474,79 @@ def run_svs_render_pipeline(
                 zip(pending_items, f0_list, orig_feats_list, blended_feats_list)
             ):
                 t_rvc0 = time.perf_counter()
-                orig_f100 = np.repeat(orig_f50, 2, axis=0)
-                blend_f100 = np.repeat(blend_f50, 2, axis=0)
-                n_align = max(4, min(len(blend_f100), len(f0)))
-                if len(blend_f100) < n_align:
-                    blend_f100 = np.pad(blend_f100, ((0, n_align - len(blend_f100)), (0, 0)), mode="edge")
-                    orig_f100 = np.pad(orig_f100, ((0, n_align - len(orig_f100)), (0, 0)), mode="edge")
-                if len(f0) < n_align:
-                    f0 = np.pad(f0, (0, n_align - len(f0)), mode="edge")
-                feats_100 = _apply_protect_blend(orig_f100, blend_f100, f0, protect=eff_params["protect"])
-                f0_100 = f0[: len(feats_100)]
-
-                if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
-                    synth, model_sr, phrase_peak_vram_gb = _synthesize_with_rvc_v2_net(
-                        ckpt, feats_100, f0_100, device=dev, use_fp16=use_fp16
-                    )
-                    peak_vram_gb = max(peak_vram_gb, float(phrase_peak_vram_gb or 0.0))
-                    rvc_applied = True
-                    rvc_b = rvc_meta["backend"]
-                    rvc_backends_used.add(rvc_b)
-                    if model_sr != TARGET_SR:
-                        gcd = int(np.gcd(model_sr, TARGET_SR))
-                        synth = signal.resample_poly(synth, TARGET_SR // gcd, model_sr // gcd).astype(np.float32)
-                elif _allow_test_fallback() and not require_rvc:
-                    synth = guide_wav
-                    rvc_b = "test_fallback_bypass"
-                    rvc_backends_used.add(rvc_b)
-                else:
-                    raise ValueError(f"无效的 RVC v2 权重文件，无法执行声码器合成: {rvc_ckpt}")
-
-                if len(synth) > len(guide_wav):
-                    synth = synth[: len(guide_wav)]
-                elif len(synth) < len(guide_wav):
-                    synth = np.pad(synth, (0, len(guide_wav) - len(synth)))
-                synth = match_rms_envelope(guide_wav, synth, TARGET_SR, rms_mix_rate=eff_params["rms_mix_rate"])
-                peak = float(np.max(np.abs(synth)) + 1e-9)
-                if peak > 0.98:
-                    synth = (synth / peak * 0.98).astype(np.float32)
-                _write_cache_wav_atomic(cache_wav, synth)
-                rvc_elapsed_ms = round((time.perf_counter() - t_rvc0) * 1000.0, 3)
                 pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
-                if not candidate_only:
-                    phrase["rendered_wav"] = str(cache_wav)
-                    phrase["dirty"] = False
-                candidate_manifest[pid] = {
-                    "phrase_id": pid,
-                    "action": action,
-                    "cache_key": sha,
-                    "wav_path": str(cache_wav),
-                    "backend": backend_name,
-                    "rvc_backend": rvc_b,
-                    "rvc_device": rvc_device,
-                    "rvc_precision": rvc_precision,
-                    "peak_vram_gb": round(peak_vram_gb, 3),
-                    "start": float(phrase["start"]),
-                    "end": float(phrase["end"]),
-                }
-                tr = _ensure_phrase_trace(phrase, action)
-                tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
-                    "candidate_b",
-                    wav_path=cache_wav,
-                    start_sec=float(phrase["start"]),
-                    end_sec=float(phrase["end"]),
-                    backend=rvc_b,
-                    elapsed_ms=rvc_elapsed_ms,
-                    is_phrase_clip=True,
-                )
-                rendered_count += 1
-                clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
+                try:
+                    orig_f100 = np.repeat(orig_f50, 2, axis=0)
+                    blend_f100 = np.repeat(blend_f50, 2, axis=0)
+                    n_align = max(4, min(len(blend_f100), len(f0)))
+                    if len(blend_f100) < n_align:
+                        blend_f100 = np.pad(blend_f100, ((0, n_align - len(blend_f100)), (0, 0)), mode="edge")
+                        orig_f100 = np.pad(orig_f100, ((0, n_align - len(orig_f100)), (0, 0)), mode="edge")
+                    if len(f0) < n_align:
+                        f0 = np.pad(f0, (0, n_align - len(f0)), mode="edge")
+                    feats_100 = _apply_protect_blend(orig_f100, blend_f100, f0, protect=eff_params["protect"])
+                    f0_100 = f0[: len(feats_100)]
+
+                    if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
+                        synth, model_sr, phrase_peak_vram_gb = _synthesize_with_rvc_v2_net(
+                            ckpt, feats_100, f0_100, device=dev, use_fp16=use_fp16
+                        )
+                        peak_vram_gb = max(peak_vram_gb, float(phrase_peak_vram_gb or 0.0))
+                        rvc_applied = True
+                        rvc_b = rvc_meta["backend"]
+                        rvc_backends_used.add(rvc_b)
+                        if model_sr != TARGET_SR:
+                            gcd = int(np.gcd(model_sr, TARGET_SR))
+                            synth = signal.resample_poly(synth, TARGET_SR // gcd, model_sr // gcd).astype(np.float32)
+                    elif _allow_test_fallback() and not require_rvc:
+                        synth = guide_wav
+                        rvc_b = "test_fallback_bypass"
+                        rvc_backends_used.add(rvc_b)
+                    else:
+                        raise ValueError(f"无效的 RVC v2 权重文件，无法执行声码器合成: {rvc_ckpt}")
+
+                    if len(synth) > len(guide_wav):
+                        synth = synth[: len(guide_wav)]
+                    elif len(synth) < len(guide_wav):
+                        synth = np.pad(synth, (0, len(guide_wav) - len(synth)))
+                    synth = match_rms_envelope(guide_wav, synth, TARGET_SR, rms_mix_rate=eff_params["rms_mix_rate"])
+                    peak = float(np.max(np.abs(synth)) + 1e-9)
+                    if peak > 0.98:
+                        synth = (synth / peak * 0.98).astype(np.float32)
+                    _write_cache_wav_atomic(cache_wav, synth)
+                    rvc_elapsed_ms = round((time.perf_counter() - t_rvc0) * 1000.0, 3)
+                    if not candidate_only:
+                        phrase["rendered_wav"] = str(cache_wav)
+                        phrase["dirty"] = False
+                    candidate_manifest[pid] = {
+                        "phrase_id": pid,
+                        "action": action,
+                        "cache_key": sha,
+                        "wav_path": str(cache_wav),
+                        "backend": backend_name,
+                        "rvc_backend": rvc_b,
+                        "rvc_device": rvc_device,
+                        "rvc_precision": rvc_precision,
+                        "peak_vram_gb": round(peak_vram_gb, 3),
+                        "start": float(phrase["start"]),
+                        "end": float(phrase["end"]),
+                    }
+                    tr = _ensure_phrase_trace(phrase, action)
+                    tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
+                        "candidate_b",
+                        wav_path=cache_wav,
+                        start_sec=float(phrase["start"]),
+                        end_sec=float(phrase["end"]),
+                        backend=rvc_b,
+                        elapsed_ms=rvc_elapsed_ms,
+                        is_phrase_clip=True,
+                    )
+                    rendered_count += 1
+                    clips_for_stitch.append((float(phrase["start"]), float(phrase["end"]), cache_wav))
+                except Exception as exc:
+                    if not fallback_to_keep_direct:
+                        raise
+                    skipped_reasons[pid] = f"RVC 单句合成失败（已隔离并保留直出 A）: {exc}"
                 if progress_cb:
                     pct = 72.0 + 18.0 * ((i_item + 1) / len(pending_items))
                     progress_cb("svs_render_phrase", pct, f"合成乐句 {phrase.get('id')} ({i_item + 1}/{len(pending_items)})...", "info")
@@ -1533,6 +1576,7 @@ def run_svs_render_pipeline(
         "candidate_manifest": candidate_manifest,
         "skipped_reasons": skipped_reasons,
         "phrase_traces": phrase_traces,
+        "phrase_checks": phrase_checks,
         "score": score,
         "rendered_phrases": rendered_count,
         "cache_hits": cache_hits,
