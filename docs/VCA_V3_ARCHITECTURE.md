@@ -1,6 +1,6 @@
-# VCA-Studio V3 架构规格、接口契约与 8 GB 实机验收手册
+# VCA-Studio V3 / V3.1 架构规格、接口契约与 8 GB 实机验收手册
 
-> **适用版本**：VCA-Studio V3（分支 `feat/v3-rollout`）  
+> **适用版本**：VCA-Studio V3.1（`main` 分支，已通过 PR #1 合并 V3 + V3.1 音质专项与一键启动入口）  
 > **硬件基准**：Windows 单卡 `8 GB` VRAM（`NVIDIA GeForce RTX 2060 SUPER`）本地离线闭环；向下 100% 兼容 V2 工程、模型库与改词工作台。  
 > **配套文档**：[README.md](../README.md) · [SOULX_SINGER_INTEGRATION.md](./SOULX_SINGER_INTEGRATION.md) · [VCA_V2_PLAN.md](./VCA_V2_PLAN.md)
 
@@ -15,8 +15,8 @@
    - `app/dispatchers/local_runner.py` 通过进程级条件变量 `_LOCAL_EXEC_COND` 串行化所有本机 Worker 子进程。
    - 无论任务来自 **V2 工作台/训练（`_run_job_async`）**、**V3 自动翻唱队列（`V3CoverOrchestrator`）** 还是 **V3 精修台手动单句重唱（`POST /api/v3/covers/{cover_id}/resing_phrase`）**，本机单卡同一时刻最多仅运行 **1 个**重算力进程；排队等待期间支持即时取消且不抢占显存。
 3. **只读母带 A 保护与纯增量兼容**：
-   - 直接换声产物 `direct_vocal_a.wav` 作为 `v1` 永久只读保留；局部精修只产出候选片段 `B`，最终导出永远写入新的版本化 WAV（`export_v2.wav`、`export_v3.wav`…），随时可回退至 `v1`。
-   - V3 仅在原有 V2 SQLite 数据库中增量新增 3 张表（`v3_covers`、`v3_model_presets`、`v3_stem_mappings`），所有 V3 音频产物写入 `projects/<id>/v3/`，绝不篡改旧 V2 工程的 `stems/` 或 `score.json`。
+   - 直接换声产物 `direct_vocal_a.wav` 作为 `v1` 永久只读保留；局部精修只产出候选片段 `B`（V3.1 按 `take_id` 独立留档并绑定内容摘要），最终导出永远写入新的版本化 WAV（`export_v2.wav`、`export_v3.wav`…），随时可回退至 `v1`。
+   - V3 在原有 V2 SQLite 数据库中增量新增 3 张核心表（`v3_covers`、`v3_model_presets`、`v3_stem_mappings`），V3.1 Q10 再增量新增 3 张本地精修曲库表（`v3_song_library`、`v3_song_library_versions`、`v3_song_voice_runs`）；所有 V3/V3.1 音频产物写入 `projects/<id>/v3/`，绝不篡改旧 V2 工程的 `stems/` 或 `score.json`。
 
 ---
 
@@ -126,8 +126,9 @@ python scripts/import_offline_bundle.py --bundle vca_offline_pack.zip --cache-di
 > **边界声明**：以下自动化测试均在无 GPU 环境完成模拟/集成回归，**不能替代** Windows `RTX 2060 SUPER 8 GB` 真实模型实机验收。
 
 1. **自动化回归基线（已通过）**：
-   - `pytest -q tests/`（含真实 `LocalSubprocessDispatcher` 端到端集成测试、V2 旧库迁移测试、并发显存互斥测试、离线护栏测试与干净主唱零误报测试）
-   - `npm --prefix web run build`（TypeScript + Vite 生产构建 0 error）
+   - `pytest -q tests/`：**143 passed, 0 failed, 1 skipped**（含真实 `LocalSubprocessDispatcher` 端到端集成测试、V2 旧库迁移测试、并发显存互斥测试、离线护栏测试、干净主唱零误报测试及 V3.1 Q01–Q12 回归与离线门禁）
+   - `npm --prefix web run build`（TypeScript + Vite 生产构建 0 error）与 `1183×820` 桌面端视口浏览器烟雾校验
+   - **一键启动入口**：Windows 可直接双击根目录 `start_vca_studio.bat`（macOS/Linux 运行 `./start_vca_studio.sh`），自动校验 `.venv`、防重复拉起、构建缺失或过期的 `web/dist` 并在 `/api/health` 就绪后打开界面
 2. **M1-03 三路 / 四路等响盲听（待 Windows 实机执行）**：
    - 准备 3 类真实样本（清晰慢歌 / 和声混响较重 / 快嘴或粤语难句，各 20～30s），可选附加 `--ace-ref`（ACE 精修 + RVC 成品参考，启用严格四路完整性与时长校验），运行：
      ```powershell
@@ -149,7 +150,7 @@ python scripts/import_offline_bundle.py --bundle vca_offline_pack.zip --cache-di
 
 ## 7. V3.1 音质专项增量架构（Q01–Q11）与 Q12 实机放行手册
 
-> **适用分支**：`feat/v3.1-quality`（基于 `3f7f212`，Q12 实机与盲听放行前严禁合入 `main`）。
+> **合入与验收状态**：V3.1 增量代码（Q01–Q11 与 Q12 离线门禁/评测工具）及一键启动脚本已由仓库负责人通过 PR #1 合并至 `main`；Windows `RTX 2060 SUPER 8 GB` 实机显存双口径与 24 组留出盲听（Q12）仍待实机执行，期间 Q10 曲库、Q11 限定区间改词与自动精修均可独立开关降级。
 
 ### 7.1 Q01–Q11 增量能力与接口一览
 
@@ -164,7 +165,7 @@ python scripts/import_offline_bundle.py --bundle vca_offline_pack.zip --cache-di
 | **Q07 决策表串行路由** | `plan_phrase_repair_route` 串行回退、跨重启自动尝试上限（单句 ≤2 / 全曲 ≤6）、结构化 `attempt_history`、`.cancelled` 短路与 OOM `release_vram()` | `worker/pipelines/auto_refine.py` / `v3_cover_orchestrator.py` |
 | **Q08 异音检测与真峰值回读** | `detect_audio_artifacts` 拆分源削波/模型尖刺/接缝爆音/持续窄带啸叫（仅标注不自动陷波）/监听回授；`measure_true_peak_dbtp` 优先 `ffmpeg ebur128` 次选 4× SciPy ITU-R BS.1770（无表计标 `未验证`） | `POST /api/v3/covers/{cover_id}/export`（`export_mode`: `vocal_pcm` \| `master_mix`） |
 | **Q09 精修台四分类与回退** | `classify_cover_phrases` 按 `待补词 / 待试听 / 保留 A / 已采用` 归类；精修台默认仅显示需判断句、展示拒收原因、仅试听等响开关、B→A 全场景回退与 409 自动刷新 | `GET /api/v3/covers/{cover_id}`（含 `review_buckets`、`phrase_review_meta`、`active_export_version`） |
-| **Q10 本地精修曲库（独立开关）** | 增量 SQLite 表 `v3_song_library` / `v3_song_library_versions` / `v3_song_voice_runs`；换音色复用干轨与人工校对跳过分离与识词，独立存储目标音色输出，支持文件变更/缺失检测、重定位与回退 | `GET / PUT /api/v3/library/enabled`、`GET / POST /api/v3/library`、`POST /api/v3/library/{song_id}/create_cover` |
+| **Q10 本地精修曲库（独立开关）** | 增量 SQLite 表 `v3_song_library` / `v3_song_library_versions` / `v3_song_voice_runs`；换音色复用干轨与人工校对跳过分离与识词，独立存储目标音色输出，支持文件变更/缺失检测、重定位与回退 | `GET / PUT /api/v3/library/enabled`、`GET / POST /api/v3/library`、`POST /api/v3/library/from_cover/{cover_id}`、`GET / PUT / DELETE /api/v3/library/{song_id}`、`POST /api/v3/library/{song_id}/relocate`、`POST /api/v3/library/{song_id}/rollback`、`POST /api/v3/library/{song_id}/create_cover` |
 | **Q11 限定区间改词（独立开关）** | `plan_bounded_lyric_edit` 与 `reflow_bounded_phrase_selection` 支持单句内选区与显式含淡化边界；`v3_audio_splice.py` 保留原 PCM 位深（16/24/32/float）与双声道并校验区间外逐采样一致 | `GET / PUT /api/v3/bounded_edit/enabled`、`lyrics_preflight` / `resing_phrase`（`edit_start` / `edit_end`） |
 
 ### 7.2 Q12 Windows RTX 2060 SUPER 8 GB 实机验收与放行步骤
@@ -183,5 +184,5 @@ python scripts/import_offline_bundle.py --bundle vca_offline_pack.zip --cache-di
    - 使用 `aggregate_q12_release_gate(...)` 汇总匿名原始记录、有效分母、失败清单与场景放行矩阵：安全项（改写 A / 采用坏 B / 导出错版本 / 未确认歌词自动重唱）必须全为 `0`；某场景仅在留出组有有效对照且改善多于退化、无新增严重失声或错词、复核耗时未升时才允许放开推荐。
 4. **独立回滚方案**：
    - **运行时秒级降级**：通过 `PUT /api/v3/library/enabled?enabled=false` 与 `PUT /api/v3/bounded_edit/enabled?enabled=false` 关闭 Q10/Q11，或界面关闭「自动精修」仅交付只读直出 A。
-   - **代码级按任务回退**：`feat/v3.1-quality` 按 Q01–Q11 单任务独立提交，可用 `git revert <commit>` 精确回退任一任务而保留其余改动。
+   - **代码级按任务回退**：V3.1 在 `feat/v3.1-quality` 上按 Q01–Q11 单任务独立提交（合并至 `main` 后仍保留完整单任务提交历史），可用 `git revert <commit>` 精确回退任一任务而保留其余改动。
 

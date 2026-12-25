@@ -1,6 +1,6 @@
 # SoulX-Singer 外置部署与对接指南
 
-> **适用范围**：VCA-Studio V3 原词局部精修（`control="melody"` F0 旋律模式） & V2 改词歌声合成（`control="score"` MIDI 乐谱模式）  
+> **适用范围**：VCA-Studio V3 / V3.1 原词局部精修（`control="melody"` F0 旋律模式）、限定区间改词（Q11） & V2 改词歌声合成（`control="score"` MIDI 乐谱模式）  
 > **实现模块**：[worker/pipelines/soulx_bridge.py](../worker/pipelines/soulx_bridge.py)、[worker/pipelines/svs_render.py](../worker/pipelines/svs_render.py)、[worker/pipelines/auto_refine.py](../worker/pipelines/auto_refine.py)  
 > **一键部署脚本（Windows）**：[scripts/setup_soulx_singer.ps1](../scripts/setup_soulx_singer.ps1)
 
@@ -117,10 +117,12 @@ export VCA_SOULX_PKGS="$EXT_ROOT/soulx_pkgs"
 - **休止与间隙 (`rest` / gap)**：间隔超过 `25ms` 自动插入 `<SP>`（`note_pitch=0, note_type=1`），并在句尾追加 `0.25s` `<SP>` 缓冲避免尾音截断，输出时再精准裁回目标时长并升采样至 `48000Hz PCM_16`。
 - **局部改词混合保真**：全曲渲染时，仅 `lyric_modified` 或 `pitch_modified` 为真的改词/改音高乐句会送入 `SoulX-Singer`；未改动乐句直接从原唱干声 `lead_dry` 切取送入 `RVC v2 (48k)`。
 
-### 5.2 V3 `control="melody"` F0 旋律局部精修与单次转调记账
+### 5.2 V3 / V3.1 `control="melody"` F0 旋律局部精修、单次转调与质检护栏
 - **配置驱动帧数对齐（`load_soulx_audio_config` + `resample_f0_to_timeline`）**：直接读取 SoulX 的 `config.yaml` 音频采样率与帧移，将 RMVPE 10ms 连续 F0 仅在浊音区间内按对数 Hz 插值重采样至目标帧数（清音帧严格保持 `0.0`），确保 prompt/target F0 长度精确匹配不越界。
 - **显式动作门控与缓存隔离**：通过 `phrase_actions`（`resing_f0` / `resing_midi` / `rvc_retry` / `clean_local` / `keep_direct` / `auto`）与 `dirty` 解耦，唱词与音高不变时仍可为指定乐句生成候选 B；缓存键绑定源音频、`.pth`、`.index` 内容摘要、时间区间、模式、预设、歌词与 F0，且开启 `candidate_only=True` 时绝不覆写母带 `direct_vocal_a.wav`。
 - **单次转调记账**：将原曲到模型舒适音区的偏置 `o` 与目标升降调 `k` 合并记账——SoulX 侧应用 `k + o`，RVC 侧应用反向 `-o`，避免两次移调叠加产生失真。
+- **V3.1 导唱预检与语言/容量护栏（Q03 / Q04）**：SoulX 产出导唱后、送入下游 RVC 前先做 `guide_pre_rvc` 质量预检，静音/截断/异常样本直接提前终止并隔离到单句，避免浪费 RVC 显存与时间；对未确认歌词或超出普通话音素覆盖的方言/未知语种乐句阻止自动普通话重唱；改词前执行容量预检防截字或越句。
+- **V3.1 限定区间局部改词（Q11，独立开关）**：开启 `bounded_edit` 后，允许在单句内指定 `edit_start` / `edit_end` 子区间及显式含淡化边界，仅重排与重唱选中区间内音符，区间外保持原 16/24/32-bit 或 float 立体声 PCM 逐采样一致。
 
 ### 5.3 常见报错排查
 
