@@ -1,13 +1,22 @@
-"""M3-02 Automatic Phrase-Level Local Refine Pipeline for VCA-Studio V3.
+"""M3-02 + Q07 Automatic Phrase-Level Local Refine Pipeline for VCA-Studio V3.
 
-Routes ONLY flagged phrases by diagnostic action (`clean_local`, `rvc_retry`, `resing_f0`,
-`resing_midi`), capped to at most 1 candidate B per phrase by default, batched by action type,
-with quality gates and strict read-only preservation of direct vocal A.
+Routes ONLY flagged phrases via the Q07 decision table (`clean_local`, `rvc_retry`, `resing_f0`,
+`resing_midi`), enforcing:
+  - Zero invocations when no phrase is flagged.
+  - Default 1 primary attempt per phrase; serial fallback attempt ONLY if primary fails/is rejected,
+    the fallback has genuinely distinct evidence, and both per-phrase and per-cover attempt caps allow.
+  - Cross-restart attempt budget persistence via `prior_attempt_history` & `prior_attempts_used`.
+  - Structured attempt logs (`input_digest`, `method`, `elapsed_ms`, `status`, `rejection_reason`).
+  - Strict preservation of user decisions (`existing_decisions`) and direct vocal A (read-only).
+  - Deterministic OOM recovery (`release_vram()`) and cancellation short-circuiting.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -24,8 +33,12 @@ from vca_trace import (
 )
 
 from worker.pipelines.svs_render import _has_soulx_backend, run_svs_render_pipeline
+from worker.vram_guard import release_vram
 
 ProgressCallback = Callable[[str, float, str, str], None]
+
+DEFAULT_MAX_AUTO_ATTEMPTS_PER_PHRASE = 2
+DEFAULT_MAX_AUTO_ATTEMPTS_PER_COVER = 12
 
 
 def _build_span(wav_path: Path, start_sec: float, end_sec: float) -> dict[str, Any]:
@@ -38,11 +51,109 @@ def _build_span(wav_path: Path, start_sec: float, end_sec: float) -> dict[str, A
         return {"sr": None, "start_sample": None, "end_sample_exclusive": None}
 
 
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    msg = str(exc).lower()
+    return ("out of memory" in msg) or ("cuda error: out of memory" in msg) or ("cublas_status_alloc_failed" in msg)
+
+
+def _compute_attempt_input_digest(
+    phrase: dict[str, Any],
+    *,
+    method: str,
+    ref_path: str,
+    params: dict[str, Any],
+) -> str:
+    payload = {
+        "phrase_id": str(phrase.get("id") or ""),
+        "method": method,
+        "source_tag": str(phrase.get("source_tag") or "lead_dry"),
+        "ref_digest": file_sha256_digest(ref_path, prefix_len=16) if ref_path else "",
+        "lyrics": str(phrase.get("new_lyrics") or phrase.get("orig_lyrics") or ""),
+        "lyrics_revision": int(phrase.get("lyrics_revision") or 0),
+        "params": params,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def plan_phrase_repair_route(
+    phrase: dict[str, Any],
+    diag_item: dict[str, Any],
+    *,
+    soulx_available: bool = False,
+) -> dict[str, Any]:
+    """Select primary and optional distinct fallback repair action according to the Q07 decision table."""
+    if not diag_item.get("flagged"):
+        return {"primary": "keep_direct", "fallback": None, "reason": "正常乐句，不启动额外渲染"}
+
+    user_act = str(phrase.get("user_action") or "").strip().lower()
+    if user_act:
+        return {"primary": user_act, "fallback": None, "reason": "遵循用户显式指定方案"}
+
+    issue = str(diag_item.get("issue_type") or "").strip().lower()
+    suggested = str(diag_item.get("suggested_action") or "keep_direct").strip().lower()
+    fp_risks = set(diag_item.get("false_positive_risks") or [])
+    notes = [n for n in (phrase.get("notes") or []) if n.get("type") != "rest"]
+    lyric_ok = bool(evaluate_lyrics(phrase)["ok"])
+
+    if issue == "clean" or suggested == "keep_direct":
+        return {"primary": "keep_direct", "fallback": None, "reason": "保留直出 A"}
+
+    if issue == "dereverb_damage" and str(diag_item.get("preferred_source") or "") == "lead_raw":
+        return {
+            "primary": "rvc_retry",
+            "fallback": None,
+            "reason": "去混响受损，使用对齐后的前级 lead_raw 仅重跑该句 RVC",
+        }
+
+    if issue == "rvc_mumble":
+        # Primary: conservative RVC retry. Distinct fallback: SoulX F0 ONLY if lyrics valid & SoulX ready & not fast rap.
+        fb = "resing_f0" if (lyric_ok and soulx_available and "fast_rap" not in fp_risks) else None
+        return {
+            "primary": "rvc_retry",
+            "fallback": fb,
+            "reason": "原干声清晰、换声后吞字：首选仅重跑 RVC，失败且歌词可信时再试 F0 重唱",
+        }
+
+    if issue == "source_mumble":
+        if not lyric_ok:
+            return {"primary": "keep_direct", "fallback": None, "reason": "歌词未确认，禁止自动普通话重唱"}
+        fb = "resing_midi" if notes else None
+        return {
+            "primary": "resing_f0",
+            "fallback": fb,
+            "reason": "原词明确且发音发闷：首选 F0 重唱，不通过且乐谱可靠时再评估 MIDI",
+        }
+
+    if issue == "harmony_bleed":
+        if not lyric_ok:
+            return {"primary": "keep_direct", "fallback": None, "reason": "歌词未确认，保留直出 A"}
+        if suggested == "resing_midi":
+            return {"primary": "resing_midi", "fallback": None, "reason": "和声串音污染音高，使用 MIDI 重唱"}
+        fb = "resing_midi" if notes else None
+        return {"primary": "resing_f0", "fallback": fb, "reason": "和声串音残留：首选 F0 重唱，必要时回退 MIDI"}
+
+    if issue == "octave_jump":
+        if suggested == "resing_midi" and lyric_ok and notes:
+            return {"primary": "resing_midi", "fallback": None, "reason": "双证据确认跳八度，使用 MIDI 重唱"}
+        return {"primary": "keep_direct", "fallback": None, "reason": "音高异常证据不足或缺少可靠乐谱，保留直出 A"}
+
+    if issue == "inter_phrase_noise":
+        return {"primary": "clean_local", "fallback": None, "reason": "句缘残响，执行温和局部衰减"}
+
+    if bool(phrase.get("lyric_modified")):
+        return {"primary": "resing_midi", "fallback": None, "reason": "明确改词，优先使用 MIDI 重唱"}
+
+    return {"primary": suggested, "fallback": None, "reason": f"按诊断建议执行 {suggested}"}
+
+
 def run_v3_local_refine_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Generate isolated B candidates ONLY for flagged phrases, batching by action type."""
+    """Generate isolated B candidates ONLY for flagged phrases with Q07 routing, budget caps, and cancel/OOM guards."""
     score = copy.deepcopy(payload.get("score") or {})
     diagnostics = copy.deepcopy(payload.get("diagnostics") or [])
     candidates_dir = Path(str(payload.get("candidates_dir") or (Path(payload.get("work_dir", ".")) / "candidates"))).expanduser().resolve()
@@ -65,8 +176,30 @@ def run_v3_local_refine_pipeline(
     model_version = str(payload.get("model_version") or "")
     rvc_ckpt = str(payload.get("rvc_checkpoint_path") or "")
     rvc_index = str(payload.get("rvc_index_path") or "")
+    if rvc_index and not Path(rvc_index).is_file():
+        rvc_index = ""
     diagnostics_trace = is_diagnostics_trace_enabled(payload.get("diagnostics_trace"))
     trace_dir = str(payload.get("trace_dir") or (candidates_dir / "_trace"))
+
+    # Q07 cross-restart budget persistence & user-decision preservation
+    attempt_history: dict[str, list[dict[str, Any]]] = copy.deepcopy(payload.get("prior_attempt_history") or {})
+    auto_attempts_used = int(payload.get("prior_attempts_used") or 0)
+    max_per_phrase = max(1, int(payload.get("max_auto_attempts_per_phrase") or DEFAULT_MAX_AUTO_ATTEMPTS_PER_PHRASE))
+    max_per_cover = max(1, int(payload.get("max_auto_attempts_per_cover") or DEFAULT_MAX_AUTO_ATTEMPTS_PER_COVER))
+    existing_decisions = payload.get("existing_decisions") if isinstance(payload.get("existing_decisions"), dict) else {}
+    cancel_flag_path = str(payload.get("cancel_flag_path") or "").strip()
+    cancel_check = payload.get("cancel_check")
+
+    def _is_cancelled() -> bool:
+        if callable(cancel_check):
+            try:
+                if bool(cancel_check()):
+                    return True
+            except Exception:
+                pass
+        if cancel_flag_path and Path(cancel_flag_path).is_file():
+            return True
+        return False
 
     flagged_diags = [d for d in diagnostics if d.get("flagged")]
     if not flagged_diags:
@@ -77,11 +210,16 @@ def run_v3_local_refine_pipeline(
             "skipped_reasons": {},
             "diagnostics": diagnostics,
             "phrase_traces": {},
+            "attempt_history": attempt_history,
+            "auto_attempts_used": auto_attempts_used,
+            "cancelled": False,
             "direct_only_reason": "",
         }
 
     phrases_by_id = {str(p.get("id")): p for p in (score.get("phrases") or [])}
     phrase_traces: dict[str, dict[str, Any]] = {}
+    routes_by_id: dict[str, dict[str, Any]] = {}
+    soulx_ready = _has_soulx_backend(models_cache_dir)
 
     def _init_trace(pid: str, phrase: dict[str, Any], diag_item: dict[str, Any], act: str) -> dict[str, Any]:
         p_start = float(diag_item.get("start", phrase.get("start") or 0.0))
@@ -116,17 +254,78 @@ def run_v3_local_refine_pipeline(
         phrase_traces[pid] = tr
         return tr
 
-    # Group flagged phrases by resolved action (1 candidate B max per phrase by default)
-    action_groups: dict[str, list[dict[str, Any]]] = {}
+    def _record_attempt(
+        pid: str,
+        *,
+        method: str,
+        status: str,
+        input_digest: str = "",
+        elapsed_ms: float = 0.0,
+        take_id: str | None = None,
+        first_fault: str = "none",
+        reasons: list[str] | None = None,
+        rejection_reason: str = "",
+        source_tag: str = "lead_dry",
+        count_against_budget: bool = True,
+    ) -> None:
+        nonlocal auto_attempts_used
+        hist = attempt_history.setdefault(pid, [])
+        hist.append(
+            {
+                "attempt_index": len(hist) + 1,
+                "take_id": take_id,
+                "method": method,
+                "source_tag": source_tag,
+                "input_digest": input_digest,
+                "elapsed_ms": round(float(elapsed_ms), 2),
+                "status": status,
+                "first_fault": first_fault,
+                "reasons": list(reasons or []),
+                "rejection_reason": rejection_reason,
+            }
+        )
+        if count_against_budget:
+            auto_attempts_used += 1
+
+    # Step 1: Plan primary + optional fallback routes and enforce user-decision & cap guards
+    primary_groups: dict[str, list[dict[str, Any]]] = {}
     skipped_reasons: dict[str, str] = {}
+    oom_blocked_pids: set[str] = set()
+    soulx_needed = False
+
     for d in flagged_diags:
         pid = str(d.get("phrase_id") or "")
         phrase = phrases_by_id.get(pid)
         if phrase is None:
             continue
-        # Respect explicit user_action over auto suggestion
-        act = str(phrase.get("user_action") or d.get("suggested_action") or "keep_direct").strip().lower()
+
+        # Q07: Never overwrite an existing user decision!
+        if pid in existing_decisions:
+            msg = "该句已有用户采用/保留决定，自动精修跳过且不改写用户决定"
+            skipped_reasons[pid] = msg
+            _record_attempt(
+                pid,
+                method="keep_user_decision",
+                status="skipped",
+                rejection_reason=msg,
+                count_against_budget=False,
+            )
+            continue
+
+        # Q07: Enforce persisted per-phrase and per-cover attempt caps across restarts
+        prior_cnt = len(attempt_history.get(pid) or [])
+        if prior_cnt >= max_per_phrase or auto_attempts_used >= max_per_cover:
+            msg = f"已达到自动尝试上限（本句 {prior_cnt}/{max_per_phrase}，本任务 {auto_attempts_used}/{max_per_cover}），保留直出 A 待复核"
+            skipped_reasons[pid] = msg
+            d["candidate_ready"] = False
+            d["needs_review"] = True
+            continue
+
+        route = plan_phrase_repair_route(phrase, d, soulx_available=soulx_ready)
+        routes_by_id[pid] = route
+        act = str(route["primary"])
         tr = _init_trace(pid, phrase, d, act)
+
         if act in RESING:
             l_check = evaluate_lyrics(phrase)
             if not l_check["ok"]:
@@ -138,6 +337,15 @@ def run_v3_local_refine_pipeline(
                     "pre_rvc_guide", reason="blocked_by_lyrics"
                 )
                 tr.update(localize_first_fault(tr))
+                _record_attempt(
+                    pid,
+                    method=act,
+                    status="skipped",
+                    first_fault="lyrics",
+                    reasons=list(l_check.get("reasons") or ["lyrics_unconfirmed"]),
+                    rejection_reason=str(l_check["message"]),
+                    count_against_budget=False,
+                )
                 continue
         if act == "keep_direct":
             continue
@@ -148,16 +356,22 @@ def run_v3_local_refine_pipeline(
             if isinstance(d.get("source_comparison"), dict):
                 phrase["source_alignment"] = d["source_comparison"]
         if act == "rvc_retry":
-            # Tune protect & index_rate specifically for post-RVC swallowing recovery
             phrase["rvc_params_override"] = retry_params(preset)
-        action_groups.setdefault(act, []).append(d)
+        if act in RESING:
+            soulx_needed = True
+        primary_groups.setdefault(act, []).append(d)
 
     candidate_manifest: dict[str, dict[str, Any]] = {}
-    soulx_needed = any(a in ("resing_f0", "resing_midi") for a in action_groups)
-    soulx_missing_only = False
+    cancelled = False
 
     def _run_render_subset(act_name: str, sub_items: list[dict[str, Any]], batch_dir: Path) -> None:
         pids = [str(d["phrase_id"]) for d in sub_items]
+        t_start = time.perf_counter()
+        eff_preset_params = retry_params(preset) if act_name == "rvc_retry" else {
+            "index_rate": float(preset.get("index_rate", 0.70)),
+            "protect": float(preset.get("protect", 0.33)),
+            "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
+        }
         res = run_svs_render_pipeline(
             {
                 "score": score,
@@ -181,31 +395,57 @@ def run_v3_local_refine_pipeline(
                 "trace_dir": trace_dir,
             }
         )
-        skipped_reasons.update(res.get("skipped_reasons") or {})
+        batch_elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        per_item_ms = batch_elapsed_ms / max(1, len(sub_items))
+
+        render_skips = res.get("skipped_reasons") or {}
+        skipped_reasons.update(render_skips)
         raw_manifest = res.get("candidate_manifest") or {}
         svs_traces = res.get("phrase_traces") or {}
         svs_checks = res.get("phrase_checks") or {}
+
         for d in sub_items:
             pid = str(d["phrase_id"])
+            phrase_snap = copy.deepcopy(phrases_by_id.get(pid) or {})
+            src_tag = str(phrase_snap.get("source_tag") or "lead_dry")
+            eff_ref = str(phrase_snap.get("reference_vocal_override") or reference_vocal_path)
+            in_dig = _compute_attempt_input_digest(
+                phrase_snap, method=act_name, ref_path=eff_ref, params=eff_preset_params
+            )
+
             tr = phrase_traces.get(pid)
             if tr is not None and pid in svs_traces:
                 tr["checkpoints"].update((svs_traces[pid] or {}).get("checkpoints") or {})
                 if (svs_traces[pid] or {}).get("candidate_check"):
                     tr["candidate_check"] = svs_traces[pid]["candidate_check"]
+
             cand = raw_manifest.get(pid)
-            if not cand or pid in skipped_reasons:
+            if not cand or pid in render_skips:
                 d["candidate_ready"] = False
-                if pid not in skipped_reasons:
-                    skipped_reasons[pid] = "未能生成有效候选，保留直出 A"
+                d["needs_review"] = True
+                rej_msg = str(render_skips.get(pid) or "未能生成有效候选，保留直出 A")
+                skipped_reasons[pid] = rej_msg
+                chk = svs_checks.get(pid) or {}
                 if tr is not None:
-                    if pid in svs_checks:
-                        tr["candidate_check"] = svs_checks[pid]
+                    if chk:
+                        tr["candidate_check"] = chk
                     tr.update(localize_first_fault(tr))
+                _record_attempt(
+                    pid,
+                    method=act_name,
+                    status="rejected",
+                    input_digest=in_dig,
+                    elapsed_ms=per_item_ms,
+                    first_fault=str(chk.get("first_fault") or "pre_rvc_guide"),
+                    reasons=list(chk.get("reasons") or ["render_skipped"]),
+                    rejection_reason=rej_msg,
+                    source_tag=src_tag,
+                )
                 continue
+
             p_start = float(d.get("start", cand.get("start") or 0.0))
             p_end = float(d.get("end", cand.get("end") or p_start))
             exp_dur = max(0.1, p_end - p_start)
-            phrase_snap = copy.deepcopy(phrases_by_id.get(pid) or {})
             check_res = evaluate_candidate(
                 Path(cand["wav_path"]),
                 exp_dur,
@@ -264,6 +504,7 @@ def run_v3_local_refine_pipeline(
                             "code": "no_improvement",
                             "reasons": ["no_improvement"],
                             "message": str(imp["reason"]),
+                            "first_fault": "post_rvc",
                         }
 
             if check_res["ok"]:
@@ -282,58 +523,175 @@ def run_v3_local_refine_pipeline(
                     "score_snapshot": phrase_snap,
                     "check_result": check_res,
                 }
+                # At most 1 current recommended B in candidate_manifest
                 candidate_manifest[pid] = enriched
+                skipped_reasons.pop(pid, None)
                 d["candidate_ready"] = True
+                d["needs_review"] = True
                 if tr is not None:
                     tr["take_id"] = take_id
                     tr["candidate_check"] = check_res
                     tr.update(localize_first_fault(tr))
+                _record_attempt(
+                    pid,
+                    method=act_name,
+                    status="accepted",
+                    input_digest=in_dig,
+                    elapsed_ms=per_item_ms,
+                    take_id=take_id,
+                    first_fault="none",
+                    reasons=[],
+                    rejection_reason="",
+                    source_tag=src_tag,
+                )
             else:
                 d["candidate_ready"] = False
-                skipped_reasons[pid] = str(check_res["message"])
+                d["needs_review"] = True
+                rej_msg = str(check_res["message"])
+                skipped_reasons[pid] = rej_msg
                 if tr is not None:
                     tr["candidate_check"] = check_res
                     tr.update(localize_first_fault(tr))
+                _record_attempt(
+                    pid,
+                    method=act_name,
+                    status="rejected",
+                    input_digest=in_dig,
+                    elapsed_ms=per_item_ms,
+                    first_fault=str(check_res.get("first_fault") or "post_rvc"),
+                    reasons=list(check_res.get("reasons") or [str(check_res.get("code") or "rejected")]),
+                    rejection_reason=rej_msg,
+                    source_tag=src_tag,
+                )
 
-    # Process each action group in batch (single model load per batch, strictly candidate_only=True)
-    # Write each run into a unique attempt directory so earlier takes are NEVER overwritten.
-    total_groups = max(1, len(action_groups))
-    for g_idx, (act, items) in enumerate(action_groups.items()):
-        batch_attempt = f"auto_{uuid.uuid4().hex[:12]}"
-        batch_dir = candidates_dir / batch_attempt
-        batch_dir.mkdir(parents=True, exist_ok=True)
-        if progress_cb:
-            pct = 10.0 + 80.0 * (g_idx / total_groups)
-            progress_cb("local_refine", pct, f"批量生成 {len(items)} 句局部候选（模式: {act}）...", "info")
+    def _execute_action_groups(groups: dict[str, list[dict[str, Any]]], phase_label: str) -> None:
+        nonlocal cancelled
+        total_groups = max(1, len(groups))
+        for g_idx, (act, items) in enumerate(groups.items()):
+            if _is_cancelled():
+                cancelled = True
+                for rem_d in items:
+                    rem_pid = str(rem_d["phrase_id"])
+                    skipped_reasons.setdefault(rem_pid, "任务已取消，未启动后续尝试")
+                break
+            # Filter items still within per-cover / per-phrase budget
+            eligible = [
+                it
+                for it in items
+                if len(attempt_history.get(str(it["phrase_id"])) or []) < max_per_phrase
+                and auto_attempts_used < max_per_cover
+            ]
+            if not eligible:
+                continue
 
-        try:
-            _run_render_subset(act, items, batch_dir)
-        except Exception as exc:
-            if len(items) > 1:
-                # Q03: isolate single-phrase failures so sibling phrases in the batch can still succeed
-                for item in items:
-                    pid = str(item["phrase_id"])
-                    iso_dir = candidates_dir / f"iso_{uuid.uuid4().hex[:10]}"
-                    iso_dir.mkdir(parents=True, exist_ok=True)
+            batch_attempt = f"{phase_label}_{uuid.uuid4().hex[:10]}"
+            batch_dir = candidates_dir / batch_attempt
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            if progress_cb:
+                pct = 10.0 + 75.0 * (g_idx / total_groups)
+                progress_cb("local_refine", pct, f"批量生成 {len(eligible)} 句局部候选（模式: {act}）...", "info")
+
+            t0 = time.perf_counter()
+            try:
+                _run_render_subset(act, eligible, batch_dir)
+            except Exception as exc:
+                is_oom = _is_oom_error(exc)
+                if is_oom:
                     try:
-                        _run_render_subset(act, [item], iso_dir)
-                    except Exception as sub_exc:
-                        item["candidate_ready"] = False
-                        skipped_reasons[pid] = f"候选生成失败（保留直出 A）: {sub_exc}"
+                        release_vram()
+                    except Exception:
+                        pass
+                if len(eligible) > 1 and not is_oom:
+                    for item in eligible:
+                        if _is_cancelled():
+                            cancelled = True
+                            break
+                        pid = str(item["phrase_id"])
+                        iso_dir = candidates_dir / f"iso_{uuid.uuid4().hex[:10]}"
+                        iso_dir.mkdir(parents=True, exist_ok=True)
+                        t_iso = time.perf_counter()
+                        try:
+                            _run_render_subset(act, [item], iso_dir)
+                        except Exception as sub_exc:
+                            sub_oom = _is_oom_error(sub_exc)
+                            if sub_oom:
+                                oom_blocked_pids.add(pid)
+                                try:
+                                    release_vram()
+                                except Exception:
+                                    pass
+                            item["candidate_ready"] = False
+                            item["needs_review"] = True
+                            err_msg = f"显存不足（已释放显存并保留直出 A）: {sub_exc}" if sub_oom else f"候选生成失败（保留直出 A）: {sub_exc}"
+                            skipped_reasons[pid] = err_msg
+                            tr = phrase_traces.get(pid)
+                            if tr is not None:
+                                tr["candidate_check"] = {"ok": False, "code": "oom" if sub_oom else "render_error", "message": err_msg}
+                                tr.update(localize_first_fault(tr))
+                            _record_attempt(
+                                pid,
+                                method=act,
+                                status="failed",
+                                elapsed_ms=(time.perf_counter() - t_iso) * 1000.0,
+                                first_fault="oom" if sub_oom else "render_error",
+                                reasons=["oom" if sub_oom else "render_error"],
+                                rejection_reason=err_msg,
+                            )
+                else:
+                    elapsed_fail = (time.perf_counter() - t0) * 1000.0
+                    for d in eligible:
+                        pid = str(d["phrase_id"])
+                        if is_oom:
+                            oom_blocked_pids.add(pid)
+                        d["candidate_ready"] = False
+                        d["needs_review"] = True
+                        err_msg = f"显存不足（已释放显存并保留直出 A）: {exc}" if is_oom else f"候选生成失败（保留直出 A）: {exc}"
+                        skipped_reasons[pid] = err_msg
                         tr = phrase_traces.get(pid)
                         if tr is not None:
-                            tr["candidate_check"] = {"ok": False, "code": "render_error", "message": str(sub_exc)}
+                            tr["candidate_check"] = {"ok": False, "code": "oom" if is_oom else "render_error", "message": err_msg}
                             tr.update(localize_first_fault(tr))
-            else:
-                for d in items:
-                    pid = str(d["phrase_id"])
-                    d["candidate_ready"] = False
-                    skipped_reasons[pid] = f"候选生成失败（保留直出 A）: {exc}"
-                    tr = phrase_traces.get(pid)
-                    if tr is not None:
-                        tr["candidate_check"] = {"ok": False, "code": "render_error", "message": str(exc)}
-                        tr.update(localize_first_fault(tr))
+                        _record_attempt(
+                            pid,
+                            method=act,
+                            status="failed",
+                            elapsed_ms=elapsed_fail / max(1, len(eligible)),
+                            first_fault="oom" if is_oom else "render_error",
+                            reasons=["oom" if is_oom else "render_error"],
+                            rejection_reason=err_msg,
+                        )
 
+    # Pass 1: Primary attempts (batched by action type)
+    _execute_action_groups(primary_groups, "auto")
+
+    # Pass 2 (Q07 serial fallback): ONLY for phrases where primary failed/rejected,
+    # a distinct fallback path exists, OOM/cancel did NOT occur, and attempt budget allows!
+    if not cancelled:
+        fallback_groups: dict[str, list[dict[str, Any]]] = {}
+        for d in flagged_diags:
+            pid = str(d.get("phrase_id") or "")
+            if pid in candidate_manifest or pid in oom_blocked_pids or pid in existing_decisions:
+                continue
+            route = routes_by_id.get(pid) or {}
+            fb_act = route.get("fallback")
+            if not fb_act or fb_act == route.get("primary"):
+                continue
+            if len(attempt_history.get(pid) or []) >= max_per_phrase or auto_attempts_used >= max_per_cover:
+                continue
+            phrase = phrases_by_id.get(pid)
+            if phrase is None:
+                continue
+            if fb_act in RESING:
+                l_check = evaluate_lyrics(phrase)
+                if not l_check["ok"]:
+                    continue
+                soulx_needed = True
+            fallback_groups.setdefault(str(fb_act), []).append(d)
+
+        if fallback_groups:
+            _execute_action_groups(fallback_groups, "fb")
+
+    soulx_missing_only = False
     if soulx_needed and not candidate_manifest and not _has_soulx_backend(models_cache_dir):
         if any("SoulX-Singer" in r for r in skipped_reasons.values()):
             soulx_missing_only = True
@@ -342,7 +700,7 @@ def run_v3_local_refine_pipeline(
         progress_cb(
             "local_refine",
             100.0,
-            f"局部精修完成：生成 {len(candidate_manifest)} 个候选，跳过 {len(skipped_reasons)} 句",
+            f"局部精修完成：生成 {len(candidate_manifest)} 个候选，跳过 {len(skipped_reasons)} 句（累计自动尝试 {auto_attempts_used} 次）",
             "info",
         )
 
@@ -351,5 +709,8 @@ def run_v3_local_refine_pipeline(
         "skipped_reasons": skipped_reasons,
         "diagnostics": diagnostics,
         "phrase_traces": phrase_traces,
+        "attempt_history": attempt_history,
+        "auto_attempts_used": auto_attempts_used,
+        "cancelled": cancelled,
         "direct_only_reason": "SoulX-Singer 权重未就绪，已保留完整直出 A" if soulx_missing_only else "",
     }

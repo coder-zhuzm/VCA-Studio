@@ -301,11 +301,26 @@ class V3CoverOrchestrator:
             self._queue.put(cover_id)
             return True
 
+    def _cancel_flag_file(self, cover_id: str) -> Path | None:
+        cov = self.repo.get_v3_cover(cover_id)
+        if cov is None:
+            return None
+        proj = self.repo.get_project(cov["project_id"])
+        proj_dir = Path((proj or {}).get("project_dir") or (self.dirs["projects"] / cov["project_id"]))
+        return proj_dir / "v3" / ".cancelled"
+
     def cancel_cover(self, cover_id: str) -> dict[str, Any]:
         active_disp: tuple[Any, str] | None = None
         with self._lock:
             self._cancelled.add(cover_id)
             active_disp = self._active_dispatches.get(cover_id)
+        flag_p = self._cancel_flag_file(cover_id)
+        if flag_p is not None:
+            try:
+                flag_p.parent.mkdir(parents=True, exist_ok=True)
+                flag_p.write_text("1", encoding="utf-8")
+            except Exception:
+                pass
         if active_disp is not None:
             disp, active_job_id = active_disp
             try:
@@ -327,6 +342,12 @@ class V3CoverOrchestrator:
             raise KeyError(f"V3 cover not found: {cover_id}")
         with self._lock:
             self._cancelled.discard(cover_id)
+        flag_p = self._cancel_flag_file(cover_id)
+        if flag_p is not None:
+            try:
+                flag_p.unlink(missing_ok=True)
+            except Exception:
+                pass
         stages = copy.deepcopy(cov.get("stages") or make_initial_stages(cov["auto_refine"]))
         # Keep verified succeeded stages intact; reset failed/running stages to pending
         for st in V3_STAGES:
@@ -942,6 +963,10 @@ class V3CoverOrchestrator:
                     "preset": preset,
                     "models_cache_dir": models_cache_dir,
                     "offline_mode": offline_mode,
+                    "prior_attempt_history": artifacts.get("auto_attempt_history") or {},
+                    "prior_attempts_used": int(artifacts.get("auto_attempts_used") or 0),
+                    "existing_decisions": (cover.get("decisions") or {}).get("phrases") or {},
+                    "cancel_flag_path": str(v3_dir / ".cancelled"),
                 },
                 work_dir=v3_dir / "work_refine",
                 progress_cb=progress_cb,
@@ -950,6 +975,8 @@ class V3CoverOrchestrator:
             out_art: dict[str, Any] = {
                 "candidate_manifest": ref_res.get("candidate_manifest") or {},
                 "refine_skipped_reasons": ref_res.get("skipped_reasons") or {},
+                "auto_attempt_history": ref_res.get("attempt_history") or (artifacts.get("auto_attempt_history") or {}),
+                "auto_attempts_used": int(ref_res.get("auto_attempts_used", artifacts.get("auto_attempts_used") or 0)),
             }
             if ref_res.get("phrase_traces"):
                 merged_traces = dict(artifacts.get("phrase_traces") or {})
