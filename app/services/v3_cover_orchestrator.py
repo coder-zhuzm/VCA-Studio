@@ -537,6 +537,46 @@ class V3CoverOrchestrator:
 
             if isinstance(stage_res.get("artifacts"), dict):
                 artifacts.update(stage_res["artifacts"])
+                if st == "local_refine" and isinstance(artifacts.get("candidate_manifest"), dict):
+                    from vca_trace import file_sha256_digest
+
+                    proj_for_snap = self.repo.get_project(cov["project_id"]) or {}
+                    phrases_by_id = {
+                        str(p.get("id")): p for p in ((proj_for_snap.get("score") or {}).get("phrases") or [])
+                    }
+                    takes_map = copy.deepcopy(artifacts.get("candidate_takes") or {})
+                    preview_map = dict(artifacts.get("preview_takes") or {})
+                    for pid_k, c_item in list(artifacts["candidate_manifest"].items()):
+                        if not isinstance(c_item, dict):
+                            continue
+                        tid = str(c_item.get("take_id") or "").strip()
+                        if not tid:
+                            continue
+                        wav_p = str(c_item.get("wav_path") or "")
+                        digest = str(c_item.get("content_digest") or "") or file_sha256_digest(wav_p, prefix_len=0)
+                        p_snap = copy.deepcopy(c_item.get("score_snapshot") or phrases_by_id.get(pid_k) or {})
+                        rec = {
+                            **c_item,
+                            "take_id": tid,
+                            "cover_id": cover_id,
+                            "phrase_id": pid_k,
+                            "content_digest": digest,
+                            "lyrics_snapshot": c_item.get("lyrics_snapshot")
+                            or {
+                                "orig_lyrics": str(p_snap.get("orig_lyrics") or ""),
+                                "new_lyrics": str(p_snap.get("new_lyrics") or ""),
+                                "lyrics_source": str(p_snap.get("lyrics_source") or ""),
+                            },
+                            "score_snapshot": p_snap,
+                            "created_at": str(c_item.get("created_at") or utc_now()),
+                        }
+                        artifacts["candidate_manifest"][pid_k] = rec
+                        takes_map.setdefault(pid_k, {})[tid] = rec
+                        preview_map[pid_k] = tid
+                    if takes_map:
+                        artifacts["candidate_takes"] = takes_map
+                    if preview_map:
+                        artifacts["preview_takes"] = preview_map
             if "diagnostics" in stage_res and isinstance(stage_res["diagnostics"], list):
                 diagnostics = stage_res["diagnostics"]
 

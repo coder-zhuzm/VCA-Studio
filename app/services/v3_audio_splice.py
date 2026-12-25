@@ -88,9 +88,13 @@ def splice_candidates_onto_direct_a(
         trace.append(
             {
                 "phrase_id": str(rep.get("phrase_id") or ""),
+                "take_id": str(rep.get("take_id") or ""),
+                "content_digest": str(rep.get("content_digest") or ""),
                 "action": str(rep.get("action") or "resing_f0"),
                 "start_sec": round(s0 / float(sr), 4),
                 "end_sec": round(s1 / float(sr), 4),
+                "start_sample": int(s0),
+                "end_sample_exclusive": int(s1),
                 "crossfade_ms": crossfade_ms,
                 "candidate_path": str(c_path),
             }

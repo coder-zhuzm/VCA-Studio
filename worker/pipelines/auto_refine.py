@@ -8,13 +8,17 @@ with quality gates and strict read-only preservation of direct vocal A.
 from __future__ import annotations
 
 import copy
+import uuid
 from pathlib import Path
 from typing import Any, Callable
+
+import soundfile as sf
 
 from vca_candidate import RESING, check_candidate as _check_candidate_quality, lyric_error, retry_params
 from vca_trace import (
     build_audio_checkpoint,
     build_not_applicable_checkpoint,
+    file_sha256_digest,
     is_diagnostics_trace_enabled,
     localize_first_fault,
 )
@@ -22,6 +26,16 @@ from vca_trace import (
 from worker.pipelines.svs_render import _has_soulx_backend, run_svs_render_pipeline
 
 ProgressCallback = Callable[[str, float, str, str], None]
+
+
+def _build_span(wav_path: Path, start_sec: float, end_sec: float) -> dict[str, Any]:
+    try:
+        info = sf.info(str(wav_path))
+        sr = int(info.samplerate)
+        s0 = max(0, int(round(max(0.0, start_sec) * sr)))
+        return {"sr": sr, "start_sample": s0, "end_sample_exclusive": s0 + int(info.frames)}
+    except Exception:
+        return {"sr": None, "start_sample": None, "end_sample_exclusive": None}
 
 
 def run_v3_local_refine_pipeline(
@@ -126,9 +140,13 @@ def run_v3_local_refine_pipeline(
     soulx_missing_only = False
 
     # Process each action group in batch (single model load per batch, strictly candidate_only=True)
+    # Write each run into a unique attempt directory so earlier takes are NEVER overwritten.
     total_groups = max(1, len(action_groups))
     for g_idx, (act, items) in enumerate(action_groups.items()):
         pids = [str(d["phrase_id"]) for d in items]
+        batch_attempt = f"auto_{uuid.uuid4().hex[:12]}"
+        batch_dir = candidates_dir / batch_attempt
+        batch_dir.mkdir(parents=True, exist_ok=True)
         if progress_cb:
             pct = 10.0 + 80.0 * (g_idx / total_groups)
             progress_cb("local_refine", pct, f"批量生成 {len(pids)} 句局部候选（模式: {act}）...", "info")
@@ -141,8 +159,8 @@ def run_v3_local_refine_pipeline(
                     "phrase_actions": {pid: act for pid in pids},
                     "candidate_only": True,
                     "fallback_to_keep_direct_on_error": True,
-                    "cache_dir": str(candidates_dir),
-                    "output_vocal_path": direct_vocal_a_path or str(candidates_dir / "_unused_master.wav"),
+                    "cache_dir": str(batch_dir),
+                    "output_vocal_path": direct_vocal_a_path or str(batch_dir / "_unused_master.wav"),
                     "reference_vocal_path": reference_vocal_path,
                     "model_id": model_id,
                     "model_version": model_version,
@@ -173,14 +191,33 @@ def run_v3_local_refine_pipeline(
                     if tr is not None:
                         tr.update(localize_first_fault(tr))
                     continue
-                exp_dur = max(0.1, float(d.get("end", 0.0)) - float(d.get("start", 0.0)))
+                p_start = float(d.get("start", cand.get("start") or 0.0))
+                p_end = float(d.get("end", cand.get("end") or p_start))
+                exp_dur = max(0.1, p_end - p_start)
                 ok_q, q_reason = _check_candidate_quality(
-                    Path(cand["wav_path"]), exp_dur, direct_vocal_a_path, float(d.get("start", 0.0))
+                    Path(cand["wav_path"]), exp_dur, direct_vocal_a_path, p_start
                 )
                 if ok_q:
-                    candidate_manifest[pid] = cand
+                    take_id = f"take_{uuid.uuid4().hex[:12]}"
+                    c_path = Path(cand["wav_path"])
+                    phrase_snap = copy.deepcopy(phrases_by_id.get(pid) or {})
+                    enriched = {
+                        **cand,
+                        "take_id": take_id,
+                        "content_digest": file_sha256_digest(c_path, prefix_len=0),
+                        "span": _build_span(c_path, p_start, p_end),
+                        "lyrics_snapshot": {
+                            "orig_lyrics": str(phrase_snap.get("orig_lyrics") or ""),
+                            "new_lyrics": str(phrase_snap.get("new_lyrics") or ""),
+                            "lyrics_source": str(phrase_snap.get("lyrics_source") or ""),
+                        },
+                        "score_snapshot": phrase_snap,
+                        "check_result": {"ok": True, "code": "ok", "message": ""},
+                    }
+                    candidate_manifest[pid] = enriched
                     d["candidate_ready"] = True
                     if tr is not None:
+                        tr["take_id"] = take_id
                         tr["candidate_check"] = {"ok": True, "code": "ok", "message": ""}
                         tr.update(localize_first_fault(tr))
                 else:

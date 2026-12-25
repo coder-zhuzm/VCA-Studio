@@ -14,12 +14,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
+import soundfile as sf
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from vca_candidate import RESING, check_candidate, lyric_error, retry_params
-from vca_trace import build_audio_checkpoint, is_diagnostics_trace_enabled, localize_first_fault
+from vca_trace import build_audio_checkpoint, file_sha256_digest, is_diagnostics_trace_enabled, localize_first_fault
 
 from app.db.repo import SQLiteRepo, utc_now
 from app.services.offline_manifest import inspect_offline_capabilities, is_offline_mode
@@ -92,6 +93,7 @@ class V3SelectTracksRequest(BaseModel):
 class V3PhraseDecisionRequest(BaseModel):
     phrase_id: str
     choice: str  # "A" | "B"
+    take_id: str | None = None
     expected_version: int | None = None
     action: str | None = None
 
@@ -147,6 +149,149 @@ def _attach_cover_view_fields(repo: SQLiteRepo, cover: dict[str, Any], include_s
         proj = repo.get_project(cover["project_id"])
         out["score"] = (proj or {}).get("score") or {}
     return out
+
+
+def _build_take_span(wav_path: Path, start_sec: float, end_sec: float) -> dict[str, Any]:
+    try:
+        info = sf.info(str(wav_path))
+        sr = int(info.samplerate)
+        s0 = max(0, int(round(max(0.0, start_sec) * sr)))
+        return {"sr": sr, "start_sample": s0, "end_sample_exclusive": s0 + int(info.frames)}
+    except Exception:
+        return {"sr": None, "start_sample": None, "end_sample_exclusive": None}
+
+
+def _build_take_record(
+    *,
+    cover_id: str,
+    phrase_id: str,
+    take_id: str,
+    cand: dict[str, Any],
+    phrase: dict[str, Any] | None,
+    check_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    wav_p = Path(str(cand.get("wav_path") or ""))
+    p_start = float((phrase or cand).get("start") or 0.0)
+    p_end = float((phrase or cand).get("end") or p_start)
+    p_snap = copy.deepcopy(phrase) if isinstance(phrase, dict) else {}
+    return {
+        **cand,
+        "take_id": take_id,
+        "cover_id": cover_id,
+        "phrase_id": phrase_id,
+        "start": p_start,
+        "end": p_end,
+        "content_digest": str(cand.get("content_digest") or "") or file_sha256_digest(wav_p, prefix_len=0),
+        "span": cand.get("span") or _build_take_span(wav_p, p_start, p_end),
+        "lyrics_snapshot": cand.get("lyrics_snapshot")
+        or {
+            "orig_lyrics": str(p_snap.get("orig_lyrics") or ""),
+            "new_lyrics": str(p_snap.get("new_lyrics") or ""),
+            "lyrics_source": str(p_snap.get("lyrics_source") or ""),
+        },
+        "score_snapshot": cand.get("score_snapshot") or p_snap,
+        "check_result": check_result or cand.get("check_result") or {"ok": True, "code": "ok", "message": ""},
+        "created_at": str(cand.get("created_at") or utc_now()),
+    }
+
+
+def _verify_take_integrity(take_rec: dict[str, Any], *, phrase: dict[str, Any] | None = None, is_legacy: bool = False) -> None:
+    """Verify file existence, content digest integrity, and legacy span uniqueness (never falls back to another take)."""
+    wav_raw = str(take_rec.get("wav_path") or "").strip()
+    if not wav_raw:
+        raise HTTPException(404, "指定候选音频路径缺失，已阻止回退至其他版本。")
+    wav_path = Path(wav_raw)
+    if not wav_path.is_file():
+        raise HTTPException(404, "指定候选音频文件不存在，已阻止静默切换至最新候选。")
+
+    expected_digest = str(take_rec.get("content_digest") or "").strip()
+    if expected_digest:
+        actual_digest = file_sha256_digest(wav_path, prefix_len=0)
+        if not actual_digest or actual_digest != expected_digest:
+            raise HTTPException(422, "指定候选音频内容摘要不匹配（文件可能已被篡改或损坏），请重新生成或改选 A。")
+
+    if is_legacy and phrase and "start" in phrase and "end" in phrase:
+        if "start" in take_rec and "end" in take_rec:
+            p_start = float(phrase.get("start") or 0.0)
+            p_end = float(phrase.get("end") or 0.0)
+            c_start = float(take_rec.get("start") or 0.0)
+            c_end = float(take_rec.get("end") or 0.0)
+            if abs(c_start - p_start) > 0.15 or abs(c_end - p_end) > 0.15:
+                raise HTTPException(422, "历史候选的时间区间与当前乐句不匹配，无法唯一映射，请改选 A 或重新生成。")
+
+
+def _resolve_take_for_phrase(
+    cov: dict[str, Any],
+    proj: dict[str, Any] | None,
+    phrase_id: str,
+    requested_take_id: str | None = None,
+    *,
+    legacy_wav_hint: str = "",
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Resolve an exact take strictly scoped to `(cover_id, phrase_id)`.
+
+    Never falls back to latest B when `requested_take_id` is missing, cross-cover, tampered, or deleted.
+    """
+    artifacts = cov.get("artifacts") or {}
+    phrases = ((proj or {}).get("score") or {}).get("phrases") or []
+    cur_phrase = next((p for p in phrases if str(p.get("id")) == phrase_id), None)
+
+    takes_by_phrase = (artifacts.get("candidate_takes") or {}).get(phrase_id) or {}
+    manifest_entry = (artifacts.get("candidate_manifest") or {}).get(phrase_id)
+
+    if requested_take_id is not None:
+        tid = str(requested_take_id).strip()
+        if not tid:
+            raise HTTPException(422, "缺少有效的候选 take_id，请刷新后重试。")
+        # Reject path-like or cross-scope take IDs outright
+        if "/" in tid or "\\" in tid or ".." in tid:
+            raise HTTPException(404, "非法的候选 take_id。")
+        rec = takes_by_phrase.get(tid)
+        if rec is None and isinstance(manifest_entry, dict) and str(manifest_entry.get("take_id") or "") == tid:
+            rec = manifest_entry
+        if rec is None:
+            raise HTTPException(404, f"未找到乐句 {phrase_id} 的候选版本 ({tid})，已拒绝回退至其他版本。")
+        if rec.get("cover_id") and str(rec.get("cover_id")) != str(cov.get("id")):
+            raise HTTPException(404, "越权的候选版本 ID，不属于当前任务。")
+        if rec.get("phrase_id") and str(rec.get("phrase_id")) != phrase_id:
+            raise HTTPException(404, "候选版本不属于指定乐句。")
+        _verify_take_integrity(rec, phrase=rec.get("score_snapshot") or cur_phrase, is_legacy=False)
+        snap = rec.get("score_snapshot") if isinstance(rec.get("score_snapshot"), dict) and rec["score_snapshot"] else cur_phrase
+        return rec, snap
+
+    # Legacy caller path (no take_id supplied):
+    # 1. If a legacy decision bound a specific wav_path, match THAT exact path only (never latest B)
+    if legacy_wav_hint:
+        for t_rec in takes_by_phrase.values():
+            if str(t_rec.get("wav_path") or "") == legacy_wav_hint:
+                _verify_take_integrity(t_rec, phrase=t_rec.get("score_snapshot") or cur_phrase, is_legacy=False)
+                snap = t_rec.get("score_snapshot") if isinstance(t_rec.get("score_snapshot"), dict) and t_rec["score_snapshot"] else cur_phrase
+                return t_rec, snap
+        if isinstance(manifest_entry, dict) and str(manifest_entry.get("wav_path") or "") == legacy_wav_hint:
+            _verify_take_integrity(manifest_entry, phrase=cur_phrase, is_legacy=True)
+            return manifest_entry, cur_phrase
+        # Legacy decision pointing at an older file not matching latest manifest -> construct read-only record for that exact path
+        legacy_rec = {
+            "phrase_id": phrase_id,
+            "wav_path": legacy_wav_hint,
+            "start": float((cur_phrase or {}).get("start") or 0.0),
+            "end": float((cur_phrase or {}).get("end") or 0.0),
+        }
+        _verify_take_integrity(legacy_rec, phrase=cur_phrase, is_legacy=True)
+        return legacy_rec, cur_phrase
+
+    if not isinstance(manifest_entry, dict) or not manifest_entry.get("wav_path"):
+        raise HTTPException(422, "本次未生成可用的候选 B，请保留直出 A。")
+
+    m_tid = str(manifest_entry.get("take_id") or "").strip()
+    if m_tid and m_tid in takes_by_phrase:
+        rec = takes_by_phrase[m_tid]
+        _verify_take_integrity(rec, phrase=rec.get("score_snapshot") or cur_phrase, is_legacy=False)
+        snap = rec.get("score_snapshot") if isinstance(rec.get("score_snapshot"), dict) and rec["score_snapshot"] else cur_phrase
+        return rec, snap
+
+    _verify_take_integrity(manifest_entry, phrase=cur_phrase, is_legacy=True)
+    return manifest_entry, cur_phrase
 
 
 def _require_candidate(cover: dict, cand: dict, phrase: dict | None = None) -> None:
@@ -350,38 +495,63 @@ def register_v3_routes(
         if choice not in ("A", "B"):
             raise HTTPException(status_code=400, detail="choice 必须为 'A' 或 'B'")
 
+        proj = repo.get_project(cov["project_id"])
         decisions = copy.deepcopy(cov.get("decisions") or {})
         phrases_map = dict(decisions.get("phrases") or {})
         undo_stack = list(decisions.get("undo_stack") or [])
 
         prev_entry = copy.deepcopy(phrases_map.get(req.phrase_id))
-        undo_stack.append({"phrase_id": req.phrase_id, "previous": prev_entry, "ts": utc_now()})
+        prev_user_action: str | None = None
+        if proj and isinstance(proj.get("score"), dict):
+            for p in proj["score"].get("phrases") or []:
+                if str(p.get("id")) == req.phrase_id:
+                    prev_user_action = p.get("user_action")
+                    break
+
+        resolved_take: dict[str, Any] = {}
+        resolved_take_id: str | None = None
+        if choice == "B":
+            resolved_take, take_phrase = _resolve_take_for_phrase(cov, proj, req.phrase_id, req.take_id)
+            _require_candidate(cov, resolved_take, take_phrase)
+            resolved_take_id = str(resolved_take.get("take_id") or "").strip() or None
+
+        undo_stack.append(
+            {
+                "phrase_id": req.phrase_id,
+                "previous": prev_entry,
+                "previous_user_action": prev_user_action,
+                "ts": utc_now(),
+            }
+        )
         if len(undo_stack) > 100:
             undo_stack = undo_stack[-100:]
 
-        cand_manifest = (cov.get("artifacts") or {}).get("candidate_manifest") or {}
-        cand_info = cand_manifest.get(req.phrase_id) or {}
-        if choice == "B":
-            project = repo.get_project(cov["project_id"]) or {}
-            phrases = (project.get("score") or {}).get("phrases") or []
-            _require_candidate(cov, cand_info, next((p for p in phrases if p.get("id") == req.phrase_id), None))
+        resolved_action = (
+            req.action
+            or (resolved_take.get("action") if choice == "B" else None)
+            or ("keep_direct" if choice == "A" else "resing_f0")
+        )
         phrases_map[req.phrase_id] = {
             "choice": choice,
-            "action": req.action or cand_info.get("action") or ("keep_direct" if choice == "A" else "resing_f0"),
-            "candidate_wav": cand_info.get("wav_path", "") if choice == "B" else "",
+            "take_id": resolved_take_id if choice == "B" else None,
+            "action": resolved_action,
+            "candidate_wav": str(resolved_take.get("wav_path") or "") if choice == "B" else "",
+            "content_digest": str(resolved_take.get("content_digest") or "") if choice == "B" else "",
+            "start": float(resolved_take.get("start") or 0.0) if choice == "B" else None,
+            "end": float(resolved_take.get("end") or 0.0) if choice == "B" else None,
             "updated_at": utc_now(),
         }
         decisions["phrases"] = phrases_map
         decisions["undo_stack"] = undo_stack
 
-        # Keep user_action synced on linked project score so auto suggestions never override user choice
-        proj = repo.get_project(cov["project_id"])
+        # Prepare updated project score WITHOUT writing yet — commit atomically in ONE SQLite transaction!
+        updated_score: dict[str, Any] | None = None
         if proj and isinstance(proj.get("score"), dict):
             sc = copy.deepcopy(proj["score"])
             for p in sc.get("phrases") or []:
                 if str(p.get("id")) == req.phrase_id:
                     p["user_action"] = "keep_direct" if choice == "A" else phrases_map[req.phrase_id]["action"]
-            repo.update_project(cov["project_id"], score=sc)
+            updated_score = sc
 
         try:
             updated = repo.update_v3_cover(
@@ -389,6 +559,7 @@ def register_v3_routes(
                 expected_version=req.expected_version,
                 bump_version=True,
                 decisions=decisions,
+                project_score=updated_score,
                 append_log={"level": "info", "message": f"乐句 {req.phrase_id} 已采用 {choice} 版"},
             )
         except ValueError as exc:
@@ -410,12 +581,31 @@ def register_v3_routes(
         last = undo_stack.pop()
         pid = str(last["phrase_id"])
         phrases_map = dict(decisions.get("phrases") or {})
-        if last.get("previous") is None:
+        prev_entry = last.get("previous")
+        if prev_entry is None:
             phrases_map.pop(pid, None)
         else:
-            phrases_map[pid] = last["previous"]
+            phrases_map[pid] = copy.deepcopy(prev_entry)
         decisions["phrases"] = phrases_map
         decisions["undo_stack"] = undo_stack
+
+        # Restore project.score user_action atomically in the same transaction
+        proj = repo.get_project(cov["project_id"])
+        updated_score: dict[str, Any] | None = None
+        if proj and isinstance(proj.get("score"), dict):
+            sc = copy.deepcopy(proj["score"])
+            for p in sc.get("phrases") or []:
+                if str(p.get("id")) == pid:
+                    if "previous_user_action" in last:
+                        if last["previous_user_action"] is None:
+                            p.pop("user_action", None)
+                        else:
+                            p["user_action"] = last["previous_user_action"]
+                    elif isinstance(prev_entry, dict):
+                        p["user_action"] = "keep_direct" if prev_entry.get("choice") == "A" else prev_entry.get("action")
+                    else:
+                        p.pop("user_action", None)
+            updated_score = sc
 
         try:
             updated = repo.update_v3_cover(
@@ -423,6 +613,7 @@ def register_v3_routes(
                 expected_version=req.expected_version,
                 bump_version=True,
                 decisions=decisions,
+                project_score=updated_score,
                 append_log={"level": "info", "message": f"撤销乐句 {pid} 的上次选择"},
             )
         except ValueError as exc:
@@ -514,9 +705,22 @@ def register_v3_routes(
         if skipped or not candidate or candidate.get("action") != req.action:
             raise HTTPException(422, skipped or "本次未生成指定候选，已保留直出 A。")
         _require_candidate(cov, candidate, target_phrase)
+        take_rec = _build_take_record(
+            cover_id=cover_id,
+            phrase_id=req.phrase_id,
+            take_id=attempt,
+            cand=candidate,
+            phrase=target_phrase,
+        )
         manifest = dict(artifacts.get("candidate_manifest") or {})
-        manifest[req.phrase_id] = {**candidate, "take_id": attempt}
+        manifest[req.phrase_id] = take_rec
         artifacts["candidate_manifest"] = manifest
+        takes_map = copy.deepcopy(artifacts.get("candidate_takes") or {})
+        takes_map.setdefault(req.phrase_id, {})[attempt] = take_rec
+        artifacts["candidate_takes"] = takes_map
+        preview_map = dict(artifacts.get("preview_takes") or {})
+        preview_map[req.phrase_id] = attempt
+        artifacts["preview_takes"] = preview_map
         (artifacts.get("refine_skipped_reasons") or {}).pop(req.phrase_id, None)
         if res.get("phrase_traces") and req.phrase_id in res["phrase_traces"]:
             p_traces = dict(artifacts.get("phrase_traces") or {})
@@ -570,14 +774,15 @@ def register_v3_routes(
                 bump_version=True,
                 artifacts=artifacts,
                 diagnostics=diagnostics,
-                append_log={"level": "info", "message": f"单句 {req.phrase_id} 已生成新候选 B ({req.action})，直出 A 未覆盖"},
+                project_score=score,
+                append_log={"level": "info", "message": f"单句 {req.phrase_id} 已生成新候选 B ({req.action}, take={attempt[:8]})，直出 A 未覆盖"},
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         assert updated is not None
-        repo.update_project(cov["project_id"], score=score)
         return {
             "ok": True,
+            "take_id": attempt,
             "candidate": manifest.get(req.phrase_id),
             "cover": _attach_cover_view_fields(repo, updated, include_score=True),
         }
@@ -632,24 +837,35 @@ def register_v3_routes(
         from app.services.v3_audio_splice import splice_candidates_onto_direct_a
 
         decisions_map = (cov.get("decisions") or {}).get("phrases") or {}
-        cand_manifest = artifacts.get("candidate_manifest") or {}
         replacements: list[dict[str, Any]] = []
-        score_by_id = {p["id"]: p for p in ((proj or {}).get("score") or {}).get("phrases", [])}
         for pid, dec in decisions_map.items():
             if dec.get("choice") == "B":
-                c_wav = dec.get("candidate_wav") or (cand_manifest.get(pid) or {}).get("wav_path")
-                c_meta = cand_manifest.get(pid) or {}
-                _require_candidate(cov, {**c_meta, "wav_path": c_wav}, score_by_id.get(pid))
-                if c_wav:
-                    replacements.append(
-                        {
-                            "phrase_id": pid,
-                            "start": float(c_meta.get("start", 0.0)),
-                            "end": float(c_meta.get("end", 0.0)),
-                            "wav_path": str(c_wav),
-                            "action": dec.get("action") or c_meta.get("action") or "resing_f0",
-                        }
-                    )
+                dec_take_id = dec.get("take_id")
+                take_rec, take_phrase = _resolve_take_for_phrase(
+                    cov,
+                    proj,
+                    pid,
+                    dec_take_id,
+                    legacy_wav_hint="" if dec_take_id is not None else str(dec.get("candidate_wav") or ""),
+                )
+                # Enforce decision's recorded digest if present (detects tampering even on legacy entries)
+                dec_digest = str(dec.get("content_digest") or "").strip()
+                if dec_digest:
+                    actual_d = file_sha256_digest(take_rec.get("wav_path"), prefix_len=0)
+                    if not actual_d or actual_d != dec_digest:
+                        raise HTTPException(422, f"乐句 {pid} 已采用候选文件摘要不匹配（可能被篡改），请改选 A 或重新生成。")
+                _require_candidate(cov, take_rec, take_phrase)
+                replacements.append(
+                    {
+                        "phrase_id": pid,
+                        "take_id": str(take_rec.get("take_id") or ""),
+                        "content_digest": str(take_rec.get("content_digest") or ""),
+                        "start": float(take_rec.get("start", 0.0)),
+                        "end": float(take_rec.get("end", 0.0)),
+                        "wav_path": str(take_rec["wav_path"]),
+                        "action": dec.get("action") or take_rec.get("action") or "resing_f0",
+                    }
+                )
 
         splice_info = splice_candidates_onto_direct_a(
             direct_vocal_a_path=Path(direct_a),
@@ -720,7 +936,14 @@ def register_v3_routes(
         return FileResponse(target_p, media_type="audio/wav", filename=f"{safe_title}_v3.wav")
 
     @router.get("/covers/{cover_id}/audio/{slot}")
-    def api_v3_stream_audio(cover_id: str, slot: str, request: Request, phrase_id: str = Query("")) -> Response:
+    def api_v3_stream_audio(
+        cover_id: str,
+        slot: str,
+        request: Request,
+        phrase_id: str = Query(""),
+        take_id: str = Query(""),
+        take: str = Query(""),
+    ) -> Response:
         cov = repo.get_v3_cover(cover_id)
         if cov is None:
             raise HTTPException(status_code=404, detail="Cover task not found")
@@ -736,11 +959,11 @@ def register_v3_routes(
         elif slot == "backing_harmonies":
             p = artifacts.get("backing_harmonies") or ""
         elif slot == "candidate":
-            cand = (artifacts.get("candidate_manifest") or {}).get(phrase_id) or {}
+            eff_take_id = take_id.strip() or take.strip() or None
             project = repo.get_project(cov["project_id"]) or {}
-            phrases = (project.get("score") or {}).get("phrases") or []
-            _require_candidate(cov, cand, next((ph for ph in phrases if ph.get("id") == phrase_id), None))
-            p = cand.get("wav_path") or ""
+            take_rec, take_phrase = _resolve_take_for_phrase(cov, project, phrase_id, eff_take_id)
+            _require_candidate(cov, take_rec, take_phrase)
+            p = str(take_rec.get("wav_path") or "")
         else:
             raise HTTPException(status_code=400, detail=f"未知音频槽位: {slot}")
         if not p or not Path(p).is_file():

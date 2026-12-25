@@ -333,9 +333,14 @@ export function V3Review() {
       setSavingDecision(true)
       setNotice(null)
       try {
+        const previewTakeId =
+          cover.artifacts?.preview_takes?.[selectedPhrase.phrase_id] ||
+          cover.artifacts?.candidate_manifest?.[selectedPhrase.phrase_id]?.take_id ||
+          undefined
         const res = await v3Api.setDecision(cover.id, {
           phrase_id: selectedPhrase.phrase_id,
           choice,
+          take_id: choice === 'B' ? previewTakeId : null,
           expected_version: cover.version,
         })
         setCover(res.cover)
@@ -479,6 +484,16 @@ export function V3Review() {
   const exportVersions = cover?.artifacts?.export_versions || []
   const cleanCount = Math.max(0, allPhrases.length - flaggedPhrases.length)
   const candMeta = selectedPhrase ? cover?.artifacts?.candidate_manifest?.[selectedPhrase.phrase_id] : undefined
+  const previewTakeId = selectedPhrase
+    ? cover?.artifacts?.preview_takes?.[selectedPhrase.phrase_id] || candMeta?.take_id || ''
+    : ''
+  const adoptedDecision = selectedPhrase ? decisionsMap[selectedPhrase.phrase_id] : undefined
+  const hasUnadoptedPreview = Boolean(
+    adoptedDecision?.choice === 'B' &&
+      adoptedDecision?.take_id &&
+      previewTakeId &&
+      adoptedDecision.take_id !== previewTakeId,
+  )
 
   return (
     <div className="space-y-6">
@@ -494,10 +509,10 @@ export function V3Review() {
       )}
       {cover && selectedPhrase?.candidate_ready && (
         <audio
-          key={`${cover.id}_${selectedPhrase.phrase_id}_${candMeta?.take_id || candMeta?.cache_key || ''}`}
+          key={`${cover.id}_${selectedPhrase.phrase_id}_${previewTakeId || candMeta?.cache_key || ''}`}
           ref={audioBRef}
-          data-take-id={candMeta?.take_id || candMeta?.cache_key || ''}
-          src={`${v3Api.audioUrl(cover.id, 'candidate', selectedPhrase.phrase_id)}&take=${encodeURIComponent(candMeta?.take_id || candMeta?.cache_key || '')}`}
+          data-take-id={previewTakeId || candMeta?.cache_key || ''}
+          src={v3Api.audioUrl(cover.id, 'candidate', selectedPhrase.phrase_id, previewTakeId || undefined)}
           onError={(e) => fallbackToA(e.currentTarget, '候选 B 音频请求或解码失败，已切回 A。')}
           onWaiting={() => { if (audioARef.current) audioARef.current.muted = false }}
           onEnded={() => { if (audioARef.current) audioARef.current.muted = false }}
@@ -757,6 +772,12 @@ export function V3Review() {
 
                 {/* Diagnostic Reason Banner */}
                 <div className="mb-3 text-xs text-[#8b94ab]">{selectedPhrase.reason}</div>
+
+                {hasUnadoptedPreview && (
+                  <div className="mb-3 text-xs leading-5 text-[#9aa5ff]">
+                    当前试听的是新生成的候选 B（未采用），导出仍将使用此前已采用的版本；点击「采用 B」后才会切换导出版本。
+                  </div>
+                )}
 
                 {(!selectedPhrase.lyrics || cover?.artifacts?.refine_skipped_reasons?.[selectedPhrase.phrase_id]) && (
                   <div className="mb-3 text-xs leading-5 text-[#fbbf24]">

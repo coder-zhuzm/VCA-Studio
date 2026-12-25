@@ -767,13 +767,15 @@ class SQLiteRepo:
         expected_version: int | None = None,
         bump_version: bool = False,
         append_log: dict[str, Any] | None = None,
+        project_score: dict[str, Any] | None = None,
         **fields: Any,
     ) -> dict[str, Any] | None:
-        """Update V3 cover row.
+        """Update V3 cover row (and optionally linked project score) in ONE atomic SQLite transaction.
 
         - When `reject_if_cancelled=True` and current status is `'cancelled'`, ignores the update
           and returns `None` (prevents late worker completion events from overwriting cancellation).
-        - When `expected_version` is given and mismatches, raises `ValueError("version_conflict")`.
+        - When `expected_version` is given and mismatches, raises `ValueError("version_conflict")`
+          BEFORE modifying either `v3_covers` or `projects`.
         """
         mapping: dict[str, Any] = {
             "title": "title",
@@ -836,10 +838,28 @@ class SQLiteRepo:
                 sets.append("version = ?")
                 vals.append(cur_ver + 1)
 
+            now = utc_now()
             sets.append("updated_at = ?")
-            vals.append(utc_now())
-            vals.append(cover_id)
-            conn.execute(f"UPDATE v3_covers SET {', '.join(sets)} WHERE id = ?", vals)
+            vals.append(now)
+
+            if expected_version is not None:
+                vals.extend([cover_id, int(expected_version)])
+                cur = conn.execute(
+                    f"UPDATE v3_covers SET {', '.join(sets)} WHERE id = ? AND version = ?",
+                    vals,
+                )
+                if cur.rowcount == 0:
+                    raise ValueError(f"version_conflict: expected={expected_version}, current={cur_ver}")
+            else:
+                vals.append(cover_id)
+                conn.execute(f"UPDATE v3_covers SET {', '.join(sets)} WHERE id = ?", vals)
+
+            if project_score is not None:
+                conn.execute(
+                    "UPDATE projects SET score_json = ?, updated_at = ? WHERE id = ?",
+                    (_jdump(project_score), now, row["project_id"]),
+                )
+
             updated = conn.execute("SELECT * FROM v3_covers WHERE id = ?", (cover_id,)).fetchone()
             assert updated is not None
             return self._row_to_v3_cover(updated)

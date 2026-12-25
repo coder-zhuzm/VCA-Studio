@@ -92,6 +92,8 @@ export interface V3CoverRecord {
         end: number
       }
     >
+    candidate_takes?: Record<string, Record<string, { take_id: string; wav_path: string; action: string; start: number; end: number }>>
+    preview_takes?: Record<string, string>
     refine_skipped_reason?: string
     refine_skipped_reasons?: Record<string, string>
     [key: string]: unknown
@@ -102,8 +104,10 @@ export interface V3CoverRecord {
       string,
       {
         choice: 'A' | 'B'
+        take_id?: string | null
         action: string
         candidate_wav?: string
+        content_digest?: string
         updated_at: string
       }
     >
@@ -297,7 +301,7 @@ export const v3Api = {
 
   setDecision: (
     coverId: string,
-    body: { phrase_id: string; choice: 'A' | 'B'; expected_version?: number; action?: string },
+    body: { phrase_id: string; choice: 'A' | 'B'; take_id?: string | null; expected_version?: number; action?: string },
   ) =>
     reqJson<{ ok: boolean; cover: V3CoverRecord }>(`/api/v3/covers/${coverId}/decisions`, {
       method: 'POST',
@@ -316,7 +320,7 @@ export const v3Api = {
     coverId: string,
     body: { phrase_id: string; action: string; new_lyrics?: string; expected_version?: number },
   ) =>
-    reqJson<{ ok: boolean; cover: V3CoverRecord }>(`/api/v3/covers/${coverId}/resing_phrase`, {
+    reqJson<{ ok: boolean; take_id?: string; cover: V3CoverRecord }>(`/api/v3/covers/${coverId}/resing_phrase`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -383,8 +387,13 @@ export const v3Api = {
       body: JSON.stringify(body),
     }),
 
-  audioUrl: (coverId: string, slot: string, phraseId?: string) =>
-    `/api/v3/covers/${coverId}/audio/${slot}${phraseId ? `?phrase_id=${encodeURIComponent(phraseId)}` : ''}`,
+  audioUrl: (coverId: string, slot: string, phraseId?: string, takeId?: string) => {
+    const qs = new URLSearchParams()
+    if (phraseId) qs.set('phrase_id', phraseId)
+    if (takeId) qs.set('take_id', takeId)
+    const query = qs.toString()
+    return `/api/v3/covers/${coverId}/audio/${slot}${query ? `?${query}` : ''}`
+  },
 
   downloadUrl: (coverId: string, version?: number) =>
     `/api/v3/covers/${coverId}/download${version != null ? `?version=${version}` : ''}`,
