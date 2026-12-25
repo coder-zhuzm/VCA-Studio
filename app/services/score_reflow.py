@@ -457,3 +457,244 @@ def reflow_score_phrase(
             out["phrases"] = phrases
             return out, warnings
     raise KeyError(f"Phrase not found: {phrase_id}")
+
+
+def plan_bounded_lyric_edit(
+    phrase: dict[str, Any],
+    new_lyrics: str,
+    *,
+    edit_start: float | None = None,
+    edit_end: float | None = None,
+    next_phrase_start: float | None = None,
+    crossfade_ms: float = 18.0,
+    min_note_sec: float = MIN_SPLIT_DURATION,
+) -> dict[str, Any]:
+    """Plan and validate a bounded sub-phrase lyric edit (Q11).
+
+    Rules:
+      - Keeps `[edit_start, edit_end]` strictly within `[phrase.start, min(phrase.end, next_phrase_start)]`.
+      - Declares explicit effective boundary including crossfade.
+      - Same char count -> recommends comparing F0 and MIDI (`compare_f0_midi`).
+      - Added/removed chars -> prioritizes MIDI duration allocation (`midi_priority`).
+      - Explicitly rejects unreasonable density (`code="density_exceeded"`), never truncates chars,
+        never crosses `next_phrase_start`, and never zero-pads gaps.
+    """
+    p_start = float(phrase.get("start") or 0.0)
+    raw_end = float(phrase.get("end") or p_start)
+    upper_bound = min(raw_end, float(next_phrase_start)) if next_phrase_start is not None else raw_end
+    upper_bound = max(p_start, upper_bound)
+
+    req_start = p_start if edit_start is None else float(edit_start)
+    req_end = upper_bound if edit_end is None else float(edit_end)
+    if req_start < p_start - 1e-4 or req_end > upper_bound + 1e-4 or req_end <= req_start + 1e-4:
+        return {
+            "ok": False,
+            "code": "invalid_boundary",
+            "warning": f"限定改词区间 [{req_start:.2f}s, {req_end:.2f}s] 超出本句合法范围 [{p_start:.2f}s, {upper_bound:.2f}s]。",
+            "requested_chars": len(extract_singable_chars(new_lyrics)),
+            "orig_selection_chars": 0,
+            "max_capacity": 0,
+            "overflow_chars": 0,
+            "recommended_mode": "midi_priority",
+            "candidate_methods": ["resing_midi"],
+            "effective_boundary": {
+                "edit_start_sec": round(req_start, 4),
+                "edit_end_sec": round(req_end, 4),
+                "crossfade_ms": float(crossfade_ms),
+                "crossfade_included": True,
+                "phrase_start_sec": round(p_start, 4),
+                "phrase_end_sec": round(upper_bound, 4),
+                "next_phrase_start_sec": round(float(next_phrase_start), 4) if next_phrase_start is not None else None,
+            },
+        }
+
+    eff_start = max(p_start, req_start)
+    eff_end = min(upper_bound, req_end)
+    notes = phrase.get("notes") or []
+    sel_notes: list[dict[str, Any]] = []
+    for n in notes:
+        ns = float(n.get("start") or p_start)
+        ne = float(n.get("end") or ns)
+        mid = 0.5 * (ns + ne)
+        if eff_start - 1e-4 <= mid <= eff_end + 1e-4:
+            sel_notes.append(copy.deepcopy(n))
+
+    orig_sel_lyric_notes = [n for n in sel_notes if n.get("type") == "lyric"]
+    orig_sel_text = "".join(str(n.get("char") or "") for n in orig_sel_lyric_notes if str(n.get("char") or "") not in ("", "-"))
+    orig_sel_count = len(extract_singable_chars(orig_sel_text)) if orig_sel_text else len(orig_sel_lyric_notes)
+
+    sub_phrase = {
+        "id": str(phrase.get("id") or "phr"),
+        "start": eff_start,
+        "end": eff_end,
+        "orig_lyrics": orig_sel_text,
+        "lyrics_language": str(phrase.get("lyrics_language") or ""),
+        "notes": sel_notes,
+    }
+    pf = preflight_lyric_reflow(
+        sub_phrase,
+        new_lyrics,
+        next_phrase_start=eff_end,
+        min_note_sec=min_note_sec,
+    )
+    requested = int(pf["requested_chars"])
+    overflow = int(pf["overflow_chars"])
+
+    # Same char count compares F0 & MIDI; add/remove prioritizes MIDI duration allocation
+    if orig_sel_count > 0 and requested == orig_sel_count:
+        recommended_mode = "compare_f0_midi"
+        candidate_methods = ["resing_f0", "resing_midi"]
+    else:
+        recommended_mode = "midi_priority"
+        candidate_methods = ["resing_midi", "resing_f0"]
+
+    code = "ok"
+    if not pf["ok"]:
+        if requested == 0:
+            code = "empty_lyrics"
+        elif overflow > 0:
+            code = "density_exceeded"
+        elif pf.get("unsupported_chars"):
+            code = "phoneme_unsupported"
+        else:
+            code = "preflight_failed"
+
+    return {
+        **pf,
+        "code": code,
+        "orig_selection_chars": orig_sel_count,
+        "char_delta": requested - orig_sel_count,
+        "recommended_mode": recommended_mode,
+        "candidate_methods": candidate_methods,
+        "effective_boundary": {
+            "edit_start_sec": round(eff_start, 4),
+            "edit_end_sec": round(eff_end, 4),
+            "crossfade_ms": float(crossfade_ms),
+            "crossfade_included": True,
+            "phrase_start_sec": round(p_start, 4),
+            "phrase_end_sec": round(upper_bound, 4),
+            "next_phrase_start_sec": round(float(next_phrase_start), 4) if next_phrase_start is not None else None,
+        },
+        "selected_note_count": len(sel_notes),
+    }
+
+
+def reflow_bounded_phrase_selection(
+    phrase: dict[str, Any],
+    new_lyrics: str,
+    *,
+    edit_start: float | None = None,
+    edit_end: float | None = None,
+    next_phrase_start: float | None = None,
+    mark_confirmed: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Reflow ONLY notes inside `[edit_start, edit_end]` of a phrase, keeping unselected notes untouched.
+
+    Raises ValueError if density or boundary validation fails (never truncates or crosses next phrase).
+    """
+    plan = plan_bounded_lyric_edit(
+        phrase,
+        new_lyrics,
+        edit_start=edit_start,
+        edit_end=edit_end,
+        next_phrase_start=next_phrase_start,
+    )
+    if not plan["ok"]:
+        raise ValueError(plan.get("warning") or f"限定区间改词校验失败 ({plan.get('code')})")
+
+    eff_start = float(plan["effective_boundary"]["edit_start_sec"])
+    eff_end = float(plan["effective_boundary"]["edit_end_sec"])
+    p_start = float(phrase.get("start") or 0.0)
+    updated = copy.deepcopy(phrase)
+    notes = [copy.deepcopy(n) for n in (updated.get("notes") or [])]
+
+    prefix: list[dict[str, Any]] = []
+    selected: list[dict[str, Any]] = []
+    suffix: list[dict[str, Any]] = []
+    for n in notes:
+        ns = float(n.get("start") or p_start)
+        ne = float(n.get("end") or ns)
+        mid = 0.5 * (ns + ne)
+        if mid < eff_start - 1e-4:
+            prefix.append(n)
+        elif mid <= eff_end + 1e-4:
+            selected.append(n)
+        else:
+            suffix.append(n)
+
+    sub_phrase = {
+        "id": str(updated.get("id") or "phr"),
+        "start": eff_start,
+        "end": eff_end,
+        "orig_lyrics": "".join(str(n.get("char") or "") for n in selected if n.get("type") == "lyric"),
+        "lyrics_language": str(updated.get("lyrics_language") or ""),
+        "notes": selected,
+    }
+    reflowed_sub, _ = reflow_phrase_notes(
+        sub_phrase,
+        new_lyrics,
+        next_phrase_start=eff_end,
+        mark_confirmed=mark_confirmed,
+    )
+    # Guarantee no character was truncated
+    req_chars = extract_singable_chars(new_lyrics)
+    actual_sub_chars = [
+        str(n.get("char") or "")
+        for n in (reflowed_sub.get("notes") or [])
+        if n.get("type") == "lyric" and str(n.get("char") or "") not in ("", "-")
+    ]
+    if len(actual_sub_chars) != len(req_chars):
+        raise ValueError(
+            f"限定区间 [{eff_start:.2f}s, {eff_end:.2f}s] 无法完整容纳全部 {len(req_chars)} 字（仅可分配 {len(actual_sub_chars)} 字），已拒绝截字。"
+        )
+
+    combined_notes = _renumber_note_ids(str(updated.get("id") or "phr"), prefix + (reflowed_sub.get("notes") or []) + suffix)
+    full_lyrics = "".join(
+        str(n.get("char") or "")
+        for n in combined_notes
+        if n.get("type") == "lyric" and str(n.get("char") or "") not in ("", "-")
+    )
+    updated["notes"] = combined_notes
+    updated["new_lyrics"] = full_lyrics
+    updated["dirty"] = True
+    updated["lyric_modified"] = True
+    updated["lyrics_revision"] = int(phrase.get("lyrics_revision") or 0) + 1
+    if mark_confirmed and full_lyrics:
+        updated["lyrics_source"] = "confirmed"
+        updated["lyrics_confirmed"] = True
+    updated["last_bounded_edit"] = plan["effective_boundary"]
+
+    _, all_tones = lyrics_to_pinyins(extract_singable_chars(full_lyrics))
+    return updated, detect_daozi_warnings(combined_notes, all_tones)
+
+
+def reflow_score_bounded_phrase(
+    score: dict[str, Any],
+    phrase_id: str,
+    new_lyrics: str,
+    *,
+    edit_start: float | None = None,
+    edit_end: float | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Apply a bounded sub-phrase lyric edit inside a full `VocalScore` dict."""
+    out = copy.deepcopy(score)
+    phrases = out.get("phrases") or []
+    for idx, phr in enumerate(phrases):
+        if str(phr.get("id")) == str(phrase_id):
+            next_start = (
+                float(phrases[idx + 1]["start"])
+                if (idx + 1 < len(phrases) and phrases[idx + 1].get("start") is not None)
+                else None
+            )
+            new_phr, warnings = reflow_bounded_phrase_selection(
+                phr,
+                new_lyrics,
+                edit_start=edit_start,
+                edit_end=edit_end,
+                next_phrase_start=next_start,
+            )
+            phrases[idx] = new_phr
+            out["phrases"] = phrases
+            return out, warnings
+    raise KeyError(f"Phrase not found: {phrase_id}")
+

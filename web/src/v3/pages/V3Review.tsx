@@ -79,10 +79,12 @@ export function V3Review() {
   const [currentTime, setCurrentTime] = useState(0)
   const [bPlaybackErrorKey, setBPlaybackErrorKey] = useState<string | null>(null)
 
-  // Manual resing controls
+  // Manual resing controls (incl. Q11 bounded in-phrase selection)
   const [manualOpen, setManualOpen] = useState(false)
   const [manualAction, setManualAction] = useState('resing_f0')
   const [manualLyrics, setManualLyrics] = useState('')
+  const [boundedStart, setBoundedStart] = useState('')
+  const [boundedEnd, setBoundedEnd] = useState('')
   const [preflightWarning, setPreflightWarning] = useState<string | null>(null)
   const [resinging, setResinging] = useState(false)
   const [savingDecision, setSavingDecision] = useState(false)
@@ -589,12 +591,17 @@ export function V3Review() {
       setNotice(null)
       setPreflightWarning(null)
       try {
+        const parsedStart = boundedStart.trim() !== '' ? Number(boundedStart) : undefined
+        const parsedEnd = boundedEnd.trim() !== '' ? Number(boundedEnd) : undefined
+        const hasBounded = Number.isFinite(parsedStart) || Number.isFinite(parsedEnd)
         const changedLyrics =
-          requiresLyrics && targetLyrics !== selectedPhrase.lyrics.trim() ? targetLyrics : undefined
+          requiresLyrics && (hasBounded || targetLyrics !== selectedPhrase.lyrics.trim()) ? targetLyrics : undefined
         if (changedLyrics) {
           const pf = await v3Api.preflightLyrics(cover.id, {
             phrase_id: reqPhraseId,
             new_lyrics: changedLyrics,
+            ...(Number.isFinite(parsedStart) ? { edit_start: parsedStart } : {}),
+            ...(Number.isFinite(parsedEnd) ? { edit_end: parsedEnd } : {}),
           })
           if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
           if (!pf.ok) {
@@ -608,6 +615,8 @@ export function V3Review() {
           phrase_id: reqPhraseId,
           action,
           new_lyrics: changedLyrics,
+          ...(Number.isFinite(parsedStart) ? { edit_start: parsedStart } : {}),
+          ...(Number.isFinite(parsedEnd) ? { edit_end: parsedEnd } : {}),
           expected_version: cover.version,
         })
         if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
@@ -616,6 +625,8 @@ export function V3Review() {
         setBPlaybackErrorKey(null)
         setActiveSide('B')
         setManualOpen(false)
+        setBoundedStart('')
+        setBoundedEnd('')
         setPreflightWarning(null)
         setNotice(`已为该句生成新候选 B（${ACTION_BADGE[action] || action}），原直出 A 保持只读`)
       } catch (err) {
@@ -626,7 +637,7 @@ export function V3Review() {
         if (mountedRef.current && resingSeqRef.current === reqSeq) setResinging(false)
       }
     },
-    [cover, selectedPhrase, resinging, manualLyrics, upsertCover, handleApiError],
+    [cover, selectedPhrase, resinging, manualLyrics, boundedStart, boundedEnd, upsertCover, handleApiError],
   )
 
   const needsLyrics = manualAction.startsWith('resing_')
@@ -1263,9 +1274,47 @@ export function V3Review() {
                         setManualLyrics(e.target.value)
                         if (preflightWarning) setPreflightWarning(null)
                       }}
-                      placeholder={needsLyrics ? '请输入本句完整歌词' : '此模式沿用原人声，不改词'}
+                      placeholder={needsLyrics ? '请输入本句或限定选区歌词' : '此模式沿用原人声，不改词'}
                       className="w-full rounded-lg border border-[#252c3f] bg-[#161a24] px-3 py-2 text-xs text-white outline-none focus:border-[#6370f8]"
                     />
+                    {needsLyrics && (
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#8b94ab]">
+                        <span>限定改词区间（可选，区间外 PCM 逐采样一致）：</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min={selectedPhrase.start}
+                          max={selectedPhrase.end}
+                          value={boundedStart}
+                          onChange={(e) => setBoundedStart(e.target.value)}
+                          placeholder={`起点 ${selectedPhrase.start.toFixed(2)}s`}
+                          className="w-24 rounded-md border border-[#252c3f] bg-[#161a24] px-2 py-1 text-xs text-white outline-none focus:border-[#6370f8]"
+                        />
+                        <span>–</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min={selectedPhrase.start}
+                          max={selectedPhrase.end}
+                          value={boundedEnd}
+                          onChange={(e) => setBoundedEnd(e.target.value)}
+                          placeholder={`终点 ${selectedPhrase.end.toFixed(2)}s`}
+                          className="w-24 rounded-md border border-[#252c3f] bg-[#161a24] px-2 py-1 text-xs text-white outline-none focus:border-[#6370f8]"
+                        />
+                        {(boundedStart || boundedEnd) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBoundedStart('')
+                              setBoundedEnd('')
+                            }}
+                            className="cursor-pointer text-[#9aa4bd] hover:text-white"
+                          >
+                            清除区间
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {preflightWarning && (
                       <div className="break-words rounded-lg border border-[#fbbf24]/30 bg-[#fbbf24]/10 px-3 py-2 text-xs text-[#fbbf24]">
                         {preflightWarning}

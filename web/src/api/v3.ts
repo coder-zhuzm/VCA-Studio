@@ -410,7 +410,14 @@ export const v3Api = {
 
   resingPhrase: (
     coverId: string,
-    body: { phrase_id: string; action: string; new_lyrics?: string; expected_version?: number },
+    body: {
+      phrase_id: string
+      action: string
+      new_lyrics?: string
+      edit_start?: number
+      edit_end?: number
+      expected_version?: number
+    },
   ) =>
     reqJson<{ ok: boolean; take_id?: string; cover: V3CoverRecord }>(`/api/v3/covers/${coverId}/resing_phrase`, {
       method: 'POST',
@@ -488,14 +495,26 @@ export const v3Api = {
       body: JSON.stringify(body),
     }),
 
-  preflightLyrics: (coverId: string, body: { phrase_id: string; new_lyrics: string }) =>
+  preflightLyrics: (
+    coverId: string,
+    body: { phrase_id: string; new_lyrics: string; edit_start?: number; edit_end?: number },
+  ) =>
     reqJson<{
       ok: boolean
+      code?: string
       requested_chars: number
       current_slots: number
       max_capacity: number
       overflow_chars: number
       warning: string
+      recommended_mode?: 'compare_f0_midi' | 'midi_priority'
+      candidate_methods?: string[]
+      effective_boundary?: {
+        edit_start_sec: number
+        edit_end_sec: number
+        crossfade_ms: number
+        crossfade_included: boolean
+      }
       adjustable_range: {
         start: number
         end: number

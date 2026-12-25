@@ -108,12 +108,16 @@ class V3ForceResingPhraseRequest(BaseModel):
     phrase_id: str
     action: Literal["resing_f0", "resing_midi", "rvc_retry", "clean_local"] = "resing_f0"
     new_lyrics: str | None = None
+    edit_start: float | None = None
+    edit_end: float | None = None
     expected_version: int | None = None
 
 
 class V3LyricsPreflightRequest(BaseModel):
     phrase_id: str
     new_lyrics: str = ""
+    edit_start: float | None = None
+    edit_end: float | None = None
 
 
 class V3ExportRequest(BaseModel):
@@ -540,7 +544,11 @@ def _require_candidate(
     if not cand.get("wav_path"):
         msg = "改词未完成：本次未生成可用的候选 B，请保留直出 A。" if is_lyric_edit else "本次未生成可用的候选 B，请保留直出 A。"
         raise HTTPException(422, msg)
-    timing = phrase if phrase and "start" in phrase and "end" in phrase else cand
+    timing = (
+        cand
+        if cand.get("bounded_edit") and "start" in cand and "end" in cand
+        else (phrase if phrase and "start" in phrase and "end" in phrase else cand)
+    )
     start = float(timing.get("start") or 0)
     duration = float(timing.get("end") or 0) - start
     check_res = evaluate_candidate(
@@ -872,6 +880,20 @@ def register_v3_routes(
         v3_hub.publish_threadsafe({"type": "v3_cover_update", "cover": _attach_cover_view_fields(repo, updated)})
         return {"ok": True, "undone": True, "cover": _attach_cover_view_fields(repo, updated, include_score=True)}
 
+    def _require_bounded_edit_enabled() -> None:
+        settings = repo.get_settings()
+        if settings.get("v3_bounded_edit_enabled", True) is False:
+            raise HTTPException(status_code=503, detail="限定区间改词已通过独立开关关闭，可在设置中重新启用。")
+
+    @router.get("/bounded_edit/enabled")
+    def api_v3_get_bounded_edit_enabled() -> dict[str, Any]:
+        return {"ok": True, "bounded_edit_enabled": bool(repo.get_settings().get("v3_bounded_edit_enabled", True))}
+
+    @router.put("/bounded_edit/enabled")
+    def api_v3_set_bounded_edit_enabled(enabled: bool = Query(...)) -> dict[str, Any]:
+        repo.set_setting("v3_bounded_edit_enabled", bool(enabled))
+        return {"ok": True, "bounded_edit_enabled": bool(enabled)}
+
     @router.post("/covers/{cover_id}/lyrics_preflight")
     def api_v3_lyrics_preflight(cover_id: str, req: V3LyricsPreflightRequest) -> dict[str, Any]:
         """Pre-check phrase capacity, adjustable time range, and character validity before lyric editing."""
@@ -890,13 +912,24 @@ def register_v3_routes(
             if (idx + 1 < len(phrases) and phrases[idx + 1].get("start") is not None)
             else None
         )
+        if req.edit_start is not None or req.edit_end is not None:
+            _require_bounded_edit_enabled()
+            from app.services.score_reflow import plan_bounded_lyric_edit
+
+            return plan_bounded_lyric_edit(
+                phrases[idx],
+                req.new_lyrics,
+                edit_start=req.edit_start,
+                edit_end=req.edit_end,
+                next_phrase_start=next_start,
+            )
         from app.services.score_reflow import preflight_lyric_reflow
 
         return preflight_lyric_reflow(phrases[idx], req.new_lyrics, next_phrase_start=next_start)
 
     @router.post("/covers/{cover_id}/resing_phrase")
     def api_v3_force_resing_phrase(cover_id: str, req: V3ForceResingPhraseRequest) -> dict[str, Any]:
-        """Force-generate candidate B for ANY phrase (even with unchanged lyrics/pitch) without touching A."""
+        """Force-generate candidate B for ANY phrase (or Q11 bounded selection) without touching A."""
         cov = repo.get_v3_cover(cover_id)
         if cov is None:
             raise HTTPException(status_code=404, detail="Cover task not found")
@@ -918,23 +951,52 @@ def register_v3_routes(
 
         if req.expected_version is not None and req.expected_version != cov["version"]:
             raise HTTPException(409, "任务已更新，请刷新后重试。")
+        is_bounded_edit = req.edit_start is not None or req.edit_end is not None
+        bounded_plan: dict[str, Any] | None = None
         is_lyric_edit = req.new_lyrics is not None
+        if is_bounded_edit:
+            _require_bounded_edit_enabled()
         if is_lyric_edit:
             if req.action not in RESING or not (req.new_lyrics or "").strip():
                 raise HTTPException(422, "改词未完成：改词时请选择 SoulX 并填写完整歌词。")
-            from app.services.score_reflow import preflight_lyric_reflow, reflow_score_phrase
+            if is_bounded_edit:
+                from app.services.score_reflow import plan_bounded_lyric_edit, reflow_score_bounded_phrase
 
-            pf = preflight_lyric_reflow(
-                target_phrase,
-                (req.new_lyrics or "").strip(),
-                next_phrase_start=next_phrase_start,
-            )
-            if not pf["ok"]:
-                warn = pf.get("warning") or "新歌词超出当前句可容纳范围，请精简字数或调整范围。"
-                raise HTTPException(422, f"改词未完成：{warn}")
+                bounded_plan = plan_bounded_lyric_edit(
+                    target_phrase,
+                    (req.new_lyrics or "").strip(),
+                    edit_start=req.edit_start,
+                    edit_end=req.edit_end,
+                    next_phrase_start=next_phrase_start,
+                )
+                if not bounded_plan["ok"]:
+                    warn = bounded_plan.get("warning") or "限定改词区间无法容纳该歌词，请调整字数或选区。"
+                    raise HTTPException(422, f"改词未完成：{warn}")
+                try:
+                    score, _ = reflow_score_bounded_phrase(
+                        score,
+                        req.phrase_id,
+                        (req.new_lyrics or "").strip(),
+                        edit_start=req.edit_start,
+                        edit_end=req.edit_end,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(422, f"改词未完成：{exc}") from exc
+                target_phrase = next(p for p in score["phrases"] if str(p.get("id")) == req.phrase_id)
+            else:
+                from app.services.score_reflow import preflight_lyric_reflow, reflow_score_phrase
 
-            score, _ = reflow_score_phrase(score, req.phrase_id, (req.new_lyrics or "").strip())
-            target_phrase = next(p for p in score["phrases"] if str(p.get("id")) == req.phrase_id)
+                pf = preflight_lyric_reflow(
+                    target_phrase,
+                    (req.new_lyrics or "").strip(),
+                    next_phrase_start=next_phrase_start,
+                )
+                if not pf["ok"]:
+                    warn = pf.get("warning") or "新歌词超出当前句可容纳范围，请精简字数或调整范围。"
+                    raise HTTPException(422, f"改词未完成：{warn}")
+
+                score, _ = reflow_score_phrase(score, req.phrase_id, (req.new_lyrics or "").strip())
+                target_phrase = next(p for p in score["phrases"] if str(p.get("id")) == req.phrase_id)
 
             target_phrase["lyrics_source"] = "confirmed"
             target_phrase["lyrics_confirmed"] = True
@@ -964,30 +1026,33 @@ def register_v3_routes(
             preset.update(retry_params(preset))
 
         diag_trace_on = is_diagnostics_trace_enabled(settings=repo.get_settings())
+        dispatch_payload: dict[str, Any] = {
+            "score": score,
+            "phrase_ids": [req.phrase_id],
+            "phrase_actions": {req.phrase_id: req.action},
+            "candidate_only": True,
+            "require_real_svs": True,
+            "require_rvc": True,
+            "cache_dir": str(cand_dir),
+            "output_vocal_path": str(artifacts.get("direct_vocal_a") or (proj_dir / "v3" / "direct_vocal_a.wav")),
+            "reference_vocal_path": str(artifacts.get("lead_dry") or cov["source_audio_path"]),
+            "model_id": str((model or {}).get("id") or ""),
+            "model_version": str((model or {}).get("updated_at") or ""),
+            "rvc_checkpoint_path": str((model or {}).get("checkpoint_path") or ""),
+            "rvc_index_path": str((model or {}).get("index_path") or ""),
+            "index_rate": float(preset.get("index_rate", 0.70)),
+            "protect": float(preset.get("protect", 0.33)),
+            "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
+            "models_cache_dir": str(dirs["models_cache"]),
+            "diagnostics_trace": diag_trace_on,
+            "trace_dir": str(proj_dir / "v3" / "trace"),
+        }
+        if is_bounded_edit and bounded_plan is not None:
+            dispatch_payload["bounded_edit"] = bounded_plan["effective_boundary"]
         try:
             res = orchestrator._dispatch_worker_stage(
                 job_type="svs_render",
-                payload={
-                    "score": score,
-                    "phrase_ids": [req.phrase_id],
-                    "phrase_actions": {req.phrase_id: req.action},
-                    "candidate_only": True,
-                    "require_real_svs": True,
-                    "require_rvc": True,
-                    "cache_dir": str(cand_dir),
-                    "output_vocal_path": str(artifacts.get("direct_vocal_a") or (proj_dir / "v3" / "direct_vocal_a.wav")),
-                    "reference_vocal_path": str(artifacts.get("lead_dry") or cov["source_audio_path"]),
-                    "model_id": str((model or {}).get("id") or ""),
-                    "model_version": str((model or {}).get("updated_at") or ""),
-                    "rvc_checkpoint_path": str((model or {}).get("checkpoint_path") or ""),
-                    "rvc_index_path": str((model or {}).get("index_path") or ""),
-                    "index_rate": float(preset.get("index_rate", 0.70)),
-                    "protect": float(preset.get("protect", 0.33)),
-                    "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
-                    "models_cache_dir": str(dirs["models_cache"]),
-                    "diagnostics_trace": diag_trace_on,
-                    "trace_dir": str(proj_dir / "v3" / "trace"),
-                },
+                payload=dispatch_payload,
                 work_dir=proj_dir / "v3" / f"work_resing_{req.phrase_id}",
                 progress_cb=lambda _s, _p, _m: None,
                 cover_id=cover_id,
@@ -1003,15 +1068,30 @@ def register_v3_routes(
             if is_lyric_edit and "改词未完成" not in base_msg:
                 base_msg = f"改词未完成：{base_msg}"
             raise HTTPException(422, base_msg)
-        check_res = _require_candidate(cov, candidate, target_phrase, is_lyric_edit=is_lyric_edit)
+
+        check_phrase = copy.deepcopy(target_phrase)
+        if is_bounded_edit and bounded_plan is not None:
+            eb = bounded_plan["effective_boundary"]
+            candidate = dict(candidate)
+            candidate["start"] = float(eb["edit_start_sec"])
+            candidate["end"] = float(eb["edit_end_sec"])
+            candidate["bounded_edit"] = True
+            candidate["effective_boundary"] = eb
+            check_phrase["start"] = float(eb["edit_start_sec"])
+            check_phrase["end"] = float(eb["edit_end_sec"])
+
+        check_res = _require_candidate(cov, candidate, check_phrase, is_lyric_edit=is_lyric_edit)
         take_rec = _build_take_record(
             cover_id=cover_id,
             phrase_id=req.phrase_id,
             take_id=attempt,
             cand=candidate,
-            phrase=target_phrase,
+            phrase=check_phrase,
             check_result=check_res,
         )
+        if is_bounded_edit and bounded_plan is not None:
+            take_rec["bounded_edit"] = True
+            take_rec["effective_boundary"] = bounded_plan["effective_boundary"]
         manifest = dict(artifacts.get("candidate_manifest") or {})
         manifest[req.phrase_id] = take_rec
         artifacts["candidate_manifest"] = manifest
