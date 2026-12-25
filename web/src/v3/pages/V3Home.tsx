@@ -27,6 +27,7 @@ import {
   type V3CoverRecord,
   type V3DetectionResult,
   type V3InputMode,
+  type V3LibrarySong,
   uploadV3AudioWithProgress,
   v3Api,
 } from '../../api/v3'
@@ -93,13 +94,29 @@ export function V3Home() {
   const [importIndex, setImportIndex] = useState<File | null>(null)
   const [importingModel, setImportingModel] = useState(false)
 
+  // Local curated song library (Q10 — independent toggle, strictly local)
+  const [libraryEnabled, setLibraryEnabled] = useState(true)
+  const [librarySongs, setLibrarySongs] = useState<V3LibrarySong[]>([])
+  const [libraryBusyId, setLibraryBusyId] = useState<string | null>(null)
+
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const accInputRef = useRef<HTMLInputElement | null>(null)
 
   const selectedModel = models.find((m) => m.id === selectedModelId) ?? null
   const primaryStaged = stagedFiles[0] ?? null
 
+  const refreshLibrary = async () => {
+    try {
+      const res = await v3Api.listLibrary(60)
+      setLibraryEnabled(res.library_enabled)
+      setLibrarySongs(res.songs || [])
+    } catch {
+      // non-blocking
+    }
+  }
+
   useEffect(() => {
+    void refreshLibrary()
     return () => {
       stagedFiles.forEach((f) => {
         if (f.previewUrl.startsWith('blob:')) URL.revokeObjectURL(f.previewUrl)
@@ -107,6 +124,57 @@ export function V3Home() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const handleReuseLibrarySong = async (song: V3LibrarySong) => {
+    if (libraryBusyId) return
+    if (!selectedModelId && models.length === 0) {
+      setImportOpen(true)
+      setFeedback({ kind: 'info', text: '请先导入一个本地 RVC 声音模型（.pth）' })
+      return
+    }
+    setLibraryBusyId(song.id)
+    setFeedback(null)
+    try {
+      const res = await v3Api.createCoverFromLibrary(song.id, {
+        model_id: selectedModelId,
+        preset,
+        auto_refine: autoRefine,
+      })
+      upsertCover(res.cover)
+      setFeedback({
+        kind: 'success',
+        text: `已复用「${song.title}」干轨与人工校对加入队列（使用当前模型重新换声，跳过分离与识词）`,
+      })
+      await refreshLibrary()
+    } catch (err) {
+      setFeedback({ kind: 'error', text: `曲库复用失败：${String(err)}` })
+    } finally {
+      setLibraryBusyId(null)
+    }
+  }
+
+  const handleToggleLibrary = async (next: boolean) => {
+    try {
+      const res = await v3Api.setLibraryEnabled(next)
+      setLibraryEnabled(res.library_enabled)
+      if (res.library_enabled) await refreshLibrary()
+    } catch (err) {
+      setFeedback({ kind: 'error', text: `切换曲库开关失败：${String(err)}` })
+    }
+  }
+
+  const handleSaveCoverToLibrary = async (cov: V3CoverRecord) => {
+    try {
+      const res = await v3Api.saveLibraryFromCover(cov.id, {
+        title: cov.title,
+        license_note: '用户本地已授权素材',
+      })
+      setFeedback({ kind: 'success', text: `已将「${res.song.title}」保存至本地精修曲库（v${res.song.active_version}）` })
+      await refreshLibrary()
+    } catch (err) {
+      setFeedback({ kind: 'error', text: `存入本地曲库失败：${String(err)}` })
+    }
+  }
 
   const handleStageFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList).filter((f) => /\.(wav|flac|mp3|m4a|ogg|aac)$/i.test(f.name))
@@ -888,6 +956,14 @@ export function V3Home() {
                               进入精修台
                             </DropdownMenu.Item>
                           )}
+                          {libraryEnabled && cov.artifacts?.lead_dry && (
+                            <DropdownMenu.Item
+                              onSelect={() => void handleSaveCoverToLibrary(cov)}
+                              className="cursor-pointer rounded-lg px-3 py-1.5 text-xs text-[#a5b4fc] outline-none hover:bg-[#23293b]"
+                            >
+                              存入本地精修曲库
+                            </DropdownMenu.Item>
+                          )}
                           <DropdownMenu.Item
                             onSelect={() => navigate('/workbench')}
                             className="cursor-pointer rounded-lg px-3 py-1.5 text-xs text-[#dbe2f2] outline-none hover:bg-[#23293b]"
@@ -908,6 +984,77 @@ export function V3Home() {
                         </DropdownMenu.Content>
                       </DropdownMenu.Portal>
                     </DropdownMenu.Root>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Q10 Local Curated Song Library (Independent Switch, Strictly Local) */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <h2 className="m-0 text-base font-semibold text-white">本地精修曲库</h2>
+            <span className="text-xs text-[#7c859c]">仅存本机已授权素材 · 换音色免重复分离与识词</span>
+          </div>
+          <div className="flex items-center gap-2 text-xs text-[#8b94ab]">
+            <span>{libraryEnabled ? '已启用' : '已停用'}</span>
+            <V3Switch checked={libraryEnabled} onCheckedChange={(v) => void handleToggleLibrary(v)} />
+          </div>
+        </div>
+
+        {!libraryEnabled ? (
+          <div className="v3-card px-5 py-4 text-xs text-[#64748b]">
+            本地精修曲库已通过独立开关停用，不影响主翻唱流程。
+          </div>
+        ) : librarySongs.length === 0 ? (
+          <div className="v3-card px-5 py-5 text-xs text-[#7c859c]">
+            暂无已入库曲目。可在精修台或最近任务菜单中点击「存入本地精修曲库」，后续更换音色时直接复用人工校对歌词与干轨。
+          </div>
+        ) : (
+          <div className="v3-card divide-y divide-[#1e2331] overflow-hidden">
+            {librarySongs.map((song) => {
+              const health = song.current_version?.overall_health || 'ok'
+              return (
+                <div
+                  key={song.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-[#181c26]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-sm font-medium text-white">{song.title}</span>
+                      <span className="rounded border border-[#2a3146] bg-[#161a24] px-1.5 py-0.5 text-[10px] text-[#9aa4bd]">
+                        v{song.active_version}
+                      </span>
+                      {song.musical_key && (
+                        <span className="text-[11px] text-[#8b94ab]">{song.musical_key}</span>
+                      )}
+                      <span
+                        className={cn(
+                          'rounded border px-1.5 py-0.5 text-[10px]',
+                          health === 'ok'
+                            ? 'border-[#34d399]/35 bg-[#34d399]/10 text-[#6ee7b7]'
+                            : health === 'changed'
+                              ? 'border-[#fbbf24]/35 bg-[#fbbf24]/10 text-[#fbbf24]'
+                              : 'border-[#fb7185]/35 bg-[#fb7185]/10 text-[#fda4af]',
+                        )}
+                      >
+                        {health === 'ok' ? '文件完整' : health === 'changed' ? '原文件已变更' : '文件缺失需重定位'}
+                      </span>
+                    </div>
+                    <div className="mt-1 truncate text-xs text-[#7c859c]">
+                      {song.license_note || '本地已授权素材'} · 已生成 {song.voice_runs.length} 个音色版本
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <V3GhostButton
+                      disabled={health !== 'ok' || libraryBusyId === song.id}
+                      onClick={() => void handleReuseLibrarySong(song)}
+                    >
+                      {libraryBusyId === song.id ? '入队中...' : '用当前模型翻唱'}
+                    </V3GhostButton>
                   </div>
                 </div>
               )

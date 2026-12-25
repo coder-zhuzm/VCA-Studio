@@ -782,6 +782,29 @@ class V3CoverOrchestrator:
         offline_mode = is_offline_mode(self.repo.get_settings())
 
         if stage == "prepare":
+            if bool(artifacts.get("library_reused_stems")):
+                lib_lead = Path(str(artifacts.get("lead_dry") or cover.get("source_audio_path") or "")).expanduser().resolve()
+                if not lib_lead.is_file():
+                    raise FileNotFoundError(f"曲库主唱干声文件缺失，请先重定位后再试: {lib_lead}")
+                lead_dry = stems_dir / "lead_dry.wav"
+                _atomic_copy(lib_lead, lead_dry)
+                proj_stems: dict[str, str] = {"lead_dry": str(lead_dry)}
+                out_artifacts: dict[str, Any] = {
+                    "effective_input_mode": "dry_vocal",
+                    "lead_dry": str(lead_dry),
+                    "skipped_separation": True,
+                    "reused_from_library": True,
+                }
+                for opt_k in ("lead_raw", "backing_harmonies", "instrumental"):
+                    raw_p = str(artifacts.get(opt_k) or "").strip()
+                    if raw_p and Path(raw_p).is_file():
+                        dst_p = stems_dir / f"{opt_k}{Path(raw_p).suffix or '.wav'}"
+                        _atomic_copy(Path(raw_p), dst_p)
+                        proj_stems[opt_k] = str(dst_p)
+                        out_artifacts[opt_k] = str(dst_p)
+                progress_cb("prepare", 100.0, "已复用本地曲库干轨（跳过分离）")
+                return {"output_path": str(lead_dry), "artifacts": out_artifacts, "project_stems": proj_stems}
+
             src = Path(cover["source_audio_path"]).expanduser().resolve()
             if not src.is_file():
                 raise FileNotFoundError(f"输入音频文件不存在: {src}")
@@ -792,8 +815,8 @@ class V3CoverOrchestrator:
             elif eff_mode == "auto":
                 eff_mode = cover.get("detected_input_mode") or detect_audio_input_mode(src)["detected_mode"]
 
-            proj_stems: dict[str, str] = {}
-            out_artifacts: dict[str, Any] = {"effective_input_mode": eff_mode}
+            proj_stems = {}
+            out_artifacts = {"effective_input_mode": eff_mode}
             if cover.get("accompaniment_path") and Path(cover["accompaniment_path"]).is_file():
                 proj_stems["instrumental"] = str(Path(cover["accompaniment_path"]).expanduser().resolve())
                 out_artifacts["instrumental"] = proj_stems["instrumental"]
@@ -892,21 +915,30 @@ class V3CoverOrchestrator:
             eff_mode = str(artifacts.get("effective_input_mode") or cover.get("detected_input_mode") or cover.get("input_mode") or "").lower()
             full_mix_path = str(cover.get("source_audio_path") or "") if eff_mode == "full_song" else ""
 
-            tr_res = self._dispatch_worker_stage(
-                job_type="transcribe_score",
-                payload={
-                    "vocal_path": str(lead_dry),
-                    "lyrics_text": cover.get("lyrics_text") or "",
-                    "output_score_path": str(score_path),
-                    "models_cache_dir": models_cache_dir,
-                    "offline_mode": offline_mode,
-                },
-                work_dir=v3_dir / "work_transcribe",
-                progress_cb=progress_cb,
-                cover_id=cover["id"],
-            )
-            score = tr_res.get("score") or {}
-            score["transpose_vocal_semitones"] = int(preset.get("transpose_semitones", 0))
+            reused_score = copy.deepcopy((proj or {}).get("score") or {})
+            if bool(artifacts.get("library_reused_score")) and isinstance(reused_score.get("phrases"), list) and reused_score["phrases"]:
+                score = reused_score
+                score["transpose_vocal_semitones"] = int(preset.get("transpose_semitones", 0))
+                import json as _json
+
+                score_path.write_text(_json.dumps(score, ensure_ascii=False, indent=2), encoding="utf-8")
+                progress_cb("phrase_check", 40.0, "已复用本地曲库人工校对歌词与 F0（跳过自动识词）")
+            else:
+                tr_res = self._dispatch_worker_stage(
+                    job_type="transcribe_score",
+                    payload={
+                        "vocal_path": str(lead_dry),
+                        "lyrics_text": cover.get("lyrics_text") or "",
+                        "output_score_path": str(score_path),
+                        "models_cache_dir": models_cache_dir,
+                        "offline_mode": offline_mode,
+                    },
+                    work_dir=v3_dir / "work_transcribe",
+                    progress_cb=progress_cb,
+                    cover_id=cover["id"],
+                )
+                score = tr_res.get("score") or {}
+                score["transpose_vocal_semitones"] = int(preset.get("transpose_semitones", 0))
 
             diag_res = self._dispatch_worker_stage(
                 job_type="v3_diagnose",
@@ -924,7 +956,7 @@ class V3CoverOrchestrator:
             )
             return {
                 "output_path": str(score_path),
-                "artifacts": {"score_path": str(score_path)},
+                "artifacts": {"score_path": str(score_path), "reused_score_from_library": bool(artifacts.get("library_reused_score"))},
                 "diagnostics": diag_res.get("diagnostics") or [],
                 "project_score": score,
             }

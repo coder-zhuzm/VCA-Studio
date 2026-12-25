@@ -909,3 +909,266 @@ class SQLiteRepo:
             )
         return mapping
 
+    # ------------------------------------------------------------------
+    # V3.1 Q10 Local Curated Song Library (Versioned Stems + Isolated Voice Runs)
+    # ------------------------------------------------------------------
+    def _row_to_library_version(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "song_id": row["song_id"],
+            "version": int(row["version"]),
+            "source_audio_path": row["source_audio_path"],
+            "lead_dry_path": row["lead_dry_path"],
+            "lead_raw_path": row["lead_raw_path"],
+            "backing_harmonies_path": row["backing_harmonies_path"],
+            "instrumental_path": row["instrumental_path"],
+            "musical_key": row["musical_key"],
+            "timeline": _jload(row["timeline_json"], {}),
+            "confirmed_lyrics": _jload(row["confirmed_lyrics_json"], []),
+            "f0": _jload(row["f0_json"], {}),
+            "score": _jload(row["score_json"], {}),
+            "file_digests": _jload(row["file_digests_json"], {}),
+            "source_cover_id": row["source_cover_id"],
+            "note": row["note"],
+            "created_at": row["created_at"],
+        }
+
+    def _row_to_voice_run(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "song_id": row["song_id"],
+            "song_version": int(row["song_version"]),
+            "model_id": row["model_id"],
+            "model_name": row["model_name"],
+            "cover_id": row["cover_id"],
+            "output_path": row["output_path"],
+            "created_at": row["created_at"],
+        }
+
+    def _hydrate_library_song(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        sid = row["id"]
+        ver_rows = conn.execute(
+            "SELECT * FROM v3_song_library_versions WHERE song_id = ? ORDER BY version DESC",
+            (sid,),
+        ).fetchall()
+        versions = [self._row_to_library_version(r) for r in ver_rows]
+        active_ver = int(row["active_version"])
+        cur_ver = next((v for v in versions if v["version"] == active_ver), versions[0] if versions else None)
+        run_rows = conn.execute(
+            "SELECT * FROM v3_song_voice_runs WHERE song_id = ? ORDER BY created_at DESC",
+            (sid,),
+        ).fetchall()
+        voice_runs = [self._row_to_voice_run(r) for r in run_rows]
+        return {
+            "id": sid,
+            "title": row["title"],
+            "source_origin": row["source_origin"],
+            "license_note": row["license_note"],
+            "musical_key": row["musical_key"],
+            "active_version": active_ver,
+            "current_version": cur_ver,
+            "versions": versions,
+            "voice_runs": voice_runs,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_song_library_entry(
+        self,
+        *,
+        title: str,
+        source_origin: str = "local_authorized",
+        license_note: str = "",
+        musical_key: str = "",
+        source_audio_path: str = "",
+        lead_dry_path: str = "",
+        lead_raw_path: str = "",
+        backing_harmonies_path: str = "",
+        instrumental_path: str = "",
+        timeline: dict[str, Any] | None = None,
+        confirmed_lyrics: list[dict[str, Any]] | None = None,
+        f0: dict[str, Any] | None = None,
+        score: dict[str, Any] | None = None,
+        file_digests: dict[str, Any] | None = None,
+        source_cover_id: str = "",
+        note: str = "初始入库",
+    ) -> dict[str, Any]:
+        sid = new_id("lib")
+        vid = new_id("libv")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO v3_song_library (
+                    id, title, source_origin, license_note, musical_key, active_version, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (sid, title.strip() or sid, source_origin, license_note, musical_key, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO v3_song_library_versions (
+                    id, song_id, version, source_audio_path, lead_dry_path, lead_raw_path,
+                    backing_harmonies_path, instrumental_path, musical_key,
+                    timeline_json, confirmed_lyrics_json, f0_json, score_json, file_digests_json,
+                    source_cover_id, note, created_at
+                )
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    vid,
+                    sid,
+                    source_audio_path,
+                    lead_dry_path,
+                    lead_raw_path,
+                    backing_harmonies_path,
+                    instrumental_path,
+                    musical_key,
+                    _jdump(timeline or {}),
+                    _jdump(confirmed_lyrics or []),
+                    _jdump(f0 or {}),
+                    _jdump(score or {}),
+                    _jdump(file_digests or {}),
+                    source_cover_id,
+                    note,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM v3_song_library WHERE id = ?", (sid,)).fetchone()
+            assert row is not None
+            return self._hydrate_library_song(conn, row)
+
+    def get_song_library_entry(self, song_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM v3_song_library WHERE id = ?", (song_id,)).fetchone()
+            return self._hydrate_library_song(conn, row) if row else None
+
+    def list_song_library_entries(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM v3_song_library ORDER BY updated_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._hydrate_library_song(conn, r) for r in rows]
+
+    def add_song_library_version(
+        self,
+        song_id: str,
+        *,
+        source_audio_path: str | None = None,
+        lead_dry_path: str | None = None,
+        lead_raw_path: str | None = None,
+        backing_harmonies_path: str | None = None,
+        instrumental_path: str | None = None,
+        musical_key: str | None = None,
+        timeline: dict[str, Any] | None = None,
+        confirmed_lyrics: list[dict[str, Any]] | None = None,
+        f0: dict[str, Any] | None = None,
+        score: dict[str, Any] | None = None,
+        file_digests: dict[str, Any] | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            s_row = conn.execute("SELECT * FROM v3_song_library WHERE id = ?", (song_id,)).fetchone()
+            if s_row is None:
+                raise KeyError(f"Song library entry not found: {song_id}")
+            cur_v_row = conn.execute(
+                "SELECT * FROM v3_song_library_versions WHERE song_id = ? AND version = ?",
+                (song_id, int(s_row["active_version"])),
+            ).fetchone()
+            max_v_row = conn.execute(
+                "SELECT MAX(version) AS mv FROM v3_song_library_versions WHERE song_id = ?",
+                (song_id,),
+            ).fetchone()
+            next_ver = int((max_v_row["mv"] or 0)) + 1
+            base = self._row_to_library_version(cur_v_row) if cur_v_row else {}
+            now = utc_now()
+            vid = new_id("libv")
+            eff_key = musical_key if musical_key is not None else str(base.get("musical_key") or s_row["musical_key"])
+            conn.execute(
+                """
+                INSERT INTO v3_song_library_versions (
+                    id, song_id, version, source_audio_path, lead_dry_path, lead_raw_path,
+                    backing_harmonies_path, instrumental_path, musical_key,
+                    timeline_json, confirmed_lyrics_json, f0_json, score_json, file_digests_json,
+                    source_cover_id, note, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    vid,
+                    song_id,
+                    next_ver,
+                    source_audio_path if source_audio_path is not None else str(base.get("source_audio_path") or ""),
+                    lead_dry_path if lead_dry_path is not None else str(base.get("lead_dry_path") or ""),
+                    lead_raw_path if lead_raw_path is not None else str(base.get("lead_raw_path") or ""),
+                    backing_harmonies_path if backing_harmonies_path is not None else str(base.get("backing_harmonies_path") or ""),
+                    instrumental_path if instrumental_path is not None else str(base.get("instrumental_path") or ""),
+                    eff_key,
+                    _jdump(timeline if timeline is not None else (base.get("timeline") or {})),
+                    _jdump(confirmed_lyrics if confirmed_lyrics is not None else (base.get("confirmed_lyrics") or [])),
+                    _jdump(f0 if f0 is not None else (base.get("f0") or {})),
+                    _jdump(score if score is not None else (base.get("score") or {})),
+                    _jdump(file_digests if file_digests is not None else (base.get("file_digests") or {})),
+                    str(base.get("source_cover_id") or ""),
+                    note,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE v3_song_library SET active_version = ?, musical_key = ?, updated_at = ? WHERE id = ?",
+                (next_ver, eff_key, now, song_id),
+            )
+            updated = conn.execute("SELECT * FROM v3_song_library WHERE id = ?", (song_id,)).fetchone()
+            assert updated is not None
+            return self._hydrate_library_song(conn, updated)
+
+    def rollback_song_library_version(self, song_id: str, target_version: int) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            ver_row = conn.execute(
+                "SELECT * FROM v3_song_library_versions WHERE song_id = ? AND version = ?",
+                (song_id, int(target_version)),
+            ).fetchone()
+            if ver_row is None:
+                raise KeyError(f"Song library version not found: {song_id} v{target_version}")
+            conn.execute(
+                "UPDATE v3_song_library SET active_version = ?, musical_key = ?, updated_at = ? WHERE id = ?",
+                (int(target_version), ver_row["musical_key"], utc_now(), song_id),
+            )
+            updated = conn.execute("SELECT * FROM v3_song_library WHERE id = ?", (song_id,)).fetchone()
+            assert updated is not None
+            return self._hydrate_library_song(conn, updated)
+
+    def record_song_voice_run(
+        self,
+        *,
+        song_id: str,
+        song_version: int,
+        model_id: str | None,
+        model_name: str,
+        cover_id: str,
+        output_path: str = "",
+    ) -> dict[str, Any]:
+        rid = new_id("vrun")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO v3_song_voice_runs (
+                    id, song_id, song_version, model_id, model_name, cover_id, output_path, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (rid, song_id, int(song_version), model_id, model_name, cover_id, output_path, now),
+            )
+            row = conn.execute("SELECT * FROM v3_song_voice_runs WHERE id = ?", (rid,)).fetchone()
+            assert row is not None
+            return self._row_to_voice_run(row)
+
+    def delete_song_library_entry(self, song_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM v3_song_library WHERE id = ?", (song_id,))
+            return cur.rowcount > 0
+
+

@@ -248,6 +248,54 @@ export interface V3OfflineStatus {
   }
 }
 
+export interface V3LibraryFileStatus {
+  path: string
+  status: 'ok' | 'missing' | 'changed'
+  expected_digest: string
+  actual_digest: string
+}
+
+export interface V3LibraryVersion {
+  id: string
+  song_id: string
+  version: number
+  source_audio_path: string
+  lead_dry_path: string
+  lead_raw_path: string
+  backing_harmonies_path: string
+  instrumental_path: string
+  musical_key: string
+  note: string
+  overall_health?: 'ok' | 'missing' | 'changed'
+  file_status?: Record<string, V3LibraryFileStatus>
+  created_at: string
+}
+
+export interface V3LibraryVoiceRun {
+  id: string
+  song_id: string
+  song_version: number
+  model_id: string | null
+  model_name: string
+  cover_id: string
+  output_path: string
+  created_at: string
+}
+
+export interface V3LibrarySong {
+  id: string
+  title: string
+  source_origin: string
+  license_note: string
+  musical_key: string
+  active_version: number
+  current_version: V3LibraryVersion | null
+  versions: V3LibraryVersion[]
+  voice_runs: V3LibraryVoiceRun[]
+  created_at: string
+  updated_at: string
+}
+
 export class V3ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -475,6 +523,58 @@ export const v3Api = {
 
   downloadUrl: (coverId: string, version?: number) =>
     `/api/v3/covers/${coverId}/download${version != null ? `?version=${version}` : ''}`,
+
+  listLibrary: (limit = 100) =>
+    reqJson<{ ok: boolean; library_enabled: boolean; songs: V3LibrarySong[] }>(`/api/v3/library?limit=${limit}`),
+
+  setLibraryEnabled: (enabled: boolean) =>
+    reqJson<{ ok: boolean; library_enabled: boolean }>(`/api/v3/library/enabled?enabled=${enabled ? 'true' : 'false'}`, {
+      method: 'PUT',
+    }),
+
+  saveLibraryFromCover: (
+    coverId: string,
+    body: { title?: string; license_note?: string; musical_key?: string; note?: string } = {},
+  ) =>
+    reqJson<{ ok: boolean; song: V3LibrarySong }>(`/api/v3/library/from_cover/${coverId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  createCoverFromLibrary: (
+    songId: string,
+    body: {
+      model_id?: string | null
+      preset?: Partial<V3Preset>
+      auto_refine?: boolean
+      version?: number
+      allow_changed_files?: boolean
+      title?: string
+    } = {},
+  ) =>
+    reqJson<{ ok: boolean; voice_run: V3LibraryVoiceRun; cover: V3CoverRecord }>(`/api/v3/library/${songId}/create_cover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  relocateLibrary: (
+    songId: string,
+    body: { files: Record<string, string>; allow_modified?: boolean; note?: string },
+  ) =>
+    reqJson<{ ok: boolean; relocation: Record<string, string>; song: V3LibrarySong }>(`/api/v3/library/${songId}/relocate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  rollbackLibrary: (songId: string, version: number) =>
+    reqJson<{ ok: boolean; song: V3LibrarySong }>(`/api/v3/library/${songId}/rollback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version }),
+    }),
 }
 
 export function subscribeV3Covers(

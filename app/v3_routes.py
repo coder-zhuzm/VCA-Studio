@@ -137,6 +137,46 @@ class V3PlaybackTraceRequest(BaseModel):
     fallback_reason: str = ""
 
 
+class V3LibrarySaveRequest(BaseModel):
+    title: str
+    source_origin: str = "local_authorized"
+    license_note: str = ""
+    musical_key: str = ""
+    source_audio_path: str = ""
+    lead_dry_path: str = ""
+    lead_raw_path: str = ""
+    backing_harmonies_path: str = ""
+    instrumental_path: str = ""
+    score: dict[str, Any] = Field(default_factory=dict)
+    note: str = "初始入库"
+
+
+class V3LibraryFromCoverRequest(BaseModel):
+    title: str = ""
+    license_note: str = ""
+    musical_key: str = ""
+    note: str = "从精修任务保存至本地曲库"
+
+
+class V3LibraryRelocateRequest(BaseModel):
+    files: dict[str, str] = Field(default_factory=dict)
+    allow_modified: bool = False
+    note: str = "本地文件重定位"
+
+
+class V3LibraryRollbackRequest(BaseModel):
+    version: int
+
+
+class V3LibraryCreateCoverRequest(BaseModel):
+    model_id: str | None = None
+    preset: dict[str, Any] = Field(default_factory=dict)
+    auto_refine: bool = True
+    version: int | None = None
+    allow_changed_files: bool = False
+    title: str = ""
+
+
 def _is_wav_playable(wav_path: Path) -> bool:
     if not wav_path.is_file():
         return False
@@ -1412,6 +1452,397 @@ def register_v3_routes(
         updated = repo.update_v3_cover(cover_id, artifacts=artifacts)
         assert updated is not None
         return {"ok": True, "trace": tr}
+
+    # ------------------------------------------------------------------
+    # V3.1 Q10 Local Curated Song Library (Independent toggle, strictly local)
+    # ------------------------------------------------------------------
+    _LIBRARY_FILE_FIELDS = (
+        "source_audio_path",
+        "lead_dry_path",
+        "lead_raw_path",
+        "backing_harmonies_path",
+        "instrumental_path",
+    )
+
+    def _require_library_enabled() -> None:
+        settings = repo.get_settings()
+        if settings.get("v3_library_enabled", True) is False:
+            raise HTTPException(status_code=503, detail="本地精修曲库已通过独立开关关闭，可在设置中重新启用。")
+
+    def _validate_local_path(raw: str, field_name: str, *, required: bool = False) -> str:
+        val = str(raw or "").strip()
+        if not val:
+            if required:
+                raise HTTPException(status_code=422, detail=f"缺少必填本地文件路径：{field_name}")
+            return ""
+        low = val.lower()
+        if low.startswith(("http://", "https://", "ftp://", "s3://", "gs://")):
+            raise HTTPException(status_code=422, detail=f"本地曲库禁止使用远程 URL，仅支持本机已授权文件：{field_name}")
+        p = Path(val).expanduser()
+        if not p.is_file():
+            raise HTTPException(status_code=422, detail=f"本地音频文件不存在 ({field_name}): {val}")
+        return str(p.resolve())
+
+    def _compute_library_digests(paths_map: dict[str, str]) -> dict[str, Any]:
+        digests: dict[str, Any] = {}
+        for k, raw in paths_map.items():
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                st = p.stat()
+                digests[k] = {
+                    "sha256": file_sha256_digest(p, prefix_len=0),
+                    "size_bytes": int(st.st_size),
+                    "mtime": round(float(st.st_mtime), 3),
+                }
+        return digests
+
+    def _extract_timeline_and_lyrics(lead_dry_path: str, score: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        timeline: dict[str, Any] = {"phrase_count": len(score.get("phrases") or [])}
+        if lead_dry_path and Path(lead_dry_path).is_file():
+            try:
+                info = sf.info(lead_dry_path)
+                timeline["sample_rate"] = int(info.samplerate)
+                timeline["frames"] = int(info.frames)
+                timeline["duration_sec"] = round(float(info.frames) / float(info.samplerate), 3) if info.samplerate > 0 else 0.0
+            except Exception:
+                pass
+        confirmed_lyrics: list[dict[str, Any]] = []
+        for p in score.get("phrases") or []:
+            confirmed_lyrics.append(
+                {
+                    "phrase_id": str(p.get("id") or ""),
+                    "start": float(p.get("start") or 0.0),
+                    "end": float(p.get("end") or 0.0),
+                    "text": str(p.get("new_lyrics") or p.get("orig_lyrics") or ""),
+                    "lyrics_source": str(p.get("lyrics_source") or ""),
+                    "lyrics_confirmed": bool(p.get("lyrics_confirmed")),
+                }
+            )
+        f0 = dict(score.get("f0_reference") or {})
+        return timeline, confirmed_lyrics, f0
+
+    def _attach_library_health(song: dict[str, Any]) -> dict[str, Any]:
+        out = copy.deepcopy(song)
+
+        def _check_ver(ver: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not isinstance(ver, dict):
+                return ver
+            digests = ver.get("file_digests") or {}
+            status_map: dict[str, dict[str, Any]] = {}
+            overall = "ok"
+            for field in _LIBRARY_FILE_FIELDS:
+                raw_p = str(ver.get(field) or "").strip()
+                if not raw_p:
+                    continue
+                p = Path(raw_p)
+                expected = str((digests.get(field) or {}).get("sha256") or "")
+                if not p.is_file():
+                    status_map[field] = {
+                        "path": raw_p,
+                        "status": "missing",
+                        "expected_digest": expected,
+                        "actual_digest": "",
+                    }
+                    overall = "missing"
+                else:
+                    actual = file_sha256_digest(p, prefix_len=0)
+                    if expected and actual != expected:
+                        status_map[field] = {
+                            "path": raw_p,
+                            "status": "changed",
+                            "expected_digest": expected,
+                            "actual_digest": actual,
+                        }
+                        if overall != "missing":
+                            overall = "changed"
+                    else:
+                        status_map[field] = {
+                            "path": raw_p,
+                            "status": "ok",
+                            "expected_digest": expected,
+                            "actual_digest": actual,
+                        }
+            ver["file_status"] = status_map
+            ver["overall_health"] = overall
+            return ver
+
+        out["current_version"] = _check_ver(out.get("current_version"))
+        out["versions"] = [_check_ver(v) for v in (out.get("versions") or [])]
+        return out
+
+    @router.get("/library/enabled")
+    def api_v3_get_library_enabled() -> dict[str, Any]:
+        enabled = bool(repo.get_settings().get("v3_library_enabled", True))
+        return {"ok": True, "library_enabled": enabled}
+
+    @router.put("/library/enabled")
+    def api_v3_set_library_enabled(enabled: bool = Query(...)) -> dict[str, Any]:
+        repo.set_setting("v3_library_enabled", bool(enabled))
+        return {"ok": True, "library_enabled": bool(enabled)}
+
+    @router.get("/library")
+    def api_v3_list_library(limit: int = Query(100, ge=1, le=200)) -> dict[str, Any]:
+        enabled = bool(repo.get_settings().get("v3_library_enabled", True))
+        if not enabled:
+            return {"ok": True, "library_enabled": False, "songs": []}
+        songs = [_attach_library_health(s) for s in repo.list_song_library_entries(limit=limit)]
+        return {"ok": True, "library_enabled": True, "songs": songs}
+
+    @router.get("/library/{song_id}")
+    def api_v3_get_library_song(song_id: str) -> dict[str, Any]:
+        _require_library_enabled()
+        song = repo.get_song_library_entry(song_id)
+        if song is None:
+            raise HTTPException(status_code=404, detail="未找到该本地曲库记录")
+        return {"ok": True, "song": _attach_library_health(song)}
+
+    @router.post("/library")
+    def api_v3_save_library_song(req: V3LibrarySaveRequest) -> dict[str, Any]:
+        _require_library_enabled()
+        paths_map = {
+            "source_audio_path": _validate_local_path(req.source_audio_path, "source_audio_path"),
+            "lead_dry_path": _validate_local_path(req.lead_dry_path, "lead_dry_path", required=True),
+            "lead_raw_path": _validate_local_path(req.lead_raw_path, "lead_raw_path"),
+            "backing_harmonies_path": _validate_local_path(req.backing_harmonies_path, "backing_harmonies_path"),
+            "instrumental_path": _validate_local_path(req.instrumental_path, "instrumental_path"),
+        }
+        digests = _compute_library_digests(paths_map)
+        timeline, confirmed_lyrics, f0 = _extract_timeline_and_lyrics(paths_map["lead_dry_path"], req.score or {})
+        song = repo.create_song_library_entry(
+            title=req.title,
+            source_origin=req.source_origin or "local_authorized",
+            license_note=req.license_note,
+            musical_key=req.musical_key,
+            source_audio_path=paths_map["source_audio_path"] or paths_map["lead_dry_path"],
+            lead_dry_path=paths_map["lead_dry_path"],
+            lead_raw_path=paths_map["lead_raw_path"],
+            backing_harmonies_path=paths_map["backing_harmonies_path"],
+            instrumental_path=paths_map["instrumental_path"],
+            timeline=timeline,
+            confirmed_lyrics=confirmed_lyrics,
+            f0=f0,
+            score=req.score or {},
+            file_digests=digests,
+            note=req.note,
+        )
+        return {"ok": True, "song": _attach_library_health(song)}
+
+    @router.post("/library/from_cover/{cover_id}")
+    def api_v3_save_library_from_cover(cover_id: str, req: V3LibraryFromCoverRequest) -> dict[str, Any]:
+        _require_library_enabled()
+        cov = repo.get_v3_cover(cover_id)
+        if cov is None:
+            raise HTTPException(status_code=404, detail="Cover task not found")
+        artifacts = cov.get("artifacts") or {}
+        lead_dry_raw = str(artifacts.get("lead_dry") or "")
+        if not lead_dry_raw or not Path(lead_dry_raw).is_file():
+            raise HTTPException(status_code=422, detail="当前任务尚未生成有效主唱干声 lead_dry，无法入库。")
+        proj = repo.get_project(cov["project_id"]) or {}
+        score = copy.deepcopy(proj.get("score") or {})
+
+        paths_map = {
+            "source_audio_path": _validate_local_path(str(cov.get("source_audio_path") or ""), "source_audio_path"),
+            "lead_dry_path": _validate_local_path(lead_dry_raw, "lead_dry_path", required=True),
+            "lead_raw_path": _validate_local_path(str(artifacts.get("lead_raw") or ""), "lead_raw_path"),
+            "backing_harmonies_path": _validate_local_path(str(artifacts.get("backing_harmonies") or ""), "backing_harmonies_path"),
+            "instrumental_path": _validate_local_path(
+                str(artifacts.get("instrumental") or cov.get("accompaniment_path") or ""), "instrumental_path"
+            ),
+        }
+        digests = _compute_library_digests(paths_map)
+        timeline, confirmed_lyrics, f0 = _extract_timeline_and_lyrics(paths_map["lead_dry_path"], score)
+        song = repo.create_song_library_entry(
+            title=req.title.strip() or cov["title"],
+            source_origin="local_authorized",
+            license_note=req.license_note.strip() or "用户本地已授权素材",
+            musical_key=req.musical_key.strip(),
+            source_audio_path=paths_map["source_audio_path"] or paths_map["lead_dry_path"],
+            lead_dry_path=paths_map["lead_dry_path"],
+            lead_raw_path=paths_map["lead_raw_path"],
+            backing_harmonies_path=paths_map["backing_harmonies_path"],
+            instrumental_path=paths_map["instrumental_path"],
+            timeline=timeline,
+            confirmed_lyrics=confirmed_lyrics,
+            f0=f0,
+            score=score,
+            file_digests=digests,
+            source_cover_id=cover_id,
+            note=req.note,
+        )
+        return {"ok": True, "song": _attach_library_health(song)}
+
+    @router.post("/library/{song_id}/relocate")
+    def api_v3_relocate_library_files(song_id: str, req: V3LibraryRelocateRequest) -> dict[str, Any]:
+        _require_library_enabled()
+        song = repo.get_song_library_entry(song_id)
+        if song is None:
+            raise HTTPException(status_code=404, detail="未找到该本地曲库记录")
+        cur_ver = song.get("current_version") or {}
+        if not req.files:
+            raise HTTPException(status_code=422, detail="请提供至少一个待重定位的本地文件路径。")
+
+        new_paths = {f: str(cur_ver.get(f) or "") for f in _LIBRARY_FILE_FIELDS}
+        old_digests = cur_ver.get("file_digests") or {}
+        relocation_summary: dict[str, str] = {}
+
+        for field, raw_new in req.files.items():
+            if field not in _LIBRARY_FILE_FIELDS:
+                raise HTTPException(status_code=422, detail=f"不支持重定位字段：{field}")
+            resolved_new = _validate_local_path(raw_new, field, required=True)
+            new_sha = file_sha256_digest(Path(resolved_new), prefix_len=0)
+            old_sha = str((old_digests.get(field) or {}).get("sha256") or "")
+            if old_sha and new_sha != old_sha:
+                if not req.allow_modified:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"文件 {field} 内容摘要与原版本不一致（非单纯移动），请确认后传 allow_modified=true。",
+                    )
+                relocation_summary[field] = "changed_content"
+            else:
+                relocation_summary[field] = "moved_exact"
+            new_paths[field] = resolved_new
+
+        new_digests = _compute_library_digests(new_paths)
+        updated = repo.add_song_library_version(
+            song_id,
+            source_audio_path=new_paths["source_audio_path"],
+            lead_dry_path=new_paths["lead_dry_path"],
+            lead_raw_path=new_paths["lead_raw_path"],
+            backing_harmonies_path=new_paths["backing_harmonies_path"],
+            instrumental_path=new_paths["instrumental_path"],
+            file_digests=new_digests,
+            note=req.note or "本地文件重定位",
+        )
+        return {"ok": True, "relocation": relocation_summary, "song": _attach_library_health(updated)}
+
+    @router.post("/library/{song_id}/rollback")
+    def api_v3_rollback_library_song(song_id: str, req: V3LibraryRollbackRequest) -> dict[str, Any]:
+        _require_library_enabled()
+        try:
+            updated = repo.rollback_song_library_version(song_id, req.version)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "song": _attach_library_health(updated)}
+
+    @router.post("/library/{song_id}/create_cover")
+    def api_v3_create_cover_from_library(song_id: str, req: V3LibraryCreateCoverRequest) -> dict[str, Any]:
+        """Create a fresh voice cover reusing curated stems, confirmed lyrics & F0 without re-separating or re-transcribing."""
+        _require_library_enabled()
+        song = repo.get_song_library_entry(song_id)
+        if song is None:
+            raise HTTPException(status_code=404, detail="未找到该本地曲库记录")
+        hydrated = _attach_library_health(song)
+        target_ver = hydrated.get("current_version")
+        if req.version is not None:
+            target_ver = next((v for v in (hydrated.get("versions") or []) if int(v["version"]) == int(req.version)), None)
+        if target_ver is None:
+            raise HTTPException(status_code=404, detail="未找到指定的曲库版本")
+
+        lead_status = (target_ver.get("file_status") or {}).get("lead_dry_path") or {}
+        if lead_status.get("status") == "missing" or not Path(str(target_ver.get("lead_dry_path") or "")).is_file():
+            raise HTTPException(
+                status_code=422,
+                detail="曲库主唱干声文件缺失（可能已被移动或删除），请先执行文件重定位。",
+            )
+        if lead_status.get("status") == "changed" and not req.allow_changed_files:
+            raise HTTPException(
+                status_code=409,
+                detail="检测到曲库主唱干声文件内容已发生变更（摘要不匹配），请核对文件或确认允许使用变更后的文件。",
+            )
+
+        model_id = req.model_id
+        if not model_id:
+            default_m = repo.get_default_model()
+            model_id = default_m["id"] if default_m else None
+        model = repo.get_model(model_id) if model_id else None
+        saved_preset = repo.get_v3_model_preset(model_id) if model_id else {}
+        merged_preset = {**DEFAULT_V3_PRESET, **saved_preset, **(req.preset or {})}
+
+        lead_dry_path = str(target_ver["lead_dry_path"])
+        inst_path = str(target_ver.get("instrumental_path") or "")
+        proj_id = f"prj_{uuid.uuid4().hex[:10]}"
+        proj_dir = dirs["projects"] / proj_id
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        model_suffix = f" · {model['name']}" if model and model.get("name") else ""
+        title = req.title.strip() or f"{song['title']}{model_suffix}"
+
+        proj = repo.create_project(
+            project_id=proj_id,
+            name=title,
+            source_audio_path=lead_dry_path,
+            model_id=model_id,
+            project_dir=str(proj_dir),
+        )
+        reused_score = copy.deepcopy(target_ver.get("score") or {})
+        has_reused_phrases = bool(isinstance(reused_score.get("phrases"), list) and reused_score["phrases"])
+        if has_reused_phrases:
+            repo.update_project(proj["id"], score=reused_score)
+
+        # Seed ONLY stem/library metadata; NEVER copy prior voice's direct_vocal_a, candidates, or decisions!
+        seed_artifacts: dict[str, Any] = {
+            "library_song_id": song_id,
+            "library_song_version": int(target_ver["version"]),
+            "library_reused_stems": True,
+            "library_reused_score": has_reused_phrases,
+            "lead_dry": lead_dry_path,
+        }
+        for opt_k, db_k in (
+            ("lead_raw", "lead_raw_path"),
+            ("backing_harmonies", "backing_harmonies_path"),
+            ("instrumental", "instrumental_path"),
+        ):
+            opt_p = str(target_ver.get(db_k) or "").strip()
+            if opt_p and Path(opt_p).is_file():
+                seed_artifacts[opt_k] = opt_p
+
+        lyrics_text = "\n".join(
+            str(item.get("text") or "")
+            for item in (target_ver.get("confirmed_lyrics") or [])
+            if str(item.get("text") or "").strip()
+        )
+        cover, _ = repo.create_v3_cover(
+            project_id=proj["id"],
+            title=title,
+            input_mode="dry_vocal",
+            detected_input_mode="dry_vocal",
+            auto_refine=bool(req.auto_refine),
+            model_id=model_id,
+            preset=merged_preset,
+            source_audio_path=lead_dry_path,
+            accompaniment_path=inst_path if (inst_path and Path(inst_path).is_file()) else "",
+            lyrics_text=lyrics_text,
+            stages=make_initial_stages(bool(req.auto_refine)),
+        )
+        cover = repo.update_v3_cover(
+            cover["id"],
+            artifacts=seed_artifacts,
+            append_log={
+                "level": "info",
+                "message": f"从本地精修曲库「{song['title']}」v{target_ver['version']} 复用干轨与已确认校对，使用目标音色重新换声",
+            },
+        )
+        assert cover is not None
+        voice_run = repo.record_song_voice_run(
+            song_id=song_id,
+            song_version=int(target_ver["version"]),
+            model_id=model_id,
+            model_name=str((model or {}).get("name") or ""),
+            cover_id=cover["id"],
+        )
+        orchestrator.enqueue_cover(cover["id"])
+        view = _attach_cover_view_fields(repo, cover, include_score=True)
+        v3_hub.publish_threadsafe({"type": "v3_cover_update", "cover": view})
+        return {"ok": True, "voice_run": voice_run, "cover": view}
+
+    @router.delete("/library/{song_id}")
+    def api_v3_delete_library_song(song_id: str) -> dict[str, Any]:
+        _require_library_enabled()
+        deleted = repo.delete_song_library_entry(song_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="未找到该本地曲库记录")
+        return {"ok": True, "deleted": True}
 
     app.include_router(router)
 
