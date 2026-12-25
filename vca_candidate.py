@@ -865,3 +865,335 @@ def evaluate_candidate_improvement(
         "evidence": evidence,
     }
 
+
+def _has_hard_clipping(wav: np.ndarray, *, ceil: float = 0.992, min_consec: int = 3) -> bool:
+    if wav.size < min_consec:
+        return False
+    clipped = np.abs(wav) >= ceil
+    if not bool(np.any(clipped)):
+        return False
+    return _max_consecutive_true(clipped) >= min_consec
+
+
+def _find_impulse_spikes(wav: np.ndarray, sr: int) -> list[int]:
+    """Find sharp transient impulse spikes (distinct from broadband sibilance and smooth tones)."""
+    if wav.size < max(64, int(sr * 0.04)) or sr <= 0:
+        return []
+    arr = wav.astype(np.float64)
+    diffs = np.abs(np.diff(arr))
+    hop = max(1, int(round(sr * 0.01)))  # 10ms frames
+    n_frames = len(arr) // hop
+    if n_frames < 3:
+        return []
+    f_rms = np.array(
+        [float(np.sqrt(np.mean(arr[i * hop : (i + 1) * hop] ** 2) + 1e-12)) for i in range(n_frames)],
+        dtype=np.float64,
+    )
+    spikes: list[int] = []
+    for i in range(n_frames):
+        s0 = i * hop
+        s1 = min(len(arr), s0 + hop)
+        seg = arr[s0:s1]
+        seg_diff = diffs[s0 : max(s0 + 1, s1 - 1)]
+        local_peak = float(np.max(np.abs(seg)))
+        max_step = float(np.max(seg_diff)) if seg_diff.size else 0.0
+        # Neighboring baseline RMS (excluding current frame)
+        nb_lo = max(0, i - 3)
+        nb_hi = min(n_frames, i + 4)
+        nb_vals = [f_rms[j] for j in range(nb_lo, nb_hi) if j != i]
+        nb_med = float(np.median(nb_vals)) if nb_vals else float(f_rms[i])
+        crest = local_peak / max(nb_med, 1e-4)
+        # Single-sample/impulse pop: high amplitude, huge instantaneous sample jump, and high local crest
+        if local_peak >= 0.35 and max_step >= 0.45 and crest >= 5.0:
+            spikes.append(s0 + int(np.argmax(np.abs(seg))))
+    return spikes
+
+
+def detect_audio_artifacts(
+    wav: np.ndarray,
+    sr: int,
+    *,
+    ref_wav: np.ndarray | None = None,
+    ref_sr: int | None = None,
+    f0_hz: np.ndarray | list[float] | None = None,
+    hop_sec: float = 0.01,
+    seam_samples: list[int] | None = None,
+) -> dict[str, Any]:
+    """Separately detect source clipping, model-introduced spikes, seam pops, sustained narrowband tones, and monitor feedback.
+
+    Excludes normal sustained high notes (k * F0 harmonics), natural vibrato, and broadband sibilance.
+    Sustained narrowband tones are strictly flag-only (`auto_notch_applied=False`).
+    """
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=-1).astype(np.float32)
+
+    ref_arr: np.ndarray | None = None
+    if ref_wav is not None:
+        r = np.asarray(ref_wav, dtype=np.float32)
+        if r.ndim > 1:
+            r = np.mean(r, axis=-1).astype(np.float32)
+        if ref_sr and int(ref_sr) != int(sr) and r.size > 0 and arr.size > 0:
+            x_old = np.linspace(0.0, 1.0, len(r), endpoint=False)
+            x_new = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+            r = np.interp(x_new, x_old, r).astype(np.float32)
+        ref_arr = r
+
+    # 1. Source already clipped?
+    source_clipped = bool(ref_arr is not None and _has_hard_clipping(ref_arr))
+    source_clipping_notice = (
+        "原录音已存在削波失真，处理结果不宣称已完全还原。" if source_clipped else ""
+    )
+
+    # 2. Model-introduced transient impulse spikes (exclude spikes already present in ref_wav)
+    cand_spikes = _find_impulse_spikes(arr, sr)
+    ref_spikes = _find_impulse_spikes(ref_arr, sr) if ref_arr is not None else []
+    tol_samples = max(1, int(round(sr * 0.02)))
+    new_spikes = [
+        sp for sp in cand_spikes if not any(abs(sp - rsp) <= tol_samples for rsp in ref_spikes)
+    ]
+    model_new_spike = bool(new_spikes)
+
+    # 3. Seam pop detection at explicit splice boundaries
+    seam_pop = False
+    seam_jump_max = 0.0
+    if seam_samples and arr.size > 16:
+        half_win = max(4, int(round(sr * 0.004)))
+        nb_win = max(64, int(round(sr * 0.02)))
+        diffs = np.abs(np.diff(arr.astype(np.float64)))
+        for sp in seam_samples:
+            idx = int(sp)
+            if idx <= 2 or idx >= len(diffs) - 2:
+                continue
+            b_lo = max(0, idx - half_win)
+            b_hi = min(len(diffs), idx + half_win + 1)
+            b_jump = float(np.max(diffs[b_lo:b_hi]))
+            n_lo = max(0, idx - nb_win)
+            n_hi = min(len(diffs), idx + nb_win)
+            nb_left = diffs[n_lo : max(n_lo, idx - half_win)]
+            nb_right = diffs[min(n_hi, idx + half_win + 1) : n_hi]
+            nb_cat = np.concatenate([nb_left, nb_right]) if (nb_left.size or nb_right.size) else diffs[n_lo:n_hi]
+            nb_p95 = float(np.percentile(nb_cat, 95)) if nb_cat.size else 0.0
+            seam_jump_max = max(seam_jump_max, b_jump)
+            if b_jump >= max(0.18, nb_p95 * 4.5):
+                seam_pop = True
+
+    # 4. Sustained narrowband non-harmonic tone & monitor feedback (flag-only, NEVER auto-notch!)
+    sustained_narrowband = False
+    monitor_feedback = False
+    narrowband_freq_hz: float | None = None
+    narrowband_duration_sec = 0.0
+
+    win = max(512, int(round(sr * 0.04)))  # 40ms window (~25 Hz bin spacing)
+    hop = max(256, win // 2)
+    if arr.size >= win * 4 and sr > 0:
+        n_fft = 1 << int(np.ceil(np.log2(max(win, 2048))))
+        hann = np.hanning(win).astype(np.float64)
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+        hi_limit = min(12000.0, sr * 0.45)
+        band_mask = (freqs >= 1200.0) & (freqs <= hi_limit)
+        band_indices = np.where(band_mask)[0]
+
+        f0_arr = np.asarray(f0_hz, dtype=np.float64).ravel() if f0_hz is not None else np.zeros(0, dtype=np.float64)
+        n_stft = 1 + (len(arr) - win) // hop
+        frame_peaks: list[tuple[float, float, bool]] = []  # (freq_hz, power_db, is_non_harmonic_sharp)
+
+        for fi in range(n_stft):
+            s0 = fi * hop
+            seg = arr[s0 : s0 + win].astype(np.float64)
+            if float(np.sqrt(np.mean(seg * seg) + 1e-12)) < 0.005:
+                frame_peaks.append((0.0, -120.0, False))
+                continue
+            pwr = np.abs(np.fft.rfft(seg * hann, n=n_fft)) ** 2
+            sub = pwr[band_indices]
+            if sub.size < 8:
+                frame_peaks.append((0.0, -120.0, False))
+                continue
+            rel_i = int(np.argmax(sub))
+            pk_bin = int(band_indices[rel_i])
+            pk_pwr = float(sub[rel_i])
+            pk_freq = float(freqs[pk_bin])
+
+            # Local neighborhood median (±300 Hz excluding ±3 bins around peak)
+            local_lo = max(0, rel_i - 16)
+            local_hi = min(len(sub), rel_i + 17)
+            excl_lo = max(local_lo, rel_i - 3)
+            excl_hi = min(local_hi, rel_i + 4)
+            nb_bins = np.concatenate([sub[local_lo:excl_lo], sub[excl_hi:local_hi]])
+            nb_med = float(np.median(nb_bins)) + 1e-12
+            prominence = pk_pwr / nb_med
+
+            # Check whether this peak is a natural harmonic of F0 (excludes high sustained notes & vibrato!)
+            is_harmonic = False
+            t_mid = (s0 + 0.5 * win) / float(sr)
+            cur_f0 = 0.0
+            if f0_arr.size > 0 and hop_sec > 0:
+                f_idx = min(f0_arr.size - 1, max(0, int(round(t_mid / hop_sec))))
+                cand_f0 = float(f0_arr[f_idx])
+                if np.isfinite(cand_f0) and cand_f0 > 40.0:
+                    cur_f0 = cand_f0
+            if cur_f0 > 40.0:
+                k_near = max(1, int(round(pk_freq / cur_f0)))
+                if k_near <= 8:
+                    harm_freq = k_near * cur_f0
+                    tol_hz = min(cur_f0 * 0.25, max(35.0, harm_freq * 0.025))
+                    if abs(pk_freq - harm_freq) <= tol_hz:
+                        is_harmonic = True
+
+            # Razor-sharp narrowband threshold (prominence >= 80x over local median; broadband sibilance is ~2-10x)
+            is_sharp_non_harm = (prominence >= 80.0) and (not is_harmonic) and (pk_pwr >= float(np.sum(pwr)) * 0.015)
+            frame_peaks.append((pk_freq, 10.0 * float(np.log10(pk_pwr + 1e-12)), is_sharp_non_harm))
+
+        # Look for stationary non-harmonic narrowband run >= 0.35s (constant freq within ±25 Hz)
+        min_run_frames = max(10, int(round(0.35 / (hop / float(sr)))))
+        cur_run: list[tuple[float, float]] = []
+        best_run: list[tuple[float, float]] = []
+        for freq_v, pwr_db, ok_sharp in frame_peaks:
+            if ok_sharp:
+                if not cur_run or abs(freq_v - cur_run[-1][0]) <= 25.0:
+                    cur_run.append((freq_v, pwr_db))
+                    if len(cur_run) > len(best_run):
+                        best_run = list(cur_run)
+                else:
+                    cur_run = [(freq_v, pwr_db)]
+            else:
+                cur_run = []
+
+        if len(best_run) >= min_run_frames:
+            cand_freq = float(np.median([x[0] for x in best_run]))
+            head_db = float(np.median([x[1] for x in best_run[: max(3, len(best_run) // 4)]]))
+            tail_db = float(np.median([x[1] for x in best_run[-max(3, len(best_run) // 4) :]]))
+            is_feedback = (tail_db - head_db) >= 4.0
+
+            is_new_or_unreferenced = True
+            if ref_arr is not None and ref_arr.size >= win * 4 and not is_feedback:
+                cand_med_db = float(np.median([x[1] for x in best_run]))
+                pk_idx = int(np.argmin(np.abs(freqs - cand_freq)))
+                lo_b = max(0, pk_idx - 2)
+                hi_b = min(len(freqs), pk_idx + 3)
+                ref_n_stft = 1 + (len(ref_arr) - win) // hop
+                ref_dbs: list[float] = []
+                for fi in range(min(n_stft, ref_n_stft)):
+                    s0 = fi * hop
+                    r_seg = ref_arr[s0 : s0 + win].astype(np.float64)
+                    r_pwr = np.abs(np.fft.rfft(r_seg * hann, n=n_fft)) ** 2
+                    ref_dbs.append(10.0 * float(np.log10(float(np.max(r_pwr[lo_b:hi_b])) + 1e-12)))
+                if ref_dbs:
+                    ref_med_db = float(np.median(ref_dbs))
+                    if (cand_med_db - ref_med_db) < 4.5:
+                        is_new_or_unreferenced = False
+
+            if is_new_or_unreferenced:
+                sustained_narrowband = True
+                narrowband_freq_hz = round(cand_freq, 1)
+                narrowband_duration_sec = round(len(best_run) * (hop / float(sr)), 3)
+                if is_feedback:
+                    monitor_feedback = True
+
+    return {
+        "source_clipped": source_clipped,
+        "source_clipping_notice": source_clipping_notice,
+        "model_new_spike": model_new_spike,
+        "new_spike_count": len(new_spikes),
+        "seam_pop": seam_pop,
+        "seam_jump_max": round(seam_jump_max, 4),
+        "sustained_narrowband": sustained_narrowband,
+        "narrowband_freq_hz": narrowband_freq_hz,
+        "narrowband_duration_sec": narrowband_duration_sec,
+        "monitor_feedback": monitor_feedback,
+        "auto_notch_applied": False,
+    }
+
+
+def measure_true_peak_dbtp(
+    wav_path: Path | str,
+    *,
+    target_dbtp: float = -1.0,
+    allow_ffmpeg: bool = True,
+    allow_scipy: bool = True,
+) -> dict[str, Any]:
+    """Read back a written WAV and measure ITU-R BS.1770 true peak (dBTP).
+
+    Rules (Q08):
+      - Sample peak (dBFS) is reported separately and NEVER substituted as true peak (dBTP).
+      - When no verified true-peak meter is available, marks status='未验证' with true_peak_dbtp=None.
+    """
+    import shutil
+    import subprocess
+
+    p = Path(str(wav_path))
+    if not p.is_file():
+        return {
+            "verified": False,
+            "status": "未验证",
+            "tool": "none",
+            "true_peak_dbtp": None,
+            "sample_peak_dbfs": None,
+            "target_dbtp": float(target_dbtp),
+            "passed": None,
+            "reason": "音频文件不存在",
+        }
+
+    wav, sr = sf.read(str(p), dtype="float32", always_2d=True)
+    sample_peak_lin = float(np.max(np.abs(wav))) if wav.size else 0.0
+    sample_peak_dbfs = round(20.0 * float(np.log10(sample_peak_lin + 1e-12)), 2)
+
+    # 1. Preferred external meter: ffmpeg ebur128=peak=true
+    if allow_ffmpeg:
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if ffmpeg_exe:
+            try:
+                proc = subprocess.run(
+                    [ffmpeg_exe, "-nostats", "-i", str(p), "-af", "ebur128=peak=true", "-f", "null", "-"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                m = re.search(r"True peak:.*?Peak:\s*([+-]?\d+(?:\.\d+)?)\s*dBFS", proc.stderr, re.S)
+                if m:
+                    tp_val = round(float(m.group(1)), 2)
+                    return {
+                        "verified": True,
+                        "status": "已验证",
+                        "tool": "ffmpeg_ebur128_true_peak",
+                        "true_peak_dbtp": tp_val,
+                        "sample_peak_dbfs": sample_peak_dbfs,
+                        "target_dbtp": float(target_dbtp),
+                        "passed": bool(tp_val <= float(target_dbtp) + 0.05),
+                    }
+            except Exception:
+                pass
+
+    # 2. Verified 4x ITU-R BS.1770-4 polyphase oversampling meter via SciPy
+    if allow_scipy and wav.size > 0:
+        try:
+            from scipy import signal as sp_signal
+
+            oversampled = sp_signal.resample_poly(wav.astype(np.float64), 4, 1, axis=0)
+            tp_lin = float(np.max(np.abs(oversampled)))
+            tp_val = round(20.0 * float(np.log10(tp_lin + 1e-12)), 2)
+            return {
+                "verified": True,
+                "status": "已验证",
+                "tool": "scipy_4x_itu1770_true_peak",
+                "true_peak_dbtp": tp_val,
+                "sample_peak_dbfs": sample_peak_dbfs,
+                "target_dbtp": float(target_dbtp),
+                "passed": bool(tp_val <= float(target_dbtp) + 0.05),
+            }
+        except Exception:
+            pass
+
+    # 3. No verified true-peak meter available -> explicitly mark '未验证', NEVER substitute dBFS!
+    return {
+        "verified": False,
+        "status": "未验证",
+        "tool": "none",
+        "true_peak_dbtp": None,
+        "sample_peak_dbfs": sample_peak_dbfs,
+        "target_dbtp": float(target_dbtp),
+        "passed": None,
+        "reason": "未检测到可用真峰值测量器（已保留样本峰值仅供参考，不可替代真峰值）",
+    }
+
+

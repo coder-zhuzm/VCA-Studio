@@ -118,6 +118,8 @@ class V3ExportRequest(BaseModel):
     label: str = ""
     output_dir: str = ""
     rollback_version: int | None = None
+    export_mode: Literal["vocal_pcm", "master_mix"] = "vocal_pcm"
+    loudness_preset: Literal["streaming", "hot"] = "streaming"
 
 
 class V3ModelPresetRequest(BaseModel):
@@ -950,17 +952,47 @@ def register_v3_routes(
             replacements=replacements,
             output_path=out_path,
         )
-        ver_entry = {
+        final_export_path = out_path
+        true_peak_readback: dict[str, Any] | None = None
+        if req.export_mode == "master_mix":
+            mix_out_path = exports_dir / f"{cov['id']}_v{next_ver}_mix.wav"
+            mix_res = orchestrator._dispatch_worker_stage(
+                job_type="auto_mix",
+                payload={
+                    "vocal_path": str(out_path),
+                    "instrumental_path": str(artifacts.get("instrumental") or cov.get("accompaniment_path") or ""),
+                    "backing_harmonies_path": str(artifacts.get("backing_harmonies") or ""),
+                    "output_path": str(mix_out_path),
+                    "loudness_preset": req.loudness_preset,
+                },
+                work_dir=proj_dir / "v3" / f"work_export_mix_v{next_ver}",
+                progress_cb=lambda _s, _p, _m: None,
+                cover_id=cover_id,
+            )
+            final_export_path = Path(str(mix_res.get("output_path") or mix_out_path))
+            true_peak_readback = mix_res.get("true_peak_readback")
+
+        ver_entry: dict[str, Any] = {
             "version": next_ver,
-            "label": req.label.strip() or (f"精修导出 v{next_ver}（替换 {len(replacements)} 句）" if replacements else f"直出导出 v{next_ver}"),
-            "path": str(out_path),
+            "export_mode": req.export_mode,
+            "label": req.label.strip()
+            or (
+                f"成品混音 v{next_ver}"
+                if req.export_mode == "master_mix"
+                else (f"精修导出 v{next_ver}（替换 {len(replacements)} 句）" if replacements else f"直出导出 v{next_ver}")
+            ),
+            "path": str(final_export_path),
+            "vocal_pcm_path": str(out_path),
             "replaced_phrases": [r["phrase_id"] for r in replacements],
             "splice_trace": splice_info.get("trace") or [],
+            "seam_check": splice_info.get("seam_check") or {},
             "created_at": utc_now(),
         }
+        if true_peak_readback is not None:
+            ver_entry["true_peak_readback"] = true_peak_readback
         export_versions.append(ver_entry)
         artifacts["export_versions"] = export_versions
-        artifacts["active_export_path"] = str(out_path)
+        artifacts["active_export_path"] = str(final_export_path)
         if is_diagnostics_trace_enabled(settings=repo.get_settings()) or artifacts.get("phrase_traces"):
             p_traces = copy.deepcopy(artifacts.get("phrase_traces") or {})
             for rep in replacements:

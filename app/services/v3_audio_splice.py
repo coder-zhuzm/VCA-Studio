@@ -109,10 +109,24 @@ def splice_candidates_onto_direct_a(
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
 
+    from vca_candidate import detect_audio_artifacts
+
+    seam_positions: list[int] = []
+    for item in trace:
+        seam_positions.append(int(item["start_sample"]))
+        seam_positions.append(int(item["end_sample_exclusive"]))
+    seam_art = detect_audio_artifacts(out, sr, seam_samples=seam_positions) if seam_positions else {"seam_pop": False, "seam_jump_max": 0.0}
+
     return {
         "output_path": str(output_path),
         "samplerate": int(sr),
         "duration_sec": round(n_total / float(sr), 3) if sr > 0 else 0.0,
         "replaced_count": len(trace),
+        "whole_track_gain_applied": False,
+        "seam_check": {
+            "seam_pop_detected": bool(seam_art.get("seam_pop")),
+            "seam_jump_max": float(seam_art.get("seam_jump_max") or 0.0),
+            "checked_seams": len(seam_positions),
+        },
         "trace": trace,
     }

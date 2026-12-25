@@ -950,6 +950,58 @@ def diagnose_cover_phrases(
                 suggested_action = "clean_local"
                 reason = "句缘存在较明显残响/底噪，建议尝试温和局部衰减（保留气口与淡入淡出）"
 
+        # 7. Q08: Separated artifact detection (source clipping, model new spikes, sustained narrowband, feedback)
+        from vca_candidate import detect_audio_artifacts
+
+        art_info: dict[str, Any] = {
+            "source_clipped": False,
+            "source_clipping_notice": "",
+            "model_new_spike": False,
+            "sustained_narrowband": False,
+            "narrowband_freq_hz": None,
+            "monitor_feedback": False,
+            "auto_notch_applied": False,
+        }
+        if dir_wav is not None and len(dir_seg) > 0:
+            art_info = detect_audio_artifacts(
+                dir_seg,
+                dir_sr,
+                ref_wav=src_seg if len(src_seg) > 0 else None,
+                ref_sr=src_sr,
+                f0_hz=f0_stats["slice_hz"],
+                hop_sec=f0_hop,
+            )
+            if not flagged:
+                if bool(art_info.get("model_new_spike")):
+                    issue_type = "model_new_spike"
+                    severity = "high"
+                    priority = 80
+                    flagged = True
+                    suggested_action = "rvc_retry"
+                    reason = "检测到换声模型新增瞬时尖峰/爆音，建议仅重跑该句 RVC 并复核"
+                elif bool(art_info.get("monitor_feedback")):
+                    issue_type = "monitor_feedback"
+                    severity = "medium"
+                    priority = 60
+                    flagged = True
+                    suggested_action = "keep_direct"
+                    reason = (
+                        f"检测到疑似监听回授啸叫（约 {art_info.get('narrowband_freq_hz')} Hz 持续增强），"
+                        "仅作标记提示，不做全曲自动陷波"
+                    )
+                elif bool(art_info.get("sustained_narrowband")):
+                    issue_type = "sustained_narrowband"
+                    severity = "medium"
+                    priority = 55
+                    flagged = True
+                    suggested_action = "keep_direct"
+                    reason = (
+                        f"检测到异常持续窄带声（约 {art_info.get('narrowband_freq_hz')} Hz），"
+                        "初版仅作标记提示，避免全曲自动陷波"
+                    )
+            if bool(art_info.get("source_clipped")) and art_info.get("source_clipping_notice"):
+                reason = f"{reason}；{art_info['source_clipping_notice']}"
+
         # Q04: if suggested_action requires Mandarin SVS but lyrics are unconfirmed / missing / unsupported,
         # proactively degrade to keep_direct or rvc_retry (never claim "确定漏词" from spectral anomalies).
         from vca_candidate import RESING, evaluate_lyrics
@@ -985,6 +1037,11 @@ def diagnose_cover_phrases(
             "voiced_miss_rate": pitch_metrics.get("voiced_miss_rate"),
             "octave_jump_rate": pitch_metrics.get("octave_jump_rate", 0.0),
             "preferred_source": preferred_source,
+            "source_clipped": bool(art_info.get("source_clipped")),
+            "model_new_spike": bool(art_info.get("model_new_spike")),
+            "sustained_narrowband": bool(art_info.get("sustained_narrowband")),
+            "monitor_feedback": bool(art_info.get("monitor_feedback")),
+            "auto_notch_applied": False,
         }
         if lyric_eval is not None and not lyric_eval["ok"]:
             metrics["lyric_gate_code"] = str(lyric_eval.get("code") or "")
