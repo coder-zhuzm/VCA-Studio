@@ -109,6 +109,40 @@ def resolve_phrase_action(
     return action
 
 
+def compute_net_transpose_plan(
+    *,
+    is_direct_path: bool,
+    transpose_vocal: float,
+    octave_shift: float = 0.0,
+) -> dict[str, Any]:
+    """Enforce single-transposition accounting across 0, +/-k, and cross-octave shifts.
+
+    - Direct path (`lead_dry` slice): guide gets 0, RVC applies `transpose_vocal`.
+    - SVS path (SoulX/guide): guide synthesizes at `transpose_vocal + octave_shift`,
+      and RVC applies `-octave_shift` ONLY so net shift equals `transpose_vocal` exactly once.
+    """
+    t_req = float(transpose_vocal or 0.0)
+    oct_s = 0.0 if is_direct_path else float(octave_shift or 0.0)
+    if is_direct_path:
+        guide_shift = 0.0
+        rvc_shift = t_req
+        stage = "rvc_f0" if abs(t_req) > 1e-6 else "none"
+    else:
+        guide_shift = t_req + oct_s
+        rvc_shift = -oct_s
+        stage = "guide" if abs(t_req) > 1e-6 or abs(oct_s) > 1e-6 else "none"
+    net_shift = guide_shift + rvc_shift
+    return {
+        "transpose_semitones_requested": t_req,
+        "octave_shift_applied": oct_s,
+        "guide_shift_semitones": guide_shift,
+        "rvc_shift_semitones": rvc_shift,
+        "net_shift_semitones": net_shift,
+        "transpose_stage": stage,
+        "double_transpose_detected": abs(net_shift - t_req) > 1e-5,
+    }
+
+
 def _file_content_digest(path_str: str | Path | None) -> str:
     """Return a fast SHA-256 hex prefix of file contents so same-name replacements bust cache."""
     if not path_str:
@@ -1409,6 +1443,7 @@ def run_svs_render_pipeline(
             from worker.pipelines.rvc_core.infer import (
                 _apply_protect_blend,
                 _synthesize_with_rvc_v2_net,
+                align_resampled_phrase_length,
                 describe_rvc_backend,
                 match_rms_envelope,
             )
@@ -1421,14 +1456,18 @@ def run_svs_render_pipeline(
             )
             if f0_backend_name:
                 f0_backends_used.add(str(f0_backend_name))
-            # Apply per-phrase pitch adjustment:
+            # Apply per-phrase pitch adjustment via single-transposition plan:
             # - Original lead_dry slices need `transpose_vocal` semitones applied in RVC.
             # - SoulX slices already sang at target key (restore octave_shift if any).
+            transpose_plans: dict[int, dict[str, Any]] = {}
             for (idx, *_), f0 in zip(pending_items, f0_list):
-                if idx in orig_phrase_indices:
-                    shift_semi = float(transpose_vocal)
-                else:
-                    shift_semi = -float(phrase_octave_shifts.get(idx, 0))
+                plan = compute_net_transpose_plan(
+                    is_direct_path=(idx in orig_phrase_indices),
+                    transpose_vocal=float(transpose_vocal),
+                    octave_shift=float(phrase_octave_shifts.get(idx, 0)),
+                )
+                transpose_plans[idx] = plan
+                shift_semi = float(plan["rvc_shift_semitones"])
                 if abs(shift_semi) > 1e-4:
                     voiced = f0 > 0
                     if np.any(voiced):
@@ -1491,6 +1530,9 @@ def run_svs_render_pipeline(
                     feats_100 = _apply_protect_blend(orig_f100, blend_f100, f0, protect=eff_params["protect"])
                     f0_100 = f0[: len(feats_100)]
 
+                    p_start_f = float(phrase.get("start") or 0.0)
+                    p_end_f = float(phrase.get("end") or (p_start_f + len(guide_wav) / float(TARGET_SR)))
+                    aligned_span: dict[str, Any] = {}
                     if isinstance(ckpt, dict) and ("weight" in ckpt or "model" in ckpt):
                         synth, model_sr, phrase_peak_vram_gb = _synthesize_with_rvc_v2_net(
                             ckpt, feats_100, f0_100, device=dev, use_fp16=use_fp16
@@ -1499,9 +1541,13 @@ def run_svs_render_pipeline(
                         rvc_applied = True
                         rvc_b = rvc_meta["backend"]
                         rvc_backends_used.add(rvc_b)
-                        if model_sr != TARGET_SR:
-                            gcd = int(np.gcd(model_sr, TARGET_SR))
-                            synth = signal.resample_poly(synth, TARGET_SR // gcd, model_sr // gcd).astype(np.float32)
+                        synth, aligned_span = align_resampled_phrase_length(
+                            synth,
+                            src_sr=int(model_sr),
+                            target_sr=TARGET_SR,
+                            start_sec=p_start_f,
+                            end_sec=p_end_f,
+                        )
                     elif _allow_test_fallback() and not require_rvc:
                         synth = guide_wav
                         rvc_b = "test_fallback_bypass"
@@ -1522,6 +1568,14 @@ def run_svs_render_pipeline(
                     if not candidate_only:
                         phrase["rendered_wav"] = str(cache_wav)
                         phrase["dirty"] = False
+                    pitch_timeline = {
+                        **transpose_plans.get(idx, {}),
+                        "sample_rate": TARGET_SR,
+                        "hop_sec": 0.01,
+                        "start_sec": p_start_f,
+                        "end_sec": p_end_f,
+                        **aligned_span,
+                    }
                     candidate_manifest[pid] = {
                         "phrase_id": pid,
                         "action": action,
@@ -1532,15 +1586,17 @@ def run_svs_render_pipeline(
                         "rvc_device": rvc_device,
                         "rvc_precision": rvc_precision,
                         "peak_vram_gb": round(peak_vram_gb, 3),
-                        "start": float(phrase["start"]),
-                        "end": float(phrase["end"]),
+                        "start": p_start_f,
+                        "end": p_end_f,
+                        "pitch_timeline": pitch_timeline,
                     }
                     tr = _ensure_phrase_trace(phrase, action)
+                    tr["pitch_timeline"] = pitch_timeline
                     tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
                         "candidate_b",
                         wav_path=cache_wav,
-                        start_sec=float(phrase["start"]),
-                        end_sec=float(phrase["end"]),
+                        start_sec=p_start_f,
+                        end_sec=p_end_f,
                         backend=rvc_b,
                         elapsed_ms=rvc_elapsed_ms,
                         is_phrase_clip=True,

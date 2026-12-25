@@ -109,6 +109,41 @@ def match_rms_envelope(
     return out
 
 
+def align_resampled_phrase_length(
+    wav: np.ndarray,
+    *,
+    src_sr: int,
+    target_sr: int,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Resample 40k/48k/32k audio to `target_sr` and align to exact phrase head/tail samples."""
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=-1).astype(np.float32)
+    s_sr = int(src_sr)
+    t_sr = int(target_sr)
+    if s_sr > 0 and t_sr > 0 and s_sr != t_sr and arr.size > 0:
+        gcd = int(np.gcd(s_sr, t_sr))
+        arr = signal.resample_poly(arr, t_sr // gcd, s_sr // gcd).astype(np.float32)
+
+    start_sample = max(0, int(round(max(0.0, float(start_sec)) * t_sr)))
+    end_sample = max(start_sample + 1, int(round(max(float(start_sec), float(end_sec)) * t_sr)))
+    target_len = end_sample - start_sample
+
+    if len(arr) > target_len:
+        arr = arr[:target_len]
+    elif len(arr) < target_len:
+        arr = np.pad(arr, (0, target_len - len(arr))).astype(np.float32)
+
+    return arr.astype(np.float32), {
+        "sr": t_sr,
+        "start_sample": start_sample,
+        "end_sample_exclusive": end_sample,
+        "frames": target_len,
+    }
+
+
 def _apply_protect_blend(
     orig_feats_100: np.ndarray,
     blended_feats_100: np.ndarray,

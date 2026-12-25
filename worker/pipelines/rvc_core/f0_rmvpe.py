@@ -269,6 +269,91 @@ def extract_f0_rmvpe_batch(
     return results, "yin_fallback"
 
 
+def estimate_f0_secondary_offline(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    hop_sec: float = HOP_SEC,
+    fmin: float = 55.0,
+    fmax: float = 1100.0,
+) -> np.ndarray:
+    """Offline, zero-weight independent secondary pitch estimator (Harmonic Product Spectrum).
+
+    Used ONLY when primary F0 shows a suspected pitch error, providing independent frequency-domain
+    evidence separate from time-domain YIN and neural RMVPE.
+    """
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=-1).astype(np.float32)
+    if arr.size == 0 or sr <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    target_sr = 16000
+    if sr != target_sr:
+        gcd = int(np.gcd(sr, target_sr))
+        arr = signal.resample_poly(arr, target_sr // gcd, sr // gcd).astype(np.float32)
+        sr = target_sr
+
+    hop = max(1, int(round(sr * hop_sec)))
+    win = 1024
+    n_fft = 4096
+    n_frames = max(1, 1 + max(0, len(arr) - win) // hop)
+    f0 = np.zeros(n_frames, dtype=np.float32)
+    hann = np.hanning(win).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    min_bin = max(1, int(np.searchsorted(freqs, fmin)))
+    max_bin = min(len(freqs) - 2, int(np.searchsorted(freqs, fmax)))
+    if max_bin <= min_bin:
+        return f0
+
+    rms_floor = 0.008
+    for i in range(n_frames):
+        s0 = i * hop
+        frame = arr[s0 : s0 + win]
+        if len(frame) < win:
+            frame = np.pad(frame, (0, win - len(frame)))
+        rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+        if rms < rms_floor:
+            continue
+
+        mag = np.abs(np.fft.rfft(frame * hann, n=n_fft)).astype(np.float64)
+        # Harmonic Product Spectrum (harmonics 1..3; add harmonic 4 when energy supports it)
+        hps = mag[: max_bin + 1].copy()
+        for h in (2, 3):
+            dec = mag[::h]
+            n_h = min(len(hps), len(dec))
+            # Soft floor prevents pure sine waves (zero harmonics) from zeroing out HPS
+            hps[:n_h] *= (dec[:n_h] + 0.05 * float(np.max(mag) + 1e-12))
+
+        sub = hps[min_bin : max_bin + 1]
+        if sub.size == 0:
+            continue
+        rel_idx = int(np.argmax(sub))
+        pk_bin = min_bin + rel_idx
+        pk_val = float(sub[rel_idx])
+        med_val = float(np.median(sub) + 1e-12)
+        if pk_val < med_val * 3.0:
+            continue
+
+        # Parabolic refinement around peak bin in log-magnitude spectrum
+        if 1 <= pk_bin < len(hps) - 1:
+            y0 = float(np.log(hps[pk_bin - 1] + 1e-12))
+            y1 = float(np.log(hps[pk_bin] + 1e-12))
+            y2 = float(np.log(hps[pk_bin + 1] + 1e-12))
+            denom = y0 - 2.0 * y1 + y2
+            delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-9 else 0.0
+            delta = float(np.clip(delta, -0.5, 0.5))
+            freq = (pk_bin + delta) * (float(sr) / float(n_fft))
+        else:
+            freq = float(freqs[pk_bin])
+
+        if fmin <= freq <= fmax:
+            f0[i] = float(freq)
+
+    return f0
+
+
+
 def compute_vocal_range_profile(f0_arrays: list[np.ndarray]) -> dict[str, Any]:
     """Aggregate voiced F0 frames across singing slices into p05..p95 Hz and MIDI percentiles."""
     voiced_chunks = [arr[arr > 45.0] for arr in f0_arrays if len(arr) > 0]

@@ -70,30 +70,220 @@ def _voiced_activity_ratio(seg: np.ndarray, sr: int) -> float:
     return float(np.mean(env > max(0.008, peak * 0.12)))
 
 
+from vca_candidate import compute_pitch_metrics
+from worker.pipelines.rvc_core.f0_rmvpe import estimate_f0_secondary_offline
+
+
+def _midi_to_hz(midi: float) -> float:
+    return 440.0 * (2.0 ** ((float(midi) - 69.0) / 12.0))
+
+
+def _notes_to_f0_contour(
+    notes: list[dict[str, Any]],
+    *,
+    start_sec: float,
+    end_sec: float,
+    hop_sec: float = 0.01,
+    transpose_semitones: float = 0.0,
+) -> np.ndarray:
+    dur = max(hop_sec, float(end_sec) - float(start_sec))
+    n_frames = max(1, int(round(dur / hop_sec)))
+    out = np.zeros(n_frames, dtype=np.float64)
+    for n in notes:
+        if n.get("type") == "rest":
+            continue
+        midi = float(n.get("midi") or 0.0)
+        if midi <= 0.0:
+            continue
+        ns = float(n.get("start") or start_sec)
+        ne = float(n.get("end") or ns)
+        i0 = max(0, int(round((ns - start_sec) / hop_sec)))
+        i1 = min(n_frames, max(i0 + 1, int(round((ne - start_sec) / hop_sec))))
+        out[i0:i1] = _midi_to_hz(midi + float(transpose_semitones))
+    return out
+
+
+def select_pitch_reference(
+    phrase: dict[str, Any],
+    *,
+    score_f0_ref: dict[str, Any] | None = None,
+    dry_vocal_f0: np.ndarray | None = None,
+    transpose_semitones: float = 0.0,
+    hop_sec: float = 0.01,
+) -> dict[str, Any]:
+    """Select pitch reference by strict priority:
+      1. Confirmed manual F0 (`phrase["confirmed_f0"]`)
+      2. Confirmed score notes (`phrase["notes"]` when `pitch_confirmed` / confirmed score)
+      3. Trusted dry-vocal F0 (`dry_vocal_f0` or `score_f0_ref`)
+    """
+    p_start = float(phrase.get("start") or 0.0)
+    p_end = float(phrase.get("end") or (p_start + 1.0))
+    shift_scale = 2.0 ** (float(transpose_semitones) / 12.0) if abs(float(transpose_semitones)) > 1e-6 else 1.0
+
+    # Priority 1: confirmed manual F0
+    cf0 = phrase.get("confirmed_f0")
+    if isinstance(cf0, dict) and cf0.get("hz"):
+        c_hop = float(cf0.get("hop_sec") or hop_sec)
+        c_off = float(cf0.get("start_offset_sec") or 0.0)
+        arr = np.asarray(cf0["hz"], dtype=np.float64).ravel()
+        if arr.size > 0:
+            # Slice only if contour covers whole song; keep as-is if already phrase-length
+            exp_len = max(1, int(round(max(c_hop, p_end - p_start) / c_hop)))
+            if len(arr) > exp_len + 5 and p_start >= c_off:
+                i0 = max(0, int(round((p_start - c_off) / c_hop)))
+                i1 = min(len(arr), i0 + exp_len)
+                arr = arr[i0:i1]
+            arr = np.where(arr > 40.0, arr * shift_scale, 0.0)
+            return {"source": "confirmed_f0", "hop_sec": c_hop, "hz": arr, "transpose_semitones": float(transpose_semitones)}
+
+    # Priority 2: confirmed score notes
+    notes = [n for n in (phrase.get("notes") or []) if n.get("type") != "rest" and float(n.get("midi") or 0) > 0]
+    if notes and bool(phrase.get("pitch_confirmed") or phrase.get("score_confirmed")):
+        arr = _notes_to_f0_contour(
+            notes,
+            start_sec=p_start,
+            end_sec=p_end,
+            hop_sec=hop_sec,
+            transpose_semitones=transpose_semitones,
+        )
+        return {"source": "score_notes", "hop_sec": hop_sec, "hz": arr, "transpose_semitones": float(transpose_semitones)}
+
+    # Priority 3: trusted dry-vocal F0 estimate
+    if dry_vocal_f0 is not None and len(dry_vocal_f0) > 0:
+        arr = np.asarray(dry_vocal_f0, dtype=np.float64).ravel()
+        arr = np.where(arr > 40.0, arr * shift_scale, 0.0)
+        return {"source": "dry_vocal_f0", "hop_sec": hop_sec, "hz": arr, "transpose_semitones": float(transpose_semitones)}
+
+    if isinstance(score_f0_ref, dict) and score_f0_ref.get("hz"):
+        s_hop = float(score_f0_ref.get("hop_sec") or hop_sec)
+        s_off = float(score_f0_ref.get("start_offset_sec") or 0.0)
+        full = np.asarray(score_f0_ref["hz"], dtype=np.float64).ravel()
+        i0 = max(0, int(round((p_start - s_off) / s_hop)))
+        i1 = min(len(full), max(i0 + 1, int(round((p_end - s_off) / s_hop))))
+        arr = np.where(full[i0:i1] > 40.0, full[i0:i1] * shift_scale, 0.0)
+        return {"source": "dry_vocal_f0", "hop_sec": s_hop, "hz": arr, "transpose_semitones": float(transpose_semitones)}
+
+    # Final fallback: unconfirmed score notes if no F0 at all
+    if notes:
+        arr = _notes_to_f0_contour(
+            notes,
+            start_sec=p_start,
+            end_sec=p_end,
+            hop_sec=hop_sec,
+            transpose_semitones=transpose_semitones,
+        )
+        return {"source": "score_notes", "hop_sec": hop_sec, "hz": arr, "transpose_semitones": float(transpose_semitones)}
+
+    return {"source": "none", "hop_sec": hop_sec, "hz": np.zeros(0, dtype=np.float64), "transpose_semitones": float(transpose_semitones)}
+
+
+def _intentional_octave_leap_times(phrase: dict[str, Any]) -> list[float]:
+    """Return timestamps where score notes intentionally jump >= 10 semitones."""
+    notes = [
+        n
+        for n in (phrase.get("notes") or [])
+        if n.get("type") != "rest" and float(n.get("midi") or 0) > 0
+    ]
+    leaps: list[float] = []
+    for i in range(len(notes) - 1):
+        m1 = float(notes[i].get("midi") or 0)
+        m2 = float(notes[i + 1].get("midi") or 0)
+        if abs(m2 - m1) >= 10.0:
+            leaps.append(float(notes[i + 1].get("start") or notes[i].get("end") or 0.0))
+    return leaps
+
+
 def _analyze_f0_phrase(
     f0_hz: np.ndarray,
     hop_sec: float,
     start_sec: float,
     end_sec: float,
     start_offset_sec: float = 0.0,
+    phrase: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if f0_hz.size == 0 or hop_sec <= 0:
-        return {"voiced_frames": 0, "octave_jumps": 0, "has_vibrato": False, "f0_reliable": False}
+        return {
+            "voiced_frames": 0,
+            "octave_jumps": 0,
+            "raw_octave_jumps": 0,
+            "has_vibrato": False,
+            "has_portamento": False,
+            "has_breath": False,
+            "has_intentional_octave_leap": False,
+            "f0_reliable": False,
+            "slice_hz": np.zeros(0, dtype=np.float64),
+        }
     i0 = max(0, int(round((start_sec - start_offset_sec) / hop_sec)))
     i1 = min(len(f0_hz), max(i0 + 1, int(round((end_sec - start_offset_sec) / hop_sec))))
-    sl = f0_hz[i0:i1]
-    voiced = sl[np.isfinite(sl) & (sl > 40.0)]
+    sl = np.asarray(f0_hz[i0:i1], dtype=np.float64)
+    v_mask = np.isfinite(sl) & (sl > 40.0)
+    v_indices = np.where(v_mask)[0]
+    voiced = sl[v_mask]
     if voiced.size < 4:
-        return {"voiced_frames": int(voiced.size), "octave_jumps": 0, "has_vibrato": False, "f0_reliable": False}
+        return {
+            "voiced_frames": int(voiced.size),
+            "octave_jumps": 0,
+            "raw_octave_jumps": 0,
+            "has_vibrato": False,
+            "has_portamento": False,
+            "has_breath": False,
+            "has_intentional_octave_leap": False,
+            "f0_reliable": False,
+            "slice_hz": sl,
+        }
 
     midi = 69.0 + 12.0 * np.log2(voiced / 440.0)
-    diffs = np.abs(np.diff(midi))
-
-    # Count sharp octave-scale discontinuities (>= 10.5 semitones between adjacent voiced frames)
-    octave_jumps = int(np.sum(diffs >= 10.5))
-
-    # Detect natural vibrato: periodic sign changes in first difference with moderate amplitude (0.25..2.5 st)
     signed_diff = np.diff(midi)
+    diffs = np.abs(signed_diff)
+
+    # Detect natural internal breath pause (short unvoiced gap 40ms..350ms flanked by voiced singing)
+    has_breath = False
+    for k in range(len(v_indices) - 1):
+        gap_frames = int(v_indices[k + 1] - v_indices[k] - 1)
+        gap_sec = gap_frames * hop_sec
+        if 0.04 <= gap_sec <= 0.35:
+            has_breath = True
+            break
+
+    # Detect intentional octave leaps in score notes
+    leap_times = _intentional_octave_leap_times(phrase or {})
+    raw_octave_jumps = 0
+    octave_jumps = 0
+    has_intentional_leap = False
+    for k, d in enumerate(diffs):
+        if d >= 10.5:
+            raw_octave_jumps += 1
+            jump_t = start_sec + float(v_indices[k + 1]) * hop_sec
+            if any(abs(jump_t - lt) <= 0.20 for lt in leap_times):
+                has_intentional_leap = True
+            else:
+                octave_jumps += 1
+
+    # Detect smooth portamento / glide: monotonic drift across >= 5 consecutive frames with
+    # smooth per-frame step (<= 2.5 st) and total excursion >= 2.5 semitones
+    has_portamento = False
+    run_len = 0
+    run_dir = 0
+    run_span = 0.0
+    for step in signed_diff:
+        if 0.03 <= abs(float(step)) <= 2.5:
+            s_dir = 1 if step > 0 else -1
+            if s_dir == run_dir:
+                run_len += 1
+                run_span += abs(float(step))
+            else:
+                run_dir = s_dir
+                run_len = 1
+                run_span = abs(float(step))
+            if run_len >= 5 and run_span >= 2.5:
+                has_portamento = True
+                break
+        else:
+            run_len = 0
+            run_dir = 0
+            run_span = 0.0
+
+    # Detect natural vibrato: periodic sign changes in first difference with moderate amplitude (0.15..2.5 st)
     sign_changes = int(np.sum(np.diff(np.sign(signed_diff)) != 0))
     dur_voiced = max(0.05, voiced.size * hop_sec)
     osc_hz = (sign_changes / 2.0) / dur_voiced
@@ -102,9 +292,14 @@ def _analyze_f0_phrase(
 
     return {
         "voiced_frames": int(voiced.size),
-        "octave_jumps": octave_jumps,
+        "octave_jumps": int(octave_jumps),
+        "raw_octave_jumps": int(raw_octave_jumps),
         "has_vibrato": bool(has_vibrato),
+        "has_portamento": bool(has_portamento),
+        "has_breath": bool(has_breath),
+        "has_intentional_octave_leap": bool(has_intentional_leap),
         "f0_reliable": bool(voiced.size >= 8 and octave_jumps < 2),
+        "slice_hz": sl,
     }
 
 
@@ -270,12 +465,26 @@ def diagnose_cover_phrases(
         dir_hf = _band_energy_ratio(dir_seg, dir_sr, 2500.0, 8000.0)
         src_va = _voiced_activity_ratio(src_seg, src_sr)
         dir_va = _voiced_activity_ratio(dir_seg, dir_sr)
-        f0_stats = _analyze_f0_phrase(f0_hz, f0_hop, p_start, p_end, f0_offset)
+        f0_stats = _analyze_f0_phrase(f0_hz, f0_hop, p_start, p_end, f0_offset, phrase=phrase)
+        pitch_ref = select_pitch_reference(
+            phrase,
+            score_f0_ref=f0_ref if isinstance(f0_ref, dict) else None,
+            transpose_semitones=float(score.get("transpose_vocal_semitones") or 0.0),
+            hop_sec=f0_hop,
+        )
+        pitch_second_evidence = "not_needed"
+        pitch_metrics: dict[str, Any] = {}
 
-        # False-positive protection risk tracking (M3-01 requirement)
+        # False-positive protection risk tracking (M3-01 + Q05 singing-style guards)
         fp_risks: list[str] = []
         if f0_stats["has_vibrato"]:
             fp_risks.append("vibrato")
+        if f0_stats["has_portamento"]:
+            fp_risks.append("portamento")
+        if f0_stats["has_breath"]:
+            fp_risks.append("breath")
+        if f0_stats["has_intentional_octave_leap"]:
+            fp_risks.append("intentional_octave_leap")
         chars_per_sec = n_chars / dur
         if chars_per_sec >= 6.5:
             fp_risks.append("fast_rap")
@@ -327,18 +536,51 @@ def diagnose_cover_phrases(
                 suggested_action = "keep_direct"
                 reason = f"检测到主唱轨存在叠唱/和声串音（{bleed_desc}），建议人工试听确认，不自动删除"
 
-        # 2. Octave jump / unstable F0 (strictly guarded against natural vibrato & fast rap)
-        elif f0_stats["octave_jumps"] >= 2 and "vibrato" not in fp_risks:
+        # 2. Octave jump / unstable F0 (guarded against vibrato, portamento, intentional leaps & fast rap;
+        #    verified by independent offline secondary estimator ONLY on suspected error!)
+        elif (
+            f0_stats["octave_jumps"] >= 2
+            and "vibrato" not in fp_risks
+            and "portamento" not in fp_risks
+        ):
             issue_type = "octave_jump"
             severity = "high"
             priority = 85
             flagged = True
-            if "fast_rap" in fp_risks:
+
+            # Q05: invoke offline secondary pitch estimator ONLY when suspected error exists
+            probe_wav = src_seg if len(src_seg) > 0 else dir_seg
+            probe_sr = src_sr if len(src_seg) > 0 else dir_sr
+            sec_f0 = (
+                estimate_f0_secondary_offline(probe_wav, probe_sr, hop_sec=f0_hop)
+                if len(probe_wav) > 0
+                else np.zeros(0, dtype=np.float32)
+            )
+            sec_voiced = int(np.sum(np.isfinite(sec_f0) & (sec_f0 > 40.0)))
+            if sec_voiced < 5:
+                pitch_second_evidence = "missing"
+            else:
+                pitch_metrics = compute_pitch_metrics(f0_stats["slice_hz"], sec_f0, hop_sec=f0_hop)
+                # Confirm if primary F0 has octave discrepancy vs secondary estimator OR secondary itself jumps
+                sec_stats = _analyze_f0_phrase(sec_f0, f0_hop, 0.0, dur, 0.0, phrase=phrase)
+                if int(pitch_metrics["octave_jump_count"]) >= 1 or int(sec_stats["octave_jumps"]) >= 2:
+                    pitch_second_evidence = "confirmed"
+                else:
+                    pitch_second_evidence = "disagreed"
+
+            if pitch_second_evidence != "confirmed":
+                severity = "low"
+                suggested_action = "keep_direct"
+                reason = (
+                    f"初筛疑似 {f0_stats['octave_jumps']} 处跳八度，但独立离线音高复核证据"
+                    f"（{pitch_second_evidence}），仅作提示，保留直出 A 供人工复核"
+                )
+            elif "fast_rap" in fp_risks:
                 suggested_action = "keep_direct"
                 reason = f"检测到 {f0_stats['octave_jumps']} 处跳八度（快语速/说唱易误判），保留直出 A 供人工复核"
             elif notes:
                 suggested_action = "resing_midi"
-                reason = f"检测到 {f0_stats['octave_jumps']} 处跳八度/音高断裂，建议用乐谱 MIDI 局部重唱"
+                reason = f"检测到 {f0_stats['octave_jumps']} 处跳八度/音高断裂（离线双证据确认），建议用乐谱 MIDI 局部重唱"
             else:
                 suggested_action = "keep_direct"
                 reason = f"检测到 {f0_stats['octave_jumps']} 处跳八度，缺少可靠乐谱，暂保留直接版"
@@ -410,6 +652,9 @@ def diagnose_cover_phrases(
                 suggested_action = fallback_act
                 reason = f"{reason}；{lyric_eval['message']}"
 
+        if not pitch_metrics and len(f0_stats["slice_hz"]) > 0 and len(pitch_ref["hz"]) > 0:
+            pitch_metrics = compute_pitch_metrics(f0_stats["slice_hz"], pitch_ref["hz"], hop_sec=f0_hop)
+
         metrics: dict[str, Any] = {
             "src_rms": round(src_rms, 4),
             "direct_rms": round(dir_rms, 4),
@@ -420,6 +665,12 @@ def diagnose_cover_phrases(
             "spec_bleed_ratio": float(bleed_info["spec_bleed_ratio"]),
             "octave_jumps": f0_stats["octave_jumps"],
             "chars_per_sec": round(chars_per_sec, 2),
+            "pitch_reference_source": pitch_ref["source"],
+            "pitch_second_evidence": pitch_second_evidence,
+            "cent_error_median": pitch_metrics.get("cent_error_median"),
+            "cent_error_p90": pitch_metrics.get("cent_error_p90"),
+            "voiced_miss_rate": pitch_metrics.get("voiced_miss_rate"),
+            "octave_jump_rate": pitch_metrics.get("octave_jump_rate", 0.0),
         }
         if lyric_eval is not None and not lyric_eval["ok"]:
             metrics["lyric_gate_code"] = str(lyric_eval.get("code") or "")

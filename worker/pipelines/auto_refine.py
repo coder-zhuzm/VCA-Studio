@@ -203,6 +203,55 @@ def run_v3_local_refine_pipeline(
             if check_res.get("a_needs_review"):
                 d["a_needs_review"] = True
                 d["a_review_reason"] = str(check_res.get("a_review_reason") or "直出 A 异常，请复核")
+
+            # Q05: For post-RVC swallowing retries (`rvc_retry`), require genuine articulation/energy improvement over A
+            if (
+                check_res["ok"]
+                and act_name == "rvc_retry"
+                and str(d.get("issue_type") or "") == "rvc_mumble"
+                and direct_vocal_a_path
+                and reference_vocal_path
+                and Path(direct_vocal_a_path).is_file()
+                and Path(reference_vocal_path).is_file()
+            ):
+                from vca_candidate import evaluate_candidate_improvement
+                from worker.pipelines.phrase_diagnostics import (
+                    _band_energy_ratio,
+                    _load_mono,
+                    _rms,
+                    _slice_wav,
+                    _voiced_activity_ratio,
+                )
+
+                src_w, src_sr = _load_mono(reference_vocal_path)
+                dir_w, dir_sr = _load_mono(direct_vocal_a_path)
+                cand_w, cand_sr = _load_mono(str(cand["wav_path"]))
+                src_seg = _slice_wav(src_w, src_sr, p_start, p_end)
+                dir_seg = _slice_wav(dir_w, dir_sr, p_start, p_end)
+                if cand_w is not None and len(cand_w) > 0 and len(src_seg) > 0 and len(dir_seg) > 0:
+                    imp = evaluate_candidate_improvement(
+                        issue_type="rvc_mumble",
+                        src_hf_ratio=_band_energy_ratio(src_seg, src_sr, 2500.0, 8000.0),
+                        a_hf_ratio=_band_energy_ratio(dir_seg, dir_sr, 2500.0, 8000.0),
+                        b_hf_ratio=_band_energy_ratio(cand_w, cand_sr, 2500.0, 8000.0),
+                        src_va_ratio=_voiced_activity_ratio(src_seg, src_sr),
+                        a_va_ratio=_voiced_activity_ratio(dir_seg, dir_sr),
+                        b_va_ratio=_voiced_activity_ratio(cand_w, cand_sr),
+                        src_rms=_rms(src_seg),
+                        a_rms=_rms(dir_seg),
+                        b_rms=_rms(cand_w),
+                    )
+                    check_res["improvement"] = imp
+                    if not imp["improved"]:
+                        check_res = {
+                            **check_res,
+                            "ok": False,
+                            "status": "rejected",
+                            "code": "no_improvement",
+                            "reasons": ["no_improvement"],
+                            "message": str(imp["reason"]),
+                        }
+
             if check_res["ok"]:
                 take_id = f"take_{uuid.uuid4().hex[:12]}"
                 c_path = Path(cand["wav_path"])

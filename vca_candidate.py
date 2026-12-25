@@ -48,9 +48,10 @@ ERROR_RECOVERY_ACTIONS: dict[str, str] = {
 def retry_params(preset: dict) -> dict:
     # In RVC's unvoiced blend, smaller protect means more original features.
     # Do not turn retrieval back on when the preset explicitly disables it.
+    raw_idx = float(preset.get("index_rate", 0.7))
     return {
         "protect": max(0.0, round(float(preset.get("protect", 0.33)) - 0.12, 3)),
-        "index_rate": max(0.0, round(float(preset.get("index_rate", 0.7)) - 0.15, 3)),
+        "index_rate": 0.0 if raw_idx <= 0.0 else max(0.0, round(raw_idx - 0.15, 3)),
         "rms_mix_rate": float(preset.get("rms_mix_rate", 0.8)),
     }
 
@@ -648,3 +649,219 @@ def check_candidate(path: Path, duration: float, direct_a="", start=0.0) -> tupl
     """Reject broken files and obvious dropouts. Never infer textual accuracy from RMS."""
     res = evaluate_candidate(path, duration, direct_a=direct_a, start=start)
     return bool(res["ok"]), "" if res["ok"] else str(res["message"])
+
+
+def compute_pitch_metrics(
+    est_f0_hz: np.ndarray | list[float],
+    ref_f0_hz: np.ndarray | list[float],
+    *,
+    hop_sec: float = 0.01,
+    fmin_hz: float = 40.0,
+) -> dict[str, Any]:
+    """Compute voiced-only cent deviation, octave jumps, and voiced miss/false-alarm rates.
+
+    Unvoiced frames (`<= fmin_hz` or non-finite) are strictly excluded from cent calculations.
+    """
+    est = np.asarray(est_f0_hz, dtype=np.float64).ravel()
+    ref = np.asarray(ref_f0_hz, dtype=np.float64).ravel()
+    n = min(len(est), len(ref))
+    if n == 0:
+        return {
+            "total_frames": 0,
+            "ref_voiced_frames": 0,
+            "est_voiced_frames": 0,
+            "voiced_compared_frames": 0,
+            "cent_error_median": None,
+            "cent_error_p90": None,
+            "cent_error_mean": None,
+            "voiced_miss_rate": None,
+            "voiced_false_alarm_rate": None,
+            "octave_jump_count": 0,
+            "octave_jump_rate": 0.0,
+            "hop_sec": float(hop_sec),
+        }
+
+    est = est[:n]
+    ref = ref[:n]
+    est_v = np.isfinite(est) & (est > fmin_hz)
+    ref_v = np.isfinite(ref) & (ref > fmin_hz)
+    both_v = est_v & ref_v
+
+    n_ref_v = int(np.sum(ref_v))
+    n_est_v = int(np.sum(est_v))
+    n_both = int(np.sum(both_v))
+    n_ref_unv = int(n - n_ref_v)
+
+    if n_both > 0:
+        cents = 1200.0 * np.log2(est[both_v] / ref[both_v])
+        abs_cents = np.abs(cents)
+        cent_med: float | None = round(float(np.median(abs_cents)), 2)
+        cent_p90: float | None = round(float(np.percentile(abs_cents, 90)), 2)
+        cent_mean: float | None = round(float(np.mean(abs_cents)), 2)
+        ref_octave_jumps = int(np.sum(abs_cents >= 1050.0))
+    else:
+        cent_med = None
+        cent_p90 = None
+        cent_mean = None
+        ref_octave_jumps = 0
+
+    # Adjacent voiced frame jumps in est that are NOT mirrored by ref
+    adj_jumps = 0
+    if n_est_v >= 2:
+        est_idx = np.where(est_v)[0]
+        est_midi = 69.0 + 12.0 * np.log2(est[est_idx] / 440.0)
+        for k in range(len(est_idx) - 1):
+            i0, i1 = int(est_idx[k]), int(est_idx[k + 1])
+            if (i1 - i0) > 5:
+                continue
+            step_est = abs(float(est_midi[k + 1] - est_midi[k]))
+            if step_est >= 10.5:
+                # Exclude intentional leaps present in ref at the same indices
+                if ref_v[i0] and ref_v[i1]:
+                    step_ref = abs(12.0 * float(np.log2(ref[i1] / ref[i0])))
+                    if step_ref >= 9.5:
+                        continue
+                adj_jumps += 1
+
+    oct_count = max(adj_jumps, ref_octave_jumps)
+    oct_rate = round(float(oct_count) / float(max(1, n_both or n_est_v)), 4) if (n_both or n_est_v) else 0.0
+    miss_rate = round(float(np.sum(ref_v & (~est_v))) / float(n_ref_v), 4) if n_ref_v > 0 else None
+    fa_rate = round(float(np.sum((~ref_v) & est_v)) / float(n_ref_unv), 4) if n_ref_unv > 0 else None
+
+    return {
+        "total_frames": int(n),
+        "ref_voiced_frames": n_ref_v,
+        "est_voiced_frames": n_est_v,
+        "voiced_compared_frames": n_both,
+        "cent_error_median": cent_med,
+        "cent_error_p90": cent_p90,
+        "cent_error_mean": cent_mean,
+        "voiced_miss_rate": miss_rate,
+        "voiced_false_alarm_rate": fa_rate,
+        "octave_jump_count": int(oct_count),
+        "octave_jump_rate": oct_rate,
+        "hop_sec": float(hop_sec),
+    }
+
+
+def _contour_expressive_std_cents(f0_hz: np.ndarray, fmin_hz: float = 40.0) -> float:
+    """Measure local pitch expressiveness (vibrato/glide variation in cents) on voiced frames."""
+    arr = np.asarray(f0_hz, dtype=np.float64).ravel()
+    voiced = arr[np.isfinite(arr) & (arr > fmin_hz)]
+    if voiced.size < 8:
+        return 0.0
+    cents = 1200.0 * np.log2(voiced / float(np.median(voiced)))
+    return float(np.std(cents))
+
+
+def evaluate_candidate_improvement(
+    *,
+    issue_type: str = "",
+    ref_f0_hz: np.ndarray | list[float] | None = None,
+    a_f0_hz: np.ndarray | list[float] | None = None,
+    b_f0_hz: np.ndarray | list[float] | None = None,
+    src_hf_ratio: float | None = None,
+    a_hf_ratio: float | None = None,
+    b_hf_ratio: float | None = None,
+    src_va_ratio: float | None = None,
+    a_va_ratio: float | None = None,
+    b_va_ratio: float | None = None,
+    a_rms: float | None = None,
+    b_rms: float | None = None,
+    src_rms: float | None = None,
+) -> dict[str, Any]:
+    """Verify whether candidate B has genuine improvement evidence over direct A.
+
+    Rules (Q05):
+      - Never switch without genuine improvement evidence.
+      - Never treat melody flattening (stripping natural vibrato/glide) as an improvement.
+    """
+    melody_flattened = False
+    reasons: list[str] = []
+    evidence: dict[str, Any] = {"issue_type": issue_type}
+
+    if ref_f0_hz is not None and a_f0_hz is not None and b_f0_hz is not None:
+        ref_arr = np.asarray(ref_f0_hz, dtype=np.float64).ravel()
+        a_arr = np.asarray(a_f0_hz, dtype=np.float64).ravel()
+        b_arr = np.asarray(b_f0_hz, dtype=np.float64).ravel()
+
+        m_a = compute_pitch_metrics(a_arr, ref_arr)
+        m_b = compute_pitch_metrics(b_arr, ref_arr)
+        ref_std = _contour_expressive_std_cents(ref_arr)
+        a_std = _contour_expressive_std_cents(a_arr)
+        b_std = _contour_expressive_std_cents(b_arr)
+
+        evidence["pitch_a"] = m_a
+        evidence["pitch_b"] = m_b
+        evidence["ref_expressive_std_cents"] = round(ref_std, 2)
+        evidence["a_expressive_std_cents"] = round(a_std, 2)
+        evidence["b_expressive_std_cents"] = round(b_std, 2)
+
+        a_med = m_a["cent_error_median"]
+        b_med = m_b["cent_error_median"]
+        a_oct = int(m_a["octave_jump_count"])
+        b_oct = int(m_b["octave_jump_count"])
+
+        # Flattening guard: ref & A had natural pitch modulation (>=15c std) and B flattened it (<35% of ref)
+        # without fixing a major pitch failure (octave jump or >100c error in A).
+        major_a_pitch_fault = (a_oct >= 2) or (a_med is not None and a_med >= 100.0)
+        if ref_std >= 15.0 and a_std >= ref_std * 0.50 and b_std < ref_std * 0.35 and not major_a_pitch_fault:
+            melody_flattened = True
+            return {
+                "improved": False,
+                "should_switch": False,
+                "melody_flattened": True,
+                "reason": "候选将原旋律自然起伏拉直（未修复真实音高错误），不视为改善，保留直出 A。",
+                "evidence": evidence,
+            }
+
+        pitch_improved = False
+        if a_oct >= 2 and b_oct < a_oct:
+            pitch_improved = True
+            reasons.append(f"八度跳变减少 ({a_oct}→{b_oct})")
+        if a_med is not None and b_med is not None and (a_med - b_med) >= 30.0:
+            pitch_improved = True
+            reasons.append(f"有声帧音分偏差改善 ({a_med:.1f}c→{b_med:.1f}c)")
+        if issue_type in ("pitch_error", "octave_jump"):
+            return {
+                "improved": pitch_improved,
+                "should_switch": pitch_improved,
+                "melody_flattened": melody_flattened,
+                "reason": "；".join(reasons) if pitch_improved else "候选未显示真实音高改善证据，保留直出 A。",
+                "evidence": evidence,
+            }
+
+    if issue_type == "rvc_mumble":
+        artic_improved = False
+        if src_hf_ratio is not None and a_hf_ratio is not None and b_hf_ratio is not None:
+            hf_gain = float(b_hf_ratio) - float(a_hf_ratio)
+            evidence["hf_gain"] = round(hf_gain, 4)
+            if hf_gain >= max(0.03, float(src_hf_ratio) * 0.15):
+                artic_improved = True
+                reasons.append(f"高频辅音能量回升 ({a_hf_ratio:.2f}→{b_hf_ratio:.2f})")
+        if src_va_ratio is not None and a_va_ratio is not None and b_va_ratio is not None:
+            va_gain = float(b_va_ratio) - float(a_va_ratio)
+            evidence["va_gain"] = round(va_gain, 4)
+            if va_gain >= 0.10:
+                artic_improved = True
+                reasons.append(f"有效发声占比提升 ({a_va_ratio:.0%}→{b_va_ratio:.0%})")
+        if src_rms is not None and a_rms is not None and b_rms is not None and src_rms > 1e-4:
+            if a_rms < src_rms * 0.45 and b_rms >= a_rms * 1.35:
+                artic_improved = True
+                reasons.append("能量衰减明显改善")
+        return {
+            "improved": artic_improved,
+            "should_switch": artic_improved,
+            "melody_flattened": melody_flattened,
+            "reason": "；".join(reasons) if artic_improved else "换声重试未见清晰度或有效发声改善，保留直出 A。",
+            "evidence": evidence,
+        }
+
+    return {
+        "improved": bool(reasons),
+        "should_switch": bool(reasons),
+        "melody_flattened": melody_flattened,
+        "reason": "；".join(reasons) if reasons else "缺少明确改善证据，保留直出 A。",
+        "evidence": evidence,
+    }
+
