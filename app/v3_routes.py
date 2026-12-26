@@ -623,19 +623,24 @@ def _accepted_phrase(cov: dict, pid: str, current: dict) -> dict:
     return snap
 
 
-def _blocked_rvc_retry(message: str) -> HTTPException:
+# Both manual actions slice the original lead, not the accepted candidate's guide.
+_ORIGINAL_SOURCE_ACTIONS = {"rvc_retry": "仅重跑 RVC", "clean_local": "句缘温和降噪清理"}
+
+
+def _blocked_original_source_repair(message: str) -> HTTPException:
     return HTTPException(422, {"code": "accepted_pre_rvc_guide_unavailable", "message": message})
 
 
-def _require_original_retry_source(cov: dict, proj: dict, pid: str, accepted: dict) -> None:
-    """The existing RVC-only worker slices the original lead, never a take-local edited guide."""
+def _require_original_retry_source(cov: dict, proj: dict, pid: str, accepted: dict, *, action: str) -> None:
+    """Verify use of the original lead for manual actions, never a take-local edited guide."""
+    action_label = _ORIGINAL_SOURCE_ACTIONS[action]
     decision = ((cov.get("decisions") or {}).get("phrases") or {}).get(pid) or {}
     if decision.get("choice") != "B":
         return
 
     def unavailable() -> HTTPException:
-        return _blocked_rvc_retry(
-            "无法验证与已采用歌词对应的整句 RVC 前导唱，已阻止使用原始干声。"
+        return _blocked_original_source_repair(
+            f"{action_label}：无法验证与已采用歌词对应的整句 RVC 前导唱，已阻止使用原始干声。"
             "已采用的歌词和音频保持不变；如需新候选，请用当前歌词选择 F0 或 MIDI 重唱。"
         )
 
@@ -1092,7 +1097,7 @@ def register_v3_routes(
         # A whole-phrase retry may reuse the displayed draft confirmation (legacy
         # workflow); a bounded edit must always build on the actual accepted score.
         editing_source = (
-            baseline if req.action == "rvc_retry" or req.edit_start is not None or req.edit_end is not None
+            baseline if req.action in _ORIGINAL_SOURCE_ACTIONS or req.edit_start is not None or req.edit_end is not None
             else phrases_list[target_idx]
         )
         target_phrase = phrases_list[target_idx] = copy.deepcopy(editing_source)
@@ -1104,13 +1109,13 @@ def register_v3_routes(
 
         if req.expected_version is not None and req.expected_version != cov["version"]:
             raise HTTPException(409, "任务已更新，请刷新后重试。")
-        if req.action == "rvc_retry":
+        if req.action in _ORIGINAL_SOURCE_ACTIONS:
             if req.new_lyrics is not None or req.edit_start is not None or req.edit_end is not None:
-                raise _blocked_rvc_retry(
-                    "仅重跑 RVC 不会生成改词导唱，也不支持局部选区。请清除改词和选区后重试，"
-                    "或选择 F0 / MIDI 重唱；当前歌词和音频未修改。"
+                raise _blocked_original_source_repair(
+                    f"{_ORIGINAL_SOURCE_ACTIONS[req.action]}不会生成改词导唱，也不支持局部选区。"
+                    "请清除改词和选区后重试，或选择 F0 / MIDI 重唱；当前歌词和音频未修改。"
                 )
-            _require_original_retry_source(cov, proj, req.phrase_id, baseline)
+            _require_original_retry_source(cov, proj, req.phrase_id, baseline, action=req.action)
         is_bounded_edit = req.edit_start is not None or req.edit_end is not None
         bounded_plan: dict[str, Any] | None = None
         is_lyric_edit = req.new_lyrics is not None

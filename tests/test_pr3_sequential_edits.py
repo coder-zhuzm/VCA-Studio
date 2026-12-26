@@ -98,7 +98,7 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
             assert sr == SR and pcm.shape == orig_pcm.shape
             return pcm
 
-        def assert_retry_refused():
+        def assert_retry_refused(action):
             before = client.get(url).json()["cover"]
             pid_artifacts = before["artifacts"]["candidate_takes"][pid]
             accepted = before["decisions"]["phrases"][pid]["take_id"]
@@ -112,11 +112,12 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
             with monkeypatch.context() as blocked:
                 blocked.setattr(worker, "_dispatch_worker_stage", record_unexpected_dispatch)
                 response = client.post(url + "/resing_phrase", json=dict(
-                    expected_version=before["version"], phrase_id=pid, action="rvc_retry"))
-            assert not dispatched, f"RVC retry incorrectly dispatched: {dispatched}"
+                    expected_version=before["version"], phrase_id=pid, action=action))
+            assert not dispatched, f"{action} incorrectly dispatched: {dispatched}"
             assert response.status_code == 422, response.text
             assert response.json()["detail"]["code"] == "accepted_pre_rvc_guide_unavailable"
             assert "导唱" in response.json()["detail"]["message"]
+            assert ("降噪" if action == "clean_local" else "重跑 RVC") in response.json()["detail"]["message"]
             after = client.get(url).json()["cover"]
             assert after["version"] == before["version"]
             assert after["decisions"] == before["decisions"] and after["score"] == before["score"]
@@ -126,7 +127,8 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
 
         first = edit(1.0, 2.0, "东西")
         verify_words(post("decisions", phrase_id=pid, choice="B", take_id=first), "甲东西丁")
-        assert_retry_refused()
+        for action in ("rvc_retry", "clean_local"):
+            assert_retry_refused(action)
         exp1 = export_pcm()
         one, two, end = SR, 2 * SR, 5 * SR // 2
         assert np.count_nonzero(exp1[one:two] != orig_pcm[one:two]) > .95 * SR
@@ -142,6 +144,8 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
         assert np.count_nonzero(second_preview[SR:] != orig_pcm[two:end]) > .95 * (end-two)
 
         verify_words(post("decisions", phrase_id=pid, choice="B", take_id=second), "甲东西南")
+        for action in ("rvc_retry", "clean_local"):
+            assert_retry_refused(action)
         exp2 = export_pcm()
         np.testing.assert_array_equal(exp2[:two], exp1[:two])
         np.testing.assert_array_equal(exp2[end:], orig_pcm[end:])
@@ -177,7 +181,8 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
         whole = post("resing_phrase", phrase_id=pid, action="resing_midi", new_lyrics="南北东西")["take_id"]
         whole_decision = post("decisions", phrase_id=pid, choice="B", take_id=whole)
         verify_words(whole_decision, "南北东西")
-        assert_retry_refused()
+        for action in ("rvc_retry", "clean_local"):
+            assert_retry_refused(action)
         record = post("export", export_mode="vocal_pcm")["export"]
         assert [r["take_id"] for r in record["splice_trace"]] == [whole]
         # Previous exports are immutable files, not live views of the latest decisions.

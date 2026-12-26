@@ -715,7 +715,8 @@ export function V3Review() {
         setNotice(`已为该句生成新候选 B（${ACTION_BADGE[action] || action}），原直出 A 保持只读`)
       } catch (err) {
         if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
-        if (!(action === 'rvc_retry' && err instanceof V3ApiError && err.code === 'accepted_pre_rvc_guide_unavailable')) {
+        if (!(['rvc_retry', 'clean_local'].includes(action) &&
+              err instanceof V3ApiError && err.code === 'accepted_pre_rvc_guide_unavailable')) {
           setActiveSide('A')
         }
         handleApiError('单句重做失败', err)
