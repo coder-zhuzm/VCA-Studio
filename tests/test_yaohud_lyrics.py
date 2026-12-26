@@ -17,6 +17,9 @@ def api(tmp_path):
 
 @pytest.fixture
 def mock_provider(monkeypatch):
+    # Earlier worker offline tests leave a process-level override in this test process.
+    # Isolate local integration fixtures; a separate test exercises the overriding guard.
+    monkeypatch.delenv("VCA_OFFLINE_MODE", raising=False)
     def install(func):
         calls = []
 
@@ -240,3 +243,12 @@ def test_no_key_returned_even_if_upstream_repeats_it(mode, tmp_path, mock_provid
     client.put("/api/settings", json={"yaohud_api_key": KEY, "offline_mode": False})
     res = client.get("/api/lyrics/fetch", params={"source": "mg", "mid": "123456"})
     assert res.status_code == 502 and KEY not in res.text
+
+def test_process_offline_override_blocks_provider_even_if_setting_is_online(tmp_path, mock_provider, monkeypatch):
+    calls = mock_provider(lambda *args: pytest.fail("must not call provider"))
+    monkeypatch.setenv("VCA_OFFLINE_MODE", "1")
+    client = api(tmp_path)
+    client.put("/api/settings", json={"yaohud_api_key": KEY, "offline_mode": False})
+    assert client.get("/api/lyrics/search", params={"q": "fixture"}).status_code == 503
+    assert client.get("/api/lyrics/fetch", params={"source": "qq", "mid": "fixture"}).status_code == 503
+    assert calls == []
