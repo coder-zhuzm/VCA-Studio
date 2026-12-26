@@ -765,6 +765,9 @@ class SQLiteRepo:
         *,
         reject_if_cancelled: bool = False,
         expected_version: int | None = None,
+        expected_updated_at: str | None = None,
+        expected_status: str | None = None,
+        expected_project_score: dict[str, Any] | None = None,
         bump_version: bool = False,
         append_log: dict[str, Any] | None = None,
         project_score: dict[str, Any] | None = None,
@@ -804,6 +807,14 @@ class SQLiteRepo:
             if reject_if_cancelled and row["status"] == "cancelled":
                 return None
             cur_ver = int(row["version"])
+            if expected_updated_at is not None and row["updated_at"] != expected_updated_at:
+                raise ValueError("version_conflict: cover changed while operation was running")
+            if expected_status is not None and row["status"] != expected_status:
+                raise ValueError("version_conflict: cover status changed")
+            if expected_project_score is not None:
+                proj_row = conn.execute("SELECT score_json FROM projects WHERE id = ?", (row["project_id"],)).fetchone()
+                if proj_row is None or _jload(proj_row["score_json"], {}) != expected_project_score:
+                    raise ValueError("version_conflict: project score changed")
             if expected_version is not None and cur_ver != int(expected_version):
                 raise ValueError(f"version_conflict: expected={expected_version}, current={cur_ver}")
 

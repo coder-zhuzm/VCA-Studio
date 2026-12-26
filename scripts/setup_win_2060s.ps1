@@ -31,7 +31,7 @@ function Install-Pkgs {
 Write-Host "[VCA-Studio V2] Installing Control Plane + Worker Audio dependencies..."
 Install-Pkgs @(
   "fastapi", "uvicorn[standard]", "pydantic", "python-multipart", "httpx",
-  "mido", "pypinyin", "paramiko", "numpy", "scipy", "soundfile",
+  "mido", "pypinyin", "paramiko", "numpy", "scipy", "soundfile", "tinytag>=2,<3",
   "pyloudnorm", "pedalboard", "faiss-cpu", "pyrubberband",
   "huggingface_hub", "librosa", "safetensors", "transformers>=4.44,<5.0",
   "pywebview", "silero-vad",

@@ -36,7 +36,10 @@ from app.services.v3_cover_orchestrator import (
     compute_audio_peaks,
     detect_audio_input_mode,
     make_initial_stages,
+    resolve_local_dry_vocal,
 )
+from app.services.audio_metadata import read_lyric_search_tags
+from app.services.v3_lyrics_workspace import original_a_score, reconcile_lyric_score, render_lrc
 
 
 class V3CoverBroadcaster:
@@ -114,6 +117,11 @@ class V3ForceResingPhraseRequest(BaseModel):
     edit_start: float | None = None
     edit_end: float | None = None
     expected_version: int | None = None
+
+
+class V3AlignLyricsRequest(BaseModel):
+    lyrics_text: str = Field(default="", max_length=1048576)
+    expected_version: int = Field(ge=0)
 
 
 class V3LyricsPreflightRequest(BaseModel):
@@ -394,6 +402,7 @@ def _attach_cover_view_fields(repo: SQLiteRepo, cover: dict[str, Any], include_s
 
     if include_score:
         out["score"] = score_obj
+        out["direct_score"] = original_a_score(cover, score_obj)
     return out
 
 
@@ -795,6 +804,7 @@ def register_v3_routes(
             "role": role,
             "path": str(target),
             "filename": orig_name,
+            "metadata": read_lyric_search_tags(target) if role == "source" else {},
             "detection": detection,
             "peaks": peaks,
         }
@@ -873,7 +883,7 @@ def register_v3_routes(
             accompaniment_path=req.accompaniment_path,
             lyrics_text=req.lyrics_text,
             client_request_id=req.client_request_id,
-            stages=make_initial_stages(bool(req.auto_refine)),
+            stages=make_initial_stages(bool(req.auto_refine), align_lyrics=bool(req.lyrics_text.strip())),
         )
         if created:
             orchestrator.enqueue_cover(cover["id"])
@@ -1104,6 +1114,116 @@ def register_v3_routes(
         repo.set_setting("v3_bounded_edit_enabled", bool(enabled))
         return {"ok": True, "bounded_edit_enabled": bool(enabled)}
 
+    @router.post("/covers/{cover_id}/lyrics_align")
+    def api_v3_align_lyrics(cover_id: str, req: V3AlignLyricsRequest) -> dict[str, Any]:
+        """Fill missing lyric metadata from this cover's local dry vocal; no audio render."""
+        cov = repo.get_v3_cover(cover_id)
+        if cov is None:
+            raise HTTPException(404, "Cover task not found")
+        if cov["version"] != req.expected_version or cov["status"] not in (
+            "completed", "completed_direct_only", "needs_review"
+        ):
+            raise HTTPException(409, "任务状态或版本已变化；请完成当前处理后刷新")
+        proj = repo.get_project(cov["project_id"])
+        artifacts = copy.deepcopy(cov.get("artifacts") or {})
+        direct = Path(str(artifacts.get("direct_vocal_a") or ""))
+        lead = resolve_local_dry_vocal(cov, artifacts, proj)
+        if proj is None or not direct.is_file() or not lead:
+            raise HTTPException(422, "缺少本地直出 A 或主唱干声，无法安全对齐歌词")
+        if len(req.lyrics_text.encode("utf-8")) > 1048576:
+            raise HTTPException(422, "歌词超过 1 MiB")
+        if not (proj.get("score") or {}).get("phrases") and (
+            (cov.get("decisions") or {}).get("phrases") or any(
+                artifacts.get(k) for k in ("direct_phrase_scores", "candidate_manifest", "candidate_takes", "preview_takes")
+            )
+        ):
+            raise HTTPException(422, "历史候选缺少对应乐谱，不能安全替换时间轴")
+        # Unique worker directory, no shared score.json / candidate overwrite.
+        work_dir = Path(proj["project_dir"]) / "v3" / "lyric_alignment" / uuid.uuid4().hex
+        try:
+            duration = float(sf.info(lead).duration)
+            src_digest = file_sha256_digest(lead, prefix_len=0)
+            if not src_digest or duration <= 0:
+                raise ValueError("无效的本地干声")
+            result = orchestrator._dispatch_worker_stage(
+                job_type="transcribe_score",
+                payload={
+                    "vocal_path": lead,
+                    "lyrics_text": req.lyrics_text,
+                    "output_score_path": str(work_dir / "worker_score.json"),
+                    "models_cache_dir": str(dirs["models_cache"]),
+                    "offline_mode": is_offline_mode(repo.get_settings()),
+                    "_local_lyrics_only": True,
+                },
+                work_dir=work_dir,
+                progress_cb=lambda _s, _p, _m: None,
+                cover_id=cover_id,
+            )
+            if file_sha256_digest(lead, prefix_len=0) != src_digest:
+                raise ValueError("对齐期间干声发生变化，请刷新后重试")
+            score, filled, preserved = reconcile_lyric_score(
+                cov, proj.get("score") or {}, result.get("score") or {}, duration,
+            )
+            score["transpose_vocal_semitones"] = int((cov.get("preset") or {}).get("transpose_semitones", 0))
+            work_dir.mkdir(parents=True, exist_ok=True)
+            score_path = work_dir / "merged_score.json"
+            score_path.write_text(json.dumps(score, ensure_ascii=False, indent=2), encoding="utf-8")
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+            raise HTTPException(422, f"歌词对齐未完成（原音频未修改）：{exc}") from exc
+        artifacts["score_path"] = str(score_path)
+        artifacts["lyric_score_source_sha256"] = src_digest
+        diagnostics = copy.deepcopy(cov.get("diagnostics") or [])
+        words_by_id = {str(p["id"]): str(p.get("new_lyrics") or p.get("orig_lyrics") or "")
+                       for p in score.get("phrases") or []}
+        for d in diagnostics:
+            if str(d.get("phrase_id")) in words_by_id:
+                d["lyrics"] = words_by_id[str(d["phrase_id"])]
+        try:
+            updated = repo.update_v3_cover(
+                cover_id, expected_version=req.expected_version,
+                expected_updated_at=cov["updated_at"], expected_status=cov["status"],
+                expected_project_score=proj.get("score") or {}, bump_version=True,
+                reject_if_cancelled=True, project_score=score, artifacts=artifacts,
+                diagnostics=diagnostics, lyrics_text=req.lyrics_text or cov.get("lyrics_text") or "",
+                append_log={"level": "info", "message": f"本地歌词对齐：补齐 {filled} 句，保护 {preserved} 句"},
+            )
+        except ValueError as exc:
+            raise HTTPException(409, "任务已被修改；请刷新后重试") from exc
+        if updated is None:
+            raise HTTPException(409, "任务已取消")
+        orchestrator._emit(updated)
+        return {"ok": True, "cover": _attach_cover_view_fields(repo, updated, include_score=True),
+                "filled_phrases": filled, "preserved_phrases": preserved}
+
+    @router.get("/covers/{cover_id}/lyrics_lrc")
+    def api_v3_lyrics_lrc(cover_id: str) -> Response:
+        cov = repo.get_v3_cover(cover_id)
+        if cov is None:
+            raise HTTPException(404, "Cover task not found")
+        proj = repo.get_project(cov["project_id"]) or {}
+        phrases = []
+        current_score = proj.get("score") or {}
+        direct_by_id = {str(p["id"]): p for p in original_a_score(cov, current_score).get("phrases") or []}
+        for p in current_score.get("phrases") or []:
+            pid = str(p["id"])
+            decision = ((cov.get("decisions") or {}).get("phrases") or {}).get(pid) or {}
+            if decision.get("choice") == "B":
+                take = (((cov.get("artifacts") or {}).get("candidate_takes") or {}).get(pid) or {}).get(decision.get("take_id")) or {}
+                if not isinstance(take.get("score_snapshot"), dict) or not take["score_snapshot"]:
+                    # A legacy adopted audio pointer has no trusted lyrics snapshot.
+                    continue
+                phrases.append(_accepted_phrase(cov, pid, p))
+            elif pid in direct_by_id:
+                phrases.append(direct_by_id[pid])
+        try:
+            lrc = render_lrc(phrases)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(422, "当前歌词时间轴无效") from exc
+        if not lrc:
+            raise HTTPException(422, "没有已确认的歌词可导出")
+        return Response(lrc, media_type="text/plain; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="committed-lyrics.lrc"'})
+
     @router.post("/covers/{cover_id}/lyrics_preflight")
     def api_v3_lyrics_preflight(cover_id: str, req: V3LyricsPreflightRequest) -> dict[str, Any]:
         """Pre-check phrase capacity, adjustable time range, and character validity before lyric editing."""
@@ -1226,6 +1346,10 @@ def register_v3_routes(
 
             target_phrase["lyrics_source"] = "confirmed"
             target_phrase["lyrics_confirmed"] = True
+            target_phrase["lyric_alignment"] = {
+                "status": "needs_review", "source": "reflow", "level": "line",
+                "confidence": "low", "reason": "改词音符分配为合成计划，不是实测字级对齐",
+            }
 
         if req.action in RESING:
             l_check = evaluate_lyrics(
@@ -2192,7 +2316,7 @@ def register_v3_routes(
             source_audio_path=lead_dry_path,
             accompaniment_path=inst_path if (inst_path and Path(inst_path).is_file()) else "",
             lyrics_text=lyrics_text,
-            stages=make_initial_stages(bool(req.auto_refine)),
+            stages=make_initial_stages(bool(req.auto_refine), align_lyrics=has_reused_phrases or bool(lyrics_text.strip())),
         )
         cover = repo.update_v3_cover(
             cover["id"],

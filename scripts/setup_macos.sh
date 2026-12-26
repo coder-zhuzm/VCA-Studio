@@ -13,7 +13,7 @@ fi
 uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python \
   fastapi "uvicorn[standard]" pydantic python-multipart httpx \
-  mido pypinyin paramiko numpy scipy soundfile pyloudnorm pedalboard faiss-cpu \
+  mido pypinyin paramiko numpy scipy soundfile "tinytag>=2,<3" pyloudnorm pedalboard faiss-cpu \
   pytest pytest-asyncio
 
 echo "[VCA-Studio V2] Building React frontend..."

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import copy
 import contextvars
 import json
 import math
@@ -146,6 +147,8 @@ def _identity(c: dict) -> tuple[str, str, str]:
 
 
 def _seconds(value) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         val = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -199,9 +202,15 @@ def _rows(items: list, src: str) -> list[tuple[dict, int | None]]:
     return rows
 
 
-def _candidates(path: str, key: str, src: str, query: str, limit: int) -> list[dict]:
+def _candidates(path: str, key: str, src: str, query: str, limit: int, *,
+                match_context: dict | None = None) -> list[dict]:
     items = _list_data(path, key, query, limit)
     rows = _rows(items, src)
+    if match_context is not None:
+        # Consider ALL raw identifiable results, including ones omitted from
+        # the selectable list (unsafe ID, conflicting duplicate, or truncation).
+        match_context.update(path=path, rows=copy.deepcopy([row for row, _ in rows]),
+                             unusable_rows=len(rows) != len(items))
     counts = collections.Counter(_identity(row) for row, _ in rows)
     ords = collections.Counter(n for _, n in rows)
     result, seen = [], set()
@@ -237,7 +246,8 @@ def _rank(c: dict, title: str, artist: str, duration: float | None):
     return (not exact, not singer, delta if delta is not None else math.inf)
 
 
-def search_songs(query: str, api_key: str, *, source="qq", limit=10, artist="", duration=None):
+def search_songs(query: str, api_key: str, *, source="qq", limit=10, artist="", duration=None,
+                 _match_context: dict | None = None):
     q, key = (query or "").strip(), (api_key or "").strip()
     if not q or len(q) > 160 or len(artist) > 160:
         raise InvalidSelection("请输入有效歌名或歌手名（最多 160 字符）")
@@ -248,14 +258,14 @@ def search_songs(query: str, api_key: str, *, source="qq", limit=10, artist="", 
     if duration is not None and _seconds(duration) is None:
         raise InvalidSelection("时长须为有效秒数")
     limit = max(1, min(20, int(limit)))
-    t = _DEADLINE.set(time.monotonic() + 20)
+    t = _DEADLINE.set(_DEADLINE.get() or (time.monotonic() + 20))
     try:
         errors = []
         successful_empty = False
         for src in (_SEARCH if source == "auto" else (source,)):
             for path in _SEARCH[src]:
                 try:
-                    rows = _candidates(path, key, src, q, limit)
+                    rows = _candidates(path, key, src, q, limit, match_context=_match_context)
                 except LookupError as e:
                     if e.status in (401, 429, 504):
                         raise
@@ -372,3 +382,124 @@ def fetch_lrc(mid: str, api_key: str, *, source="qq") -> dict[str, Any]:
         raise _fail_status(502)
     return {"mid": mid, "source": source, "lrc_text": _canonical(lines),
             "lines": lines, "line_count": len(lines)}
+
+
+# Auto selection deliberately favors precision over coverage. Times are whole-
+# track seconds, not selected-region times. Other providers may advertise
+# metadata but do not currently document interval seconds in search responses.
+_AUTO_MAX_DELTA = 2.0
+_AMBIGUOUS_DELTA = 8.0
+_UNKNOWN_TAGS = {"", "unknown", "unknown artist", "unknown title", "n/a", "none",
+                 "未知", "未知歌手", "未知歌曲", "未知艺术家", "无", "佚名"}
+_VERSION_WORD = re.compile(
+    r"(live|acoustic|instrumental|karaoke|remix|remaster|demo|radio edit|edit|version|"
+    r"现场|演唱会|伴奏|纯音乐|翻唱|重制|混音|复刻|加速|减速|版)", re.I)
+_VERSION_SUFFIX = re.compile(r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]|\s[-–—]\s(.+))$")
+
+
+def _known_tag(s: str) -> bool:
+    normalized = _norm(s)
+    return normalized not in _UNKNOWN_TAGS and not re.fullmatch(
+        r"(?:track|audio|untitled|曲目|未知歌曲)\s*[-_]?\s*\d*", normalized)
+
+
+def _title_family(s: str) -> str:
+    """Only used to find possible competing versions, never to prove equality."""
+    normalized = _norm(s)
+    while match := _VERSION_SUFFIX.search(normalized):
+        suffix = next((group for group in match.groups() if group), "")
+        if not _VERSION_WORD.search(suffix):
+            break
+        normalized = normalized[:match.start()].strip()
+    return normalized
+
+
+def _duration_delta(row: dict, duration: float) -> float | None:
+    value = _seconds(row.get("duration"))
+    return abs(value - duration) if value else None
+
+
+def choose_unique_match(songs: list[dict], *, title: str, artist: str, duration: float | None,
+                        context: dict) -> tuple[dict | None, str]:
+    """Return one demonstrably strong candidate, or a short manual-review reason."""
+    if not (_known_tag(title) and _known_tag(artist) and duration and _seconds(duration)):
+        return None, "缺少可信歌名、完整歌手或整曲时长，请手动核对候选版本。"
+    if context.get("path") != _QQ:
+        return None, "该来源未提供已验证的整曲时长证据，请手动核对版本。"
+    if context.get("unusable_rows"):
+        return None, "搜索结果中存在无法识别的记录，请手动核对版本。"
+
+    def strong(row):
+        delta = _duration_delta(row, duration)
+        return (_norm(row["title"]) == _norm(title) and
+                _norm(row["singer"]) == _norm(artist) and
+                delta is not None and delta <= _AUTO_MAX_DELTA)
+
+    eligible = [row for row in songs if strong(row)]
+    if len(eligible) != 1:
+        return None, "没有唯一符合歌名、歌手和时长的版本，请手动选择。"
+
+    winner = eligible[0]
+    snapshot = (_identity(winner), winner["duration"], winner["mid"])
+    if not any((_identity(row), row["duration"], row["mid"]) == snapshot
+               for row in context.get("rows", [])):
+        return None, "缺少可复核的原始候选元数据，请手动确认。"
+    # Do not infer artist agreement from one member of a duet. However such
+    # partial/full matches are useful when checking that no competitors exist.
+    full_artist = _norm(artist)
+    artists = {_norm(part) for part in re.split(r"[/、&;；]", artist)}
+    for row in context.get("rows", []):
+        row_snapshot = (_identity(row), row["duration"], row["mid"])
+        if row_snapshot == snapshot:
+            continue
+        if row["mid"] == winner["mid"]:
+            return None, "同一歌曲标识的元数据不一致，请手动核对。"
+        if _title_family(row["title"]) != _title_family(title):
+            continue
+        possibly_same_artist = (not _known_tag(row["singer"]) or _norm(row["singer"]) == full_artist or
+                                bool(artists & {_norm(x) for x in re.split(r"[/、&;；]", row["singer"])}))
+        delta = _duration_delta(row, duration)
+        if possibly_same_artist and (delta is None or delta <= _AMBIGUOUS_DELTA):
+            return None, "存在时长接近或未知的其他版本，请手动选择。"
+
+    return winner, "歌名、完整歌手与整曲时长一致，已匹配到唯一候选。"
+
+
+def match_lyrics(title: str, api_key: str, *, source="auto", artist="", duration=None) -> dict[str, Any]:
+    """One explicit request for one song; no persistent or background adoption."""
+    title, artist = title.strip(), artist.strip()
+    if source not in {*_SEARCH, "auto"}:
+        raise InvalidSelection("不支持的搜索来源")
+    if not title or not _known_tag(title):
+        return {"status": "needs_review", "reason": "请补充真实歌曲名后再搜索。", "songs": []}
+    if len(title) > 160 or len(artist) > 160:
+        raise InvalidSelection("歌名和歌手名最多 160 字符")
+    if duration is not None and _seconds(duration) is None:
+        raise InvalidSelection("时长须为有效整曲秒数")
+
+    # All search/fetch fallbacks consume the same bounded operation window.
+    t = _DEADLINE.set(time.monotonic() + 25)
+    try:
+        context: dict[str, Any] = {}
+        songs = search_songs(title, api_key, source=source, limit=20, artist=artist,
+                             duration=duration, _match_context=context)
+        if not songs:
+            return {"status": "not_found", "reason": "未找到可匹配的歌曲。请修改歌名或粘贴本地 LRC。", "songs": []}
+        selected, reason = choose_unique_match(songs, title=title, artist=artist,
+                                               duration=_seconds(duration), context=context)
+        if not selected:
+            return {"status": "needs_review", "reason": reason, "songs": songs}
+        try:
+            lyrics = fetch_lrc(selected["mid"], api_key, source=selected["source"])
+        except LookupError as exc:
+            if exc.status not in (409, 422):
+                raise
+            return {"status": "needs_review", "reason": "候选歌词暂不可用或版本发生变化，请手动确认。", "songs": songs}
+        starts = [line["start"] for line in lyrics["lines"]]
+        if any(start > duration + 0.5 for start in starts):
+            return {"status": "needs_review", "reason": "歌词时间轴超出当前整曲时长，请核对歌曲版本。", "songs": songs}
+        if len(set(starts)) != len(starts):
+            return {"status": "needs_review", "reason": "同一时间点存在不同歌词文本，请手动核对。", "songs": songs}
+        return {"status": "matched", "reason": reason, "songs": songs, "selected": selected, "lyrics": lyrics}
+    finally:
+        _DEADLINE.reset(t)

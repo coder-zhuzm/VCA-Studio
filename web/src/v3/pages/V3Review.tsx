@@ -19,6 +19,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import WaveSurfer from 'wavesurfer.js'
 import { type V3AutoAttempt, type V3AutoAttemptHistory, type V3CoverRecord, type V3DiagnosticItem, V3ApiError, v3Api } from '../../api/v3'
+import { ReviewLyrics, LyricRangePicker } from '../components/ReviewLyrics'
+import { directLines, candidateLine, acceptedLine, type TakeText } from '../lib/reviewLyrics'
 import { F0PhraseCanvas } from '../components/F0PhraseCanvas'
 import { V3GhostButton, V3PrimaryButton, formatDuration } from '../components/ui'
 import { cn } from '../lib/cn'
@@ -128,7 +130,7 @@ function committedLyrics(cover: V3CoverRecord, phraseId: string): string {
 export function V3Review() {
   const { coverId } = useParams<{ coverId?: string }>()
   const navigate = useNavigate()
-  const { covers, upsertCover } = useV3Store()
+  const { covers, upsertCover, offlineStatus } = useV3Store()
 
   const resolvedId = coverId || covers.find((c) => c.status === 'needs_review')?.id || covers[0]?.id || ''
   const [cover, setCover] = useState<V3CoverRecord | null>(null)
@@ -144,6 +146,7 @@ export function V3Review() {
   const [monitorLoudnessMatch, setMonitorLoudnessMatch] = useState(true)
   const [playing, setPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
+  const [audibleBKey, setAudibleBKey] = useState<string | null>(null)
   const [bPlaybackErrorKey, setBPlaybackErrorKey] = useState<string | null>(null)
 
   // Manual resing controls (incl. Q11 bounded in-phrase selection)
@@ -167,6 +170,7 @@ export function V3Review() {
   const lyricInputRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef(true)
   const resingSeqRef = useRef(0)
+  const coverSeqRef = useRef(0)
 
   useEffect(() => {
     mountedRef.current = true
@@ -177,23 +181,32 @@ export function V3Review() {
 
   const fetchCover = useCallback(async (id: string) => {
     if (!id) return
+    const seq = ++coverSeqRef.current
     setLoading(true)
     try {
       const [covRes, pkRes] = await Promise.all([v3Api.getCover(id), v3Api.getPeaks(id, 'direct_a', 220)])
-      if (!mountedRef.current) return
+      if (!mountedRef.current || coverSeqRef.current !== seq) return
       setCover(covRes.cover)
       upsertCover(covRes.cover)
       setPeaks(pkRes.peaks || [])
       setDurationSec(pkRes.duration_sec || 0)
     } catch (err) {
-      if (mountedRef.current) setNotice(`加载精修任务失败：${String(err)}`)
+      if (mountedRef.current && coverSeqRef.current === seq) setNotice(`加载精修任务失败：${String(err)}`)
     } finally {
-      if (mountedRef.current) setLoading(false)
+      if (mountedRef.current && coverSeqRef.current === seq) setLoading(false)
     }
   }, [upsertCover])
 
   useEffect(() => {
+    setCover(null)
+    setCurrentTime(0)
+    setPlaying(false)
+    setManualOpen(false)
+    setBoundedStart('')
+    setBoundedEnd('')
+    setAudibleBKey(null)
     if (resolvedId) void fetchCover(resolvedId)
+    return () => { coverSeqRef.current++; resingSeqRef.current++ }
   }, [resolvedId, fetchCover])
 
   // Build unified list of phrases with Q09 review buckets, rejection reasons, and monitor-only gain hints
@@ -336,7 +349,6 @@ export function V3Review() {
   const activeCandTake = selectedPhrase
     ? (previewTakeId ? cover?.artifacts?.candidate_takes?.[selectedPhrase.phrase_id]?.[previewTakeId] : undefined) || candMeta
     : undefined
-  const draftWords = activeCandTake?.lyrics_snapshot?.new_lyrics || activeCandTake?.lyrics_snapshot?.orig_lyrics
   const candidateWindow = useMemo(
     () => (selectedPhrase ? resolveCandidatePlaybackWindow(selectedPhrase, activeCandTake) : null),
     [selectedPhrase, activeCandTake],
@@ -346,6 +358,19 @@ export function V3Review() {
     : ''
   const bHasPlaybackError = Boolean(bPlaybackErrorKey && bPlaybackErrorKey === currentBKey)
   const canAdoptB = Boolean(selectedPhrase?.candidate_ready && !bHasPlaybackError)
+
+  const songLines = useMemo(() => cover ? directLines(cover) : [], [cover])
+  const baseLine = useMemo(() => songLines.find(l=>l.id === selectedPhrase?.phrase_id), [songLines,selectedPhrase?.phrase_id])
+  const lyricTake = activeCandTake && (!previewTakeId || activeCandTake.take_id === previewTakeId)
+    ? activeCandTake as TakeText : undefined
+  const previewLine = useMemo(() => baseLine && selectedPhrase?.candidate_ready ? candidateLine(baseLine, lyricTake) : null,
+    [baseLine, lyricTake, selectedPhrase?.candidate_ready])
+  const adoptedLine = useMemo(() => cover && selectedPhrase ? acceptedLine(cover,selectedPhrase.phrase_id,baseLine) : undefined,
+    [cover,selectedPhrase?.phrase_id,baseLine])
+  const inWindow = !!candidateWindow && currentTime >= candidateWindow.start && currentTime < candidateWindow.end
+  // While playing, transport selection isn't evidence of audibility: B may still be buffering, stalled, or past its clip.
+  const showBAtPlayhead = activeSide === 'B' && canAdoptB && inWindow && (!playing || audibleBKey === currentBKey)
+  const chartLine = showBAtPlayhead ? previewLine : baseLine
 
   useEffect(() => {
     if (selectedPhrase && selectedPhrase.phrase_id !== selectedPhraseId) {
@@ -359,6 +384,7 @@ export function V3Review() {
   useEffect(() => {
     const a = audioARef.current
     const b = audioBRef.current
+    setAudibleBKey(null)
     if (b) {
       b.muted = true
       if (!b.paused) b.pause()
@@ -428,6 +454,7 @@ export function V3Review() {
     if (audioARef.current) audioARef.current.muted = false
     b.muted = true
     b.pause()
+    setAudibleBKey(null)
     setActiveSide('A')
     if (markUnplayable && currentBKey) {
       setBPlaybackErrorKey(currentBKey)
@@ -471,6 +498,7 @@ export function V3Review() {
         if (b.readyState < 1 || (Number.isFinite(b.duration) && localT >= b.duration)) {
           a.muted = false
           b.muted = true
+          setAudibleBKey(null)
           return
         }
         if (!b.seeking && Math.abs(b.currentTime - localT) > 0.08) b.currentTime = localT
@@ -478,6 +506,7 @@ export function V3Review() {
         const ready = !a.paused && !b.paused && !b.seeking && !b.ended && b.readyState >= 3
         a.muted = ready
         b.muted = !ready
+        setAudibleBKey(ready ? currentBKey : null)
         if (!a.paused && b.paused && !b.seeking && b.readyState >= 3) {
           void b.play().catch((err) => {
             if (err?.name !== 'AbortError') fallbackToA(b, `候选 B 播放启动失败：${String(err)}`, true)
@@ -485,13 +514,14 @@ export function V3Review() {
         }
       } else {
         a.muted = false
+        setAudibleBKey(null)
         if (b) {
           b.muted = true
           if (!b.paused) b.pause()
         }
       }
     },
-    [activeSide, candidateWindow, canAdoptB, fallbackToA],
+    [activeSide, candidateWindow, canAdoptB, fallbackToA, currentBKey],
   )
 
   // Live A/B seamless switching WITHOUT resetting playhead or triggering inference!
@@ -537,6 +567,18 @@ export function V3Review() {
     [durationSec, syncAudioBPosition],
   )
 
+  const seekSongLine = useCallback((sec: number) => {
+    // Clicking a transcript changes the listening position, never the draft being edited.
+    setLoopPhrase(false)
+    seekTo(sec)
+  }, [seekTo])
+
+  const wholeSong = () => {
+    setLoopPhrase(false)
+    const a = audioARef.current
+    if (a?.paused) void a.play().then(() => setPlaying(true)).catch(() => setNotice('无法开始试听，请检查音频设备或来源。'))
+  }
+
   const togglePlay = useCallback(() => {
     const a = audioARef.current
     const b = audioBRef.current
@@ -571,6 +613,9 @@ export function V3Review() {
 
     const ph = allPhrases.find((p) => p.phrase_id === phraseId)
     setSelectedPhraseId(phraseId)
+    setBoundedStart('')
+    setBoundedEnd('')
+    setManualOpen(false)
     setPreflightWarning(null)
     if (ph) {
       setManualLyrics(ph.lyrics)
@@ -781,7 +826,8 @@ export function V3Review() {
         (el.tagName === 'INPUT' ||
           el.tagName === 'TEXTAREA' ||
           el.tagName === 'SELECT' ||
-          el.isContentEditable)
+          el.isContentEditable || el.closest('[data-lyrics-controls]') ||
+          ((e.code === 'Space' || e.key === 'Enter') && !!el.closest('button,a,summary')))
       ) {
         return
       }
@@ -840,7 +886,8 @@ export function V3Review() {
           ref={audioARef}
           src={v3Api.audioUrl(cover.id, 'direct_a')}
           preload="metadata"
-          onEnded={() => setPlaying(false)}
+          onTimeUpdate={e => setCurrentTime(e.currentTarget.currentTime)}
+          onEnded={() => { setPlaying(false);setAudibleBKey(null) }}
           className="hidden"
         />
       )}
@@ -852,15 +899,18 @@ export function V3Review() {
           src={v3Api.audioUrl(cover.id, 'candidate', selectedPhrase.phrase_id, previewTakeId || undefined)}
           onError={(e) => fallbackToA(e.currentTarget, '候选 B 音频请求或解码失败，已切回 A 且禁止采用该版本。', true)}
           onStalled={() => {
+            setAudibleBKey(null)
             if (audioARef.current) audioARef.current.muted = false
             if (audioBRef.current) audioBRef.current.muted = true
             setNotice('候选 B 缓冲卡顿，已临时切回 A 保证连续播放。')
           }}
           onWaiting={() => {
+            setAudibleBKey(null)
             if (audioARef.current) audioARef.current.muted = false
             if (audioBRef.current) audioBRef.current.muted = true
           }}
           onEnded={() => {
+            setAudibleBKey(null)
             if (audioARef.current) audioARef.current.muted = false
             if (audioBRef.current) audioBRef.current.muted = true
           }}
@@ -1012,6 +1062,11 @@ export function V3Review() {
             </div>
           )}
         </div>
+        {cover && <ReviewLyrics key={cover.id} cover={cover} offline={offlineStatus?.offline_mode ?? true}
+          lines={songLines} duration={durationSec} time={currentTime} overlay={showBAtPlayhead ? previewLine : null} side={showBAtPlayhead?'B':'A'}
+          playing={playing} playable={!!cover.playable_a} loop={loopPhrase} onWholeSong={wholeSong}
+          onSeek={seekSongLine} onUpdated={updated=>{setCover(updated);upsertCover(updated);setNotice('已更新本地歌词对齐，换声音频未更改。')}}
+          onError={err=>handleApiError('歌词对齐失败',err)}/>}
       </section>
 
       {/* Bottom Two-Column A/B Review Workspace */}
@@ -1200,10 +1255,9 @@ export function V3Review() {
                 {/* Phrase Lyrics + Diagnostic Reason + Rejection Reason */}
                 <div className="mb-3 space-y-1.5 rounded-xl border border-[#1f2433] bg-[#10131a] p-3">
                   <div className="break-words text-sm font-medium text-white">
-                    {selectedPhrase.lyrics || '（尚未填写本句歌词）'}
-                    {activeSide === 'B' && draftWords && draftWords !== selectedPhrase.lyrics && (
-                      <span className="block text-xs text-[#adb3df]">候选 B：{draftWords}</span>
-                    )}
+                    <span data-testid="phrase-direct-lyrics">A 原词{baseLine?.phrase?.lyrics_confirmed === false && baseLine.text ? '（建议待核）' : ''}：{baseLine?.text || '未确认'}</span>
+                    {previewLine && <span className="block text-xs text-[#adb3df]" data-testid="phrase-candidate-lyrics">候选 B：{previewLine.text || '未确认'}</span>}
+                    <span className="block text-xs text-[#9ba5bb]" data-testid="phrase-adopted-lyrics">当前采用（{adoptedDecision?.choice || 'A'}）：{adoptedLine?.text || '未确认'}</span>
                   </div>
                   <div className="break-words text-xs text-[#8b94ab]">
                     诊断原因：{selectedPhrase.reason}
@@ -1212,6 +1266,11 @@ export function V3Review() {
                     <div className="break-words text-xs leading-5 text-[#fbbf24]">
                       拒收 / 跳过说明：{selectedPhrase.rejection_reason}
                     </div>
+                  )}
+                  {!selectedPhrase.lyrics && baseLine?.text && (
+                    <button type="button" className="text-xs font-medium text-[#b1bbff] underline" onClick={()=>{
+                      openLyricEditor();setManualLyrics(baseLine.text)
+                    }}>将建议词填入草稿</button>
                   )}
                   {!selectedPhrase.lyrics && !selectedPhrase.rejection_reason && (
                     <div className="text-xs leading-5 text-[#fbbf24]">
@@ -1240,8 +1299,8 @@ export function V3Review() {
                   f0Hz={cover?.score?.f0_reference?.hz || []}
                   f0HopSec={cover?.score?.f0_reference?.hop_sec || 0.01}
                   f0OffsetSec={cover?.score?.f0_reference?.start_offset_sec || 0}
-                  notes={selectedPhrase.notes || []}
-                  activeSide={activeSide}
+                  notes={chartLine?.editableWords.length ? chartLine.phrase?.notes || [] : []}
+                  activeSide={showBAtPlayhead ? 'B' : 'A'}
                   onSeek={seekTo}
                 />
 
@@ -1359,7 +1418,13 @@ export function V3Review() {
                         <option value="clean_local">句缘温和降噪清理</option>
                       </select>
                     </div>
+                    {needsLyrics && <LyricRangePicker key={selectedPhrase.phrase_id + '_' + (cover?.version || 0)} words={adoptedLine?.editableWords || []}
+                      start={boundedStart} end={boundedEnd} onPick={({start,end,text})=>{
+                        setBoundedStart(String(start)); setBoundedEnd(String(end)); setManualLyrics(text)
+                        setPreflightWarning(null); seekTo(start)
+                      }}/>}
                     <input
+                      aria-label="要重唱的歌词"
                       ref={lyricInputRef}
                       type="text"
                       disabled={!needsLyrics}
@@ -1376,7 +1441,7 @@ export function V3Review() {
                         <span>限定改词区间（可选，区间外 PCM 逐采样一致）：</span>
                         <input
                           type="number"
-                          step="0.05"
+                          step="any"
                           min={selectedPhrase.start}
                           max={selectedPhrase.end}
                           value={boundedStart}
@@ -1387,7 +1452,7 @@ export function V3Review() {
                         <span>–</span>
                         <input
                           type="number"
-                          step="0.05"
+                          step="any"
                           min={selectedPhrase.start}
                           max={selectedPhrase.end}
                           value={boundedEnd}
@@ -1401,6 +1466,7 @@ export function V3Review() {
                             onClick={() => {
                               setBoundedStart('')
                               setBoundedEnd('')
+                              setManualLyrics(cover ? committedLyrics(cover, selectedPhrase.phrase_id) : '')
                             }}
                             className="cursor-pointer text-[#9aa4bd] hover:text-white"
                           >

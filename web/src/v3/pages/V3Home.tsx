@@ -43,6 +43,14 @@ import {
 import { cn } from '../lib/cn'
 import { useV3Store } from '../store/useV3Store'
 
+interface LyricDraft {
+  text: string
+  title: string
+  artist: string
+}
+
+const emptyLyricDraft = (): LyricDraft => ({ text: '', title: '', artist: '' })
+
 interface StagedAudio {
   id: string
   path: string
@@ -53,6 +61,7 @@ interface StagedAudio {
   sampleRate: number
   previewUrl: string
   clientRequestId: string
+  lyrics: LyricDraft
 }
 
 export function V3Home() {
@@ -76,7 +85,8 @@ export function V3Home() {
   const [stagedFiles, setStagedFiles] = useState<StagedAudio[]>([])
   const [accompaniment, setAccompaniment] = useState<{ path: string; filename: string } | null>(null)
   const [lyricsOpen, setLyricsOpen] = useState(false)
-  const [lyricsText, setLyricsText] = useState('')
+  const [lyricsTrackId, setLyricsTrackId] = useState<string | null>(null)
+  const [unboundLyrics, setUnboundLyrics] = useState<LyricDraft>(emptyLyricDraft)
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const [uploadingPct, setUploadingPct] = useState<number | null>(null)
@@ -106,6 +116,15 @@ export function V3Home() {
 
   const selectedModel = models.find((m) => m.id === selectedModelId) ?? null
   const primaryStaged = stagedFiles[0] ?? null
+  const lyricTrack = stagedFiles.find(f => f.id === lyricsTrackId) ?? primaryStaged
+  const lyricDraft = lyricTrack?.lyrics ?? unboundLyrics
+  const filledLyricsCount = stagedFiles.filter(f => f.lyrics.text.trim()).length
+  const updateLyricDraft = (patch: Partial<LyricDraft>) => {
+    if (submitting || uploadingPct !== null) return
+    const id = lyricTrack?.id
+    if (id) setStagedFiles(prev => prev.map(f => f.id === id ? { ...f, lyrics: { ...f.lyrics, ...patch } } : f))
+    else setUnboundLyrics(prev => ({ ...prev, ...patch }))
+  }
 
   const refreshLibrary = async () => {
     try {
@@ -179,6 +198,7 @@ export function V3Home() {
   }
 
   const handleStageFiles = async (fileList: FileList | File[]) => {
+    if (submitting || uploadingPct !== null) return
     const files = Array.from(fileList).filter((f) => /\.(wav|flac|mp3|m4a|ogg|aac)$/i.test(f.name))
     if (files.length === 0) {
       setFeedback({ kind: 'error', text: '请选择支持的音频文件（WAV / FLAC / MP3 / M4A / OGG）' })
@@ -194,8 +214,9 @@ export function V3Home() {
           const overall = Math.round(((i + pct / 100) / files.length) * 100)
           setUploadingPct(overall)
         })
+        const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 12)}`
         added.push({
-          id: `${Date.now()}_${i}`,
+          id,
           path: res.path,
           filename: res.filename,
           detection: res.detection ?? null,
@@ -204,7 +225,24 @@ export function V3Home() {
           sampleRate: res.detection?.sample_rate ?? res.peaks?.sample_rate ?? 48000,
           previewUrl: URL.createObjectURL(f),
           clientRequestId: `v3_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          lyrics: {
+            text: '',
+            title: (res.metadata?.title?.trim() || lyricTitleSeed(res.filename)).slice(0, 160),
+            artist: (res.metadata?.artist?.trim() || '').slice(0, 120),
+          },
         })
+      }
+      // The explicit pre-import draft is bound once, to the first subsequently
+      // selected track only; newly appended tracks always start empty.
+      if (stagedFiles.length === 0) {
+        const first = added[0]
+        first.lyrics = {
+          text: unboundLyrics.text,
+          title: unboundLyrics.title.trim() ? unboundLyrics.title : first.lyrics.title,
+          artist: unboundLyrics.artist.trim() || first.lyrics.artist,
+        }
+        setLyricsTrackId(first.id)
+        setUnboundLyrics(emptyLyricDraft())
       }
       setStagedFiles((prev) => [...prev, ...added])
     } catch (err) {
@@ -215,7 +253,7 @@ export function V3Home() {
   }
 
   const handleStageAccompaniment = async (file: File | null) => {
-    if (!file) return
+    if (!file || submitting || uploadingPct !== null) return
     setUploadingPct(5)
     try {
       const res = await uploadV3AudioWithProgress(file, 'accompaniment', setUploadingPct)
@@ -251,7 +289,8 @@ export function V3Home() {
     })
     setStagedFiles([])
     setAccompaniment(null)
-    setLyricsText('')
+    setLyricsTrackId(null)
+    setUnboundLyrics(emptyLyricDraft())
   }
 
   const handleEnqueue = async () => {
@@ -263,8 +302,8 @@ export function V3Home() {
     }
     setSubmitting(true)
     setFeedback(null)
+    let queuedCount = 0
     try {
-      let queuedCount = 0
       for (let i = 0; i < stagedFiles.length; i++) {
         const item = stagedFiles[i]
         const res = await v3Api.createCover({
@@ -274,7 +313,7 @@ export function V3Home() {
           model_id: selectedModelId,
           preset,
           accompaniment_path: i === 0 && accompaniment ? accompaniment.path : '',
-          lyrics_text: i === 0 ? lyricsText : '',
+          lyrics_text: item.lyrics.text,
           client_request_id: item.clientRequestId,
           save_model_preset: true,
         })
@@ -289,7 +328,25 @@ export function V3Home() {
         text: queuedCount > 1 ? `已将 ${queuedCount} 首歌曲加入本地队列` : '已加入本地队列，可继续投歌或查看进度',
       })
     } catch (err) {
-      setFeedback({ kind: 'error', text: `入队失败：${String(err)}` })
+      if (queuedCount > 0) {
+        // A successful prefix is already a distinct set of persisted covers.
+        // Keep only unsubmitted/failed tracks in the editable staged list so
+        // retry cannot silently reuse an earlier idempotency token and lyric draft.
+        previewAudioRef.current?.pause()
+        setPreviewPlaying(false)
+        setPreviewTime(0)
+        const queued = new Set(stagedFiles.slice(0, queuedCount).map(f => f.id))
+        stagedFiles.slice(0, queuedCount).forEach(f => URL.revokeObjectURL(f.previewUrl))
+        setStagedFiles(prev => prev.filter(f => !queued.has(f.id)))
+        setLyricsTrackId(prev => prev && queued.has(prev) ? null : prev)
+        setAccompaniment(null)
+      }
+      setFeedback({
+        kind: 'error',
+        text: queuedCount > 0
+          ? `已成功入队 ${queuedCount} 首，未入队歌曲和歌词已保留。请重试剩余歌曲：${String(err)}`
+          : `入队失败：${String(err)}`,
+      })
     } finally {
       setSubmitting(false)
     }
@@ -365,13 +422,16 @@ export function V3Home() {
     }
     if (cov.status === 'completed' || cov.status === 'completed_direct_only') {
       return (
-        <a
-          href={v3Api.downloadUrl(cov.id)}
-          className="v3-ghost-btn inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium no-underline"
-        >
-          <Download className="h-3.5 w-3.5" />
-          导出 WAV
-        </a>
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <V3GhostButton onClick={() => navigate(`/review/${cov.id}`)}>试听/歌词</V3GhostButton>
+          <a
+            href={v3Api.downloadUrl(cov.id)}
+            className="inline-flex items-center gap-1 text-xs text-[#a5aeff] no-underline hover:text-white"
+          >
+            <Download className="h-3.5 w-3.5" />
+            导出 WAV
+          </a>
+        </div>
       )
     }
     return (
@@ -620,6 +680,7 @@ export function V3Home() {
                   <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
+                      disabled={submitting || uploadingPct !== null}
                       onClick={() => fileInputRef.current?.click()}
                       className="cursor-pointer text-xs text-[#8b94ab] hover:text-white"
                     >
@@ -627,9 +688,10 @@ export function V3Home() {
                     </button>
                     <button
                       type="button"
+                      disabled={submitting || uploadingPct !== null}
                       aria-label="清空已选音频"
                       onClick={() => {
-                        if (!lyricsText.trim() || window.confirm('清空已选音频，同时移除这首歌的歌词？')) clearStaged()
+                        if (!filledLyricsCount || window.confirm('清空全部已选音频，同时移除对应的歌词？')) clearStaged()
                       }}
                       className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[#7c859c] hover:bg-[#1f2433] hover:text-white"
                     >
@@ -704,7 +766,7 @@ export function V3Home() {
                   className="inline-flex cursor-pointer items-center gap-1.5 text-[#9aa4bd] transition-colors hover:text-white"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  <span>{lyricsText.trim() ? '已填歌词' : '添加歌词'}</span>
+                  <span>{stagedFiles.length > 1 ? `逐首歌词（${filledLyricsCount}/${stagedFiles.length}）` : lyricDraft.text.trim() ? '已填歌词' : '添加歌词'}</span>
                 </button>
               </div>
 
@@ -722,22 +784,47 @@ export function V3Home() {
                   transition={{ duration: 0.2 }}
                   className="overflow-hidden"
                 >
-                  <LyricsLookup
-                    key={primaryStaged?.id ?? 'no-track'}
-                    seed={lyricTitleSeed(primaryStaged?.filename)}
-                    duration={primaryStaged?.durationSec}
-                    offline={offlineStatus?.offline_mode ?? true}
-                    currentText={lyricsText}
-                    onApply={setLyricsText}
-                  />
-                  {stagedFiles.length > 1 && <p className="text-xs text-[#9aa4bd]">本次填写的歌词仅用于第一首。</p>}
-                  <textarea
-                    rows={3}
-                    value={lyricsText}
-                    onChange={(e) => setLyricsText(e.target.value)}
-                    placeholder="可选：粘贴纯文本歌词或 [mm:ss.xx] LRC 歌词（留空将自动处理）"
-                    className="w-full rounded-xl border border-[#252b3d] bg-[#0f1219] px-3.5 py-2.5 text-xs text-[#e2e8f0] placeholder-[#5e677e] outline-none focus:border-[#6370f8]"
-                  />
+                  <fieldset disabled={submitting || uploadingPct !== null} className="m-0 min-w-0 border-0 p-0">
+                    {stagedFiles.length > 1 && (
+                      <div className="lyrics-track-list" role="group" aria-label="逐首编辑歌词">
+                        {stagedFiles.map((track, i) => (
+                          <button key={track.id} type="button"
+                            aria-label={`编辑第 ${i + 1} 首歌词：${track.filename}`}
+                            aria-pressed={lyricTrack?.id === track.id}
+                            title={track.filename}
+                            onClick={() => setLyricsTrackId(track.id)}
+                          >
+                            <span className="lyrics-track-name">{i + 1}. {track.filename}</span>
+                            <span className="lyrics-track-status">{track.lyrics.text.trim() ? '已填写' : '待填写'}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {lyricTrack ? (
+                      <p className="text-xs text-[#9aa4bd]">当前歌词绑定第 {stagedFiles.findIndex(f => f.id === lyricTrack.id) + 1} 首，独立入队；切换歌曲时保留已填歌词。</p>
+                    ) : (
+                      <p className="text-xs text-[#9aa4bd]">可先准备歌词，随后绑定下一批导入的第一首歌。</p>
+                    )}
+                    <LyricsLookup
+                      key={lyricTrack?.id ?? 'no-track'}
+                      seed={lyricDraft.title}
+                      initialArtist={lyricDraft.artist}
+                      onQueryChange={(title, artist) => updateLyricDraft({ title, artist })}
+                      duration={lyricTrack?.durationSec}
+                      offline={offlineStatus?.offline_mode ?? true}
+                      enableAutoMatch={!!lyricTrack}
+                      currentText={lyricDraft.text}
+                      onApply={text => updateLyricDraft({ text })}
+                    />
+                    <textarea
+                      aria-label="当前歌曲歌词"
+                      rows={3}
+                      value={lyricDraft.text}
+                      onChange={(e) => updateLyricDraft({ text: e.target.value })}
+                      placeholder="可选：粘贴纯文本歌词或 [mm:ss.xx] LRC 歌词（留空将自动处理）"
+                      className="w-full rounded-xl border border-[#252b3d] bg-[#0f1219] px-3.5 py-2.5 text-xs text-[#e2e8f0] placeholder-[#5e677e] outline-none focus:border-[#6370f8]"
+                    />
+                  </fieldset>
                 </motion.div>
               )}
             </AnimatePresence>

@@ -64,6 +64,39 @@ export type V3AutoAttemptHistory =
   | Record<string, V3AutoAttempt[]>
   | Array<V3AutoAttempt & { phrase_id: string }>
 
+export interface V3LyricAlignment {
+  status: 'aligned' | 'partial' | 'needs_review' | 'missing'
+  source?: string
+  level?: 'line' | 'word' | 'none'
+  confidence?: 'high' | 'low' | 'none'
+  reason?: string
+  offset_sec?: number | null
+  anchor_count?: number
+  words?: Array<{ text: string; start: number; end: number }>
+}
+export interface V3ScorePhrase {
+  id: string
+  index?: number
+  start: number
+  end: number
+  orig_lyrics?: string
+  new_lyrics?: string
+  lyrics_source?: string
+  lyrics_language?: string
+  lyrics_confirmed?: boolean | null
+  pronunciation_verified?: boolean
+  lyrics_revision?: number
+  lyric_modified?: boolean
+  last_bounded_edit?: unknown
+  lyric_alignment?: V3LyricAlignment
+  notes?: Array<{ id?: string; start: number; end: number; midi: number; char: string; pinyin?: string; type?: string }>
+}
+export interface V3Score {
+  f0_reference?: { hop_sec: number; start_offset_sec?: number; hz: number[] }
+  phrases?: V3ScorePhrase[]
+  lyric_alignment?: V3LyricAlignment
+}
+
 export interface V3CoverRecord {
   id: string
   project_id: string
@@ -105,6 +138,7 @@ export interface V3CoverRecord {
         start: number
         end: number
         lyrics_snapshot?: { orig_lyrics?: string; new_lyrics?: string }
+        score_snapshot?: V3ScorePhrase
         audition?: { start: number; end: number }
         bounded_edit?: boolean
         effective_boundary?: {
@@ -127,6 +161,7 @@ export interface V3CoverRecord {
           start: number
           end: number
           lyrics_snapshot?: { orig_lyrics?: string; new_lyrics?: string }
+          score_snapshot?: V3ScorePhrase
           audition?: { start: number; end: number }
           bounded_edit?: boolean
           effective_boundary?: {
@@ -196,31 +231,8 @@ export interface V3CoverRecord {
       adopted_take_id: string | null
     }
   >
-  score?: {
-    f0_reference?: { hop_sec: number; start_offset_sec?: number; hz: number[] }
-    phrases?: Array<{
-      id: string
-      index?: number
-      start: number
-      end: number
-      orig_lyrics?: string
-      lyrics_source?: string
-      lyrics_language?: string
-      lyrics_confirmed?: boolean | null
-      pronunciation_verified?: boolean
-      lyrics_revision?: number
-      new_lyrics?: string
-      notes?: Array<{
-        id?: string
-        start: number
-        end: number
-        midi: number
-        char: string
-        pinyin?: string
-        type?: string
-      }>
-    }>
-  }
+  score?: V3Score
+  direct_score?: V3Score
   created_at: string
   updated_at: string
 }
@@ -239,6 +251,7 @@ export interface V3UploadResponse {
   role: string
   path: string
   filename: string
+  metadata?: { title?: string; artist?: string }
   detection?: V3DetectionResult | null
   peaks?: { peaks: number[]; duration_sec: number; sample_rate: number } | null
 }
@@ -540,6 +553,15 @@ export const v3Api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
+
+  alignLyrics: (coverId: string, body: { lyrics_text: string; expected_version: number }) =>
+    reqJson<{ ok: boolean; cover: V3CoverRecord; filled_phrases: number; preserved_phrases: number }>(
+      `/api/v3/covers/${coverId}/lyrics_align`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+  lyricsLrcUrl: (coverId: string) => `/api/v3/covers/${coverId}/lyrics_lrc`,
 
   preflightLyrics: (
     coverId: string,

@@ -73,20 +73,23 @@ function durationLabel(value?: number | null) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
 
-type Preview = { label: string; text: string; local?: boolean }
+type Preview = { label: string; text: string; local?: boolean; evidence?: string; suggested?: boolean }
 interface LookupProps {
   currentText: string
   onApply: (text: string) => void
   seed?: string
   duration?: number
+  initialArtist?: string
+  onQueryChange?: (title: string, artist: string) => void
+  enableAutoMatch?: boolean
   offline?: boolean
 }
-export function LyricsLookup({ currentText, onApply, seed = '', duration, offline }: LookupProps) {
+export function LyricsLookup({ currentText, onApply, seed = '', duration, initialArtist = '', onQueryChange, enableAutoMatch = false, offline }: LookupProps) {
   const { settings, failed, retry } = useSettings(offline)
   const online = !!settings?.has_yaohud_key && settings.offline_mode === false && !offline
   const isOffline = !!offline || !!settings?.offline_mode
   const [q, setQ] = useState(seed)
-  const [artist, setArtist] = useState('')
+  const [artist, setArtist] = useState(initialArtist)
   const [source, setSource] = useState<LyricSource | 'auto'>('auto')
   const [directSource, setDirectSource] = useState<'kg' | 'mg'>('kg')
   const [trackId, setTrackId] = useState('')
@@ -161,6 +164,36 @@ export function LyricsLookup({ currentText, onApply, seed = '', duration, offlin
       setInfo(res.songs.length ? '' : '没有匹配结果。可换个平台或去掉歌手再试。')
     })
   }
+  const match = () => {
+    if (!enableAutoMatch || !q.trim() || !online || busy) return
+    setSearchOpen(true)
+    setSongs([])
+    void run(async signal => {
+      const res = await v2Api.matchLyrics({
+        title: q.trim(),
+        artist: artist.trim() || undefined,
+        duration: duration && Number.isFinite(duration) && duration > 0 ? duration : undefined,
+        source,
+      }, signal)
+      if (signal.aborted) return
+      setSongs(res.songs)
+      if (res.status === 'matched' && res.selected && res.lyrics?.lrc_text?.trim()
+          && res.lyrics.source === res.selected.source && res.lyrics.mid === res.selected.mid) {
+        const candidate = res.selected
+        setPreview({
+          label: [allNames[candidate.source], candidate.title, candidate.singer, candidate.album, durationLabel(candidate.duration)].filter(Boolean).join(' · '),
+          text: res.lyrics.lrc_text,
+          evidence: candidate.match_reasons?.join(' · '),
+          suggested: true,
+        })
+        setInfo('找到高匹配建议。请核对以下歌曲版本和歌词，再决定是否填入。')
+      } else if (res.status === 'not_found') {
+        setInfo('没有找到匹配曲目。请调整歌名或歌手，或导入本地歌词。')
+      } else {
+        setInfo('需要核对：歌手、时长、曲目版本或唯一性尚不足以确认。请从候选中手动选择。')
+      }
+    })
+  }
   const getLrc = (song: { source: LyricFetchSource; mid: string; title: string; singer?: string }) => void run(async signal => {
     const res = await v2Api.fetchLyrics(song.mid, song.source, signal)
     if (signal.aborted) return
@@ -182,6 +215,8 @@ export function LyricsLookup({ currentText, onApply, seed = '', duration, offlin
   }
   return <section className="lyrics-lookup" aria-label="歌词来源">
     <div className="lyrics-actions">
+      {enableAutoMatch && <button type="button" className="lyrics-auto" disabled={!online || busy || !q.trim()}
+        onClick={match}>自动匹配歌词</button>}
       <button type="button" aria-expanded={searchOpen} aria-controls={panelId} onClick={() => {
         if (searchOpen) resetLookup()
         setSearchOpen(!searchOpen)
@@ -190,6 +225,11 @@ export function LyricsLookup({ currentText, onApply, seed = '', duration, offlin
       <input ref={fileInput} type="file" hidden accept=".lrc,.txt" aria-label="选择本地歌词文件"
         onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void importFile(f) }} />
     </div>
+    {enableAutoMatch && !searchOpen && (
+      <small>{isOffline ? '严格离线模式下仅可编辑或导入本地歌词。' :
+        !settings?.has_yaohud_key ? '可在在线搜词中配置会员密钥。' :
+        `匹配条件：${[q || '请输入歌名', artist, durationLabel(duration)].filter(Boolean).join(' · ')}。仅点击时联网。`}</small>
+    )}
     {searchOpen && <div id={panelId} className="lyrics-search">
       {isOffline && <p role="status">严格离线：在线搜词已停用，仍可粘贴或导入本地歌词。</p>}
       {failed && <button type="button" onClick={retry}>重试读取搜词设置</button>}
@@ -197,15 +237,15 @@ export function LyricsLookup({ currentText, onApply, seed = '', duration, offlin
       {!settings && !failed && <small>正在读取本机设置…</small>}
       {!isOffline && settings && !settings.has_yaohud_key && <small>先配置会员密钥，或使用本地歌词。</small>}
       <form className="lyrics-fields" onSubmit={e => { e.preventDefault(); search() }}>
-        <input aria-label="歌名" maxLength={160} placeholder="歌名" value={q} onChange={e => { resetLookup(); setQ(e.target.value) }} />
-        <input aria-label="歌手" maxLength={120} placeholder="歌手（可选）" value={artist} onChange={e => { resetLookup(); setArtist(e.target.value) }} />
+        <input aria-label="歌名" maxLength={160} placeholder="歌名" value={q} onChange={e => { resetLookup(); setQ(e.target.value); onQueryChange?.(e.target.value, artist) }} />
+        <input aria-label="歌手" maxLength={120} placeholder="歌手（可选）" value={artist} onChange={e => { resetLookup(); setArtist(e.target.value); onQueryChange?.(q, e.target.value) }} />
         <select aria-label="歌词平台" value={source} onChange={e => { resetLookup(); setSource(e.target.value as typeof source) }}>
           <option value="auto">自动</option>
           {Object.entries(sourceNames).map(([key, name]) => <option value={key} key={key}>{name}</option>)}
         </select>
         <button type="submit" disabled={!online || !q.trim() || busy}>搜索</button>
       </form>
-      <small>点击搜索才会发送歌名、歌手{durationLabel(duration) ? `和时长（${durationLabel(duration)}）` : ''}，不会上传音频。</small>
+      <small>点击搜索{enableAutoMatch && '或自动匹配'}才会发送歌名、歌手{durationLabel(duration) ? `和时长（${durationLabel(duration)}）` : ''}，不会上传音频。</small>
       <details className="lyrics-key">
         <summary>按已知曲目 ID 查词</summary>
         <form className="lyrics-fields" onSubmit={e => {
@@ -235,6 +275,7 @@ export function LyricsLookup({ currentText, onApply, seed = '', duration, offlin
     {info && <p role="status">{info}</p>}
     {preview && (preview.local || online) && <div className="lyrics-preview" aria-label="歌词预览">
       <strong>{preview.label}</strong>
+      {preview.suggested && <small>高匹配建议，待本人确认。{preview.evidence}</small>}
       <pre tabIndex={0}>{preview.text}</pre>
       <div className="lyrics-actions">
         <button type="button" onClick={() => {

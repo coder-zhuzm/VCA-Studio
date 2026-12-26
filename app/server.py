@@ -583,6 +583,38 @@ def create_app(
         except Exception:
             raise HTTPException(502, "歌词拉取失败；请稍后重试。") from None
 
+    @app.post("/api/lyrics/match")
+    async def api_match_lyrics(request: Request) -> dict[str, Any]:
+        from app.services.lyric_lookup import InvalidSelection, LookupError, match_lyrics
+
+        key = _lyrics_key(request)
+        try:
+            # Strict fixed-message validation; do not reflect arbitrary body
+            # fields (e.g. a user accidentally including a secret) in errors.
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "自动歌词匹配请求格式无效。") from None
+        if not isinstance(body, dict) or body.get("allow_online") is not True:
+            raise HTTPException(400, "请先明确允许本次在线歌词匹配。")
+        allowed = {"title", "artist", "duration", "source", "allow_online"}
+        if set(body) - allowed:
+            raise HTTPException(400, "自动歌词匹配请求包含不支持的字段。")
+        title, artist = body.get("title", ""), body.get("artist", "")
+        duration, source = body.get("duration"), body.get("source", "auto")
+        if (not isinstance(title, str) or not isinstance(artist, str) or not isinstance(source, str) or
+                (duration is not None and type(duration) not in (float, int))):
+            raise HTTPException(400, "自动歌词匹配参数格式无效。")
+        try:
+            result = await asyncio.to_thread(match_lyrics, title, key, source=source,
+                                             artist=artist, duration=duration)
+            return {"ok": True, **result}
+        except InvalidSelection as exc:
+            raise HTTPException(400, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except Exception:
+            raise HTTPException(502, "自动歌词匹配失败；请稍后重试。") from None
+
     # ------------------------------------------------------------------
     # Compute Nodes
     # ------------------------------------------------------------------

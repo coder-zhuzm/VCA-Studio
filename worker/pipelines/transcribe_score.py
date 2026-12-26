@@ -26,6 +26,7 @@ import soundfile as sf
 from pypinyin import Style, lazy_pinyin
 
 from worker.pipelines.rvc_core.f0_rmvpe import HOP_SEC, extract_f0_rmvpe
+from worker.pipelines.lyric_alignment import assessment, calibrate, resegment_observations, text_key
 from worker.protocol import write_json_atomic
 from worker.vram_guard import VRAMGuard, select_device
 
@@ -187,6 +188,8 @@ def _run_chinese_asr(
     models_cache_dir: str = "",
     progress_cb: ProgressCallback | None = None,
     offline_mode: bool = False,
+    observed_rows: list[dict] | None = None,
+    need_word_timestamps: bool = False,
 ) -> str:
     """Transcribe Chinese lyrics via faster-whisper large-v3-turbo preserving `[mm:ss.xx]` timestamps."""
     eff_offline = bool(offline_mode) or (
@@ -195,8 +198,8 @@ def _run_chinese_asr(
     try:
         cache_root = _resolve_models_cache(models_cache_dir) / "whisper"
         if eff_offline:
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            # WhisperModel receives local_files_only below. Do not make a
+            # local calibration request mutate subsequent jobs' network settings.
             if not cache_root.is_dir() or not any(cache_root.rglob("*")):
                 if progress_cb:
                     progress_cb(
@@ -229,13 +232,25 @@ def _run_chinese_asr(
                 local_files_only=eff_offline,
             )
             guard.track(model)
-            segments, _ = model.transcribe(str(vocal_path), language="zh", vad_filter=True)
+            segments, _ = model.transcribe(str(vocal_path), language="zh", vad_filter=True, word_timestamps=need_word_timestamps)
             lines: list[str] = []
             for seg in segments:
                 txt = (seg.text or "").strip()
                 if not txt:
                     continue
-                ts = _format_lrc_timestamp(float(getattr(seg, "start", 0.0)))
+                st, ed = float(seg.start), float(seg.end)
+                if not (math.isfinite(st) and math.isfinite(ed) and 0 <= st < ed):
+                    continue
+                if observed_rows is not None:
+                    observed_rows.append({
+                        "start": st, "end": ed, "text": txt,
+                        "words": [{"start": w.start, "end": w.end, "text": w.word,
+                                   "weak": getattr(w, "probability", 1.0) < 0.5}
+                                  for w in (getattr(seg, "words", None) or [])],
+                        "weak": float(getattr(seg, "no_speech_prob", 0.0)) > 0.60
+                                or float(getattr(seg, "avg_logprob", 0.0)) < -1.0,
+                    })
+                ts = _format_lrc_timestamp(st)
                 lines.append(f"{ts} {txt}")
             return "\n".join(lines)
     except Exception as exc:
@@ -380,45 +395,31 @@ def merge_confirmed_lyrics_into_phrases(
     if not confirmed_list:
         return new_phrases
 
-    by_id = {str(p.get("id") or ""): p for p in confirmed_list if p.get("id")}
-    merged: list[dict[str, Any]] = []
+    # Source IDs are sequential and can be re-used for entirely different
+    # phrases after a crop/resegment. Keep confirmed original intervals in
+    # place; do not paste their words into new intervals based on ID or order.
+    locked = [copy.deepcopy(p) for p in confirmed_list]
+    for row in locked:
+        row["lyrics_source"] = "confirmed"
+        row["lyrics_confirmed"] = True
+    def overlaps(a, b):
+        return min(float(a["end"]), float(b["end"])) > max(float(a["start"]), float(b["start"]))
+    kept = []
+    used = {str(p.get("id") or "") for p in locked}
     for phr in new_phrases:
-        pid = str(phr.get("id") or "")
-        match = by_id.get(pid)
-        if match is None:
-            p0, p1 = float(phr.get("start") or 0.0), float(phr.get("end") or 0.0)
-            p_dur = max(0.01, p1 - p0)
-            best_ov = 0.0
-            for cand in confirmed_list:
-                c0, c1 = float(cand.get("start") or 0.0), float(cand.get("end") or 0.0)
-                ov = min(p1, c1) - max(p0, c0)
-                if ov > best_ov and ov / p_dur >= 0.50:
-                    best_ov = ov
-                    match = cand
-        if match is not None:
-            keep = copy.deepcopy(phr)
-            keep["orig_lyrics"] = str(match.get("orig_lyrics") or match.get("new_lyrics") or keep.get("orig_lyrics") or "")
-            keep["new_lyrics"] = str(match.get("new_lyrics") or match.get("orig_lyrics") or "")
-            if match.get("notes"):
-                keep["notes"] = copy.deepcopy(match["notes"])
-                keep["start"] = float(match.get("start", keep["start"]))
-                keep["end"] = float(match.get("end", keep["end"]))
-            keep["lyrics_source"] = "confirmed"
-            keep["lyrics_confirmed"] = True
-            keep["lyrics_language"] = str(
-                match.get("lyrics_language")
-                or detect_lyrics_language(keep["new_lyrics"])
-            )
-            keep["pronunciation_verified"] = bool(
-                match.get("pronunciation_verified")
-                if "pronunciation_verified" in match
-                else (keep["lyrics_language"] == "zh")
-            )
-            keep["lyrics_revision"] = int(match.get("lyrics_revision") or 0)
-            merged.append(keep)
-        else:
-            merged.append(phr)
-    return _clamp_phrase_boundaries(merged)
+        if any(overlaps(phr, row) for row in locked):
+            continue
+        row = copy.deepcopy(phr)
+        if row.get("id") in used:
+            i = 1
+            while f"reassigned_{i:04d}" in used:
+                i += 1
+            row["id"] = f"reassigned_{i:04d}"
+            for j, note in enumerate(row.get("notes") or []):
+                note["id"] = f"{row['id']}_n{j+1:03d}"
+        used.add(row.get("id"))
+        kept.append(row)
+    return sorted(locked + kept, key=lambda p: float(p["start"]))
 
 
 def _clean_chinese_chars(text: str) -> list[str]:
@@ -437,7 +438,13 @@ _LRC_CREDIT_RE = re.compile(
 def parse_timestamped_lrc(lrc_text: str) -> list[dict[str, Any]]:
     """Parse `[mm:ss.xx]` LRC lines into `[{start, end, text}]`, skipping metadata/credits."""
     entries: list[tuple[float, str]] = []
-    for raw in (lrc_text or "").splitlines():
+    raw_lines = (lrc_text or "").splitlines()
+    off = 0.0
+    for raw in raw_lines:
+        m_off = re.fullmatch(r"\[offset:\s*([+-]?\d{1,8})\s*\]", raw.strip(), re.I)
+        if m_off:
+            off = int(m_off.group(1)) / 1000.0
+    for raw in raw_lines:
         line_s = raw.strip()
         if not line_s or _LRC_META_RE.match(line_s):
             continue
@@ -452,11 +459,12 @@ def parse_timestamped_lrc(lrc_text: str) -> list[dict[str, Any]]:
             secs = int(m.group(2))
             frac_raw = m.group(3) or "0"
             frac = int(frac_raw) / (1000.0 if len(frac_raw) == 3 else 100.0 if len(frac_raw) == 2 else 10.0)
-            entries.append((round(mins * 60.0 + secs + frac, 3), txt))
+            if secs < 60:
+                entries.append((max(0.0, round(mins * 60.0 + secs + frac - off, 3)), txt))
 
     if not entries:
         return []
-    entries.sort(key=lambda x: x[0])
+    entries = sorted(dict.fromkeys(entries), key=lambda x: x[0])
     if len(entries) > 1 and entries[0][0] <= 2.5 and " - " in entries[0][1]:
         entries = entries[1:]
 
@@ -494,6 +502,18 @@ def align_lrc_timestamps_to_notes(
             if (st - 0.12) <= 0.5 * (float(n["start"]) + float(n["end"])) <= (ed + 0.12)
         ]
 
+        measured = "matched" in line
+        if measured:
+            # Local ASR supplied a real dry-take interval. Do not expand a
+            # short last line beyond EOF to meet synthetic per-character minima.
+            if ed <= st:
+                continue
+            grp = [
+                {**n, "start": max(st, float(n["start"])), "end": min(ed, float(n["end"]))}
+                for n in grp if min(ed, float(n["end"])) - max(st, float(n["start"])) >= 0.005
+            ]
+        observed_note_count = len(grp)
+
         # Skip pure intro/outro credit lines that have no singing voice in F0 or notes
         if not grp and f0_hz is not None and len(f0_hz) > 0:
             i0 = max(0, int(st / hop_sec))
@@ -516,8 +536,8 @@ def align_lrc_timestamps_to_notes(
                     med_midi = int(round(69.0 + 12.0 * math.log2(med_hz / 440.0)))
             next_st = float(lrc_lines[p_idx + 1]["start"]) if (p_idx + 1 < len(lrc_lines)) else None
             upper_ed = min(ed, next_st) if next_st is not None else ed
-            avail = max(0.05, upper_ed - st)
-            step = (avail / max(1, len(chars))) if next_st is not None else max(0.14, avail / max(1, len(chars)))
+            avail = (upper_ed - st) if measured else max(0.05, upper_ed - st)
+            step = (avail / max(1, len(chars))) if measured or next_st is not None else max(0.14, avail / max(1, len(chars)))
             grp = [
                 {
                     "start": round(st + ci * step, 3),
@@ -545,6 +565,8 @@ def align_lrc_timestamps_to_notes(
                 g_end = max(g_start + 0.08 * len(chars), float(grp[-1]["end"]))
                 if next_st is not None:
                     g_end = min(g_end, max(g_start + 0.02, next_st))
+                if measured:
+                    g_end = min(ed, g_end)
                 step = (g_end - g_start) / len(chars)
                 rebuilt = []
                 for ci in range(len(chars)):
@@ -599,6 +621,9 @@ def align_lrc_timestamps_to_notes(
             "rendered_wav": "",
             "notes": formatted_notes,
         }
+        if "matched" in line:
+            phr_obj["_matched_local_row"] = p_idx
+            phr_obj["_estimated_note_grid"] = observed_note_count < len(chars)
         _apply_phrase_lyric_metadata(phr_obj, source="provided" if text else "missing")
         phrases.append(phr_obj)
     return _clamp_phrase_boundaries(phrases)
@@ -946,7 +971,7 @@ def _run_sofa_forced_alignment(
     Maps real SOFA HTK word spans onto discrete SOME/F0 notes via `align_word_spans_to_notes`.
     """
     chars = _clean_chinese_chars(lyrics_text)
-    if not chars or not notes:
+    if not chars or not notes or detect_lyrics_language("".join(chars)) != "zh":
         return None
     base = _resolve_models_cache(models_cache_dir)
     sofa_dir = base / "sofa"
@@ -992,14 +1017,28 @@ def _run_sofa_forced_alignment(
                             st_s = float(parts[0]) / 1e7
                             ed_s = float(parts[1]) / 1e7
                             word_spans.append((st_s, ed_s, parts[2]))
-                    if word_spans:
-                        return align_word_spans_to_notes(
-                            notes,
-                            word_spans,
-                            chars,
-                            f0_hz=f0_hz,
-                            hop_sec=hop_sec,
+                    # Only promote *observed* spans; splitting/truncating arbitrary
+                    # phonemes into a target number of words is not word evidence.
+                    expected = [str(x).casefold() for x in pinyins]
+                    observed = [re.sub(r"[1-5]$", "", label.casefold()) for _, _, label in word_spans]
+                    duration = sf.info(str(vocal_path)).duration
+                    if (len(expected) == len(chars) and observed == expected and
+                        all(0 <= st < ed <= duration + 0.001 for st, ed, _ in word_spans) and
+                        all(a[1] <= b[0] for a, b in zip(word_spans, word_spans[1:]))):
+                        result = align_word_spans_to_notes(
+                            notes, word_spans, chars, f0_hz=f0_hz, hop_sec=hop_sec,
                         )
+                        # Attach acoustic spans separately from note timing;
+                        # a melisma may involve multiple notes for one word.
+                        ws = iter(zip(chars, word_spans))
+                        for phr in result:
+                            words = []
+                            for n in phr["notes"]:
+                                if n["type"] == "lyric":
+                                    ch, (st, ed, _) = next(ws)
+                                    words.append({"text":ch,"start":round(st,4),"end":round(ed,4)})
+                            phr["_acoustic_words"] = words
+                        return result
         except Exception:
             pass
     return None
@@ -1047,58 +1086,155 @@ def run_transcribe_score_pipeline(
         note_backend = "rmvpe_vibrato_segmenter"
 
     supplied = bool(lyrics_text)
-    if not lyrics_text:
-        if progress_cb:
-            progress_cb("transcribe_asr", 65.0, "未提供原歌词，尝试中文 ASR 识别原词...", "info")
-        lyrics_text = _run_chinese_asr(
-            vocal_path,
-            device=device,
-            models_cache_dir=models_cache_dir,
-            progress_cb=progress_cb,
-            offline_mode=bool(payload.get("offline_mode", False)),
-        )
-
-    if progress_cb:
-        progress_cb("transcribe_align", 82.0, "执行字音对齐（优先 LRC 时间轴 / openvpi SOFA）与 Krumhansl 调式音阶识别...", "info")
-    lrc_lines = parse_timestamped_lrc(lyrics_text)
-    if lrc_lines:
-        phrases = align_lrc_timestamps_to_notes(notes, lrc_lines, f0_hz=f0_hz, hop_sec=HOP_SEC)
-        align_backend = "lrc_timestamp_align"
-    else:
-        sofa_phrases = _run_sofa_forced_alignment(
-            vocal_path,
-            lyrics_text,
-            notes,
-            models_cache_dir=models_cache_dir,
-            device=device,
-            f0_hz=f0_hz,
-            hop_sec=HOP_SEC,
-        )
-        if sofa_phrases is not None:
-            phrases = sofa_phrases
-            align_backend = "sofa"
-        else:
-            phrases = align_lyrics_to_notes(notes, lyrics_text)
-            align_backend = "deterministic_syllable_align"
+    # Calibration is local-only: never download a model merely because a user
+    # imported an LRC. In the no-text path preserve the job's offline policy.
+    observed: list[dict] = []
+    observed_text = _run_chinese_asr(
+        vocal_path, device=device, models_cache_dir=models_cache_dir,
+        progress_cb=progress_cb, offline_mode=supplied or bool(payload.get("offline_mode")), observed_rows=observed, need_word_timestamps=supplied,
+    )
+    if not observed:
+        observed = parse_timestamped_lrc(observed_text)
+    duration = len(audio) / sr
     requested_language = str(payload.get("lyrics_language") or "").strip().lower()
-    src_tag = "provided" if supplied else "asr"
-    for phrase in phrases:
-        _apply_phrase_lyric_metadata(
-            phrase,
-            source=src_tag if phrase.get("new_lyrics") else "missing",
-            requested_language=requested_language,
-        )
+    timed_rows = parse_timestamped_lrc(lyrics_text)
+    rows = timed_rows or [{"text": x.strip()} for x in lyrics_text.splitlines() if x.strip()]
+    observed = resegment_observations(rows, observed) if supplied else observed
+    spans, summary = calibrate(rows, observed, duration, timed=bool(timed_rows))
+    if not supplied:
+        spans = [dict(row, matched=False, row_index=None) for row in observed if row["start"] < duration]
+        summary = dict(schema=1, status="needs_review" if spans else "missing", source="local_asr",
+                       reason="asr_unconfirmed" if spans else "no_text", offset_sec=None, anchor_count=0)
+    if progress_cb:
+        progress_cb("transcribe_align", 82., "依据本机干声校准歌词；区分实测字界、行级锚点和待核对文本。", "info")
 
+    align_backend = "local_asr_lrc" if supplied else "local_asr"
+    if spans:
+        for seg in spans:
+            seg["end"] = min(duration, seg["end"])
+        phrases = align_lrc_timestamps_to_notes(notes, spans, f0_hz=f0_hz, hop_sec=HOP_SEC)
+    else:
+        # Without independent anchors never place online lyrics on a made-up
+        # time grid. Retain dry take's phrasing and suggest text separately.
+        # User-entered plain text can still populate the legacy approximate
+        # note layout, but it is clearly marked unsafe for auto-resinging.
+        plain = lyrics_text if supplied and not timed_rows and summary["reason"] != "input_out_of_bounds" else ""
+        provisional_sofa = _run_sofa_forced_alignment(
+            vocal_path, plain, notes, models_cache_dir=models_cache_dir, device=device,
+            f0_hz=f0_hz, hop_sec=HOP_SEC,
+        ) if plain and requested_language in ("", "zh") else None
+        if provisional_sofa:
+            phrases = provisional_sofa
+            for phr in phrases:
+                phr.pop("_acoustic_words", None)
+            align_backend = "sofa_unconfirmed"
+        else:
+            phrases = align_lyrics_to_notes(notes, plain)
+            align_backend = "deterministic_syllable_align"
+    verified_words = {}
+    matched = [seg for seg in spans if seg.get("matched")]
+    # SOFA is Mandarin-only. A transcript supplied to a forced aligner is not
+    # independently verified: require every local ASR row to have lexical support
+    # before pairing any phoneme timings to text. Process only the actual crop.
+    if (matched and len(matched) == len(spans) and requested_language in ("", "zh")
+            and detect_lyrics_language("".join(s["text"] for s in spans)) == "zh"):
+        sofa = _run_sofa_forced_alignment(
+            vocal_path, "\n".join(seg["text"] for seg in spans), notes,
+            models_cache_dir=models_cache_dir, device=device, f0_hz=f0_hz, hop_sec=HOP_SEC,
+        )
+        words = [w for p in (sofa or []) for w in p.get("_acoustic_words", [])]
+        expected = [list(text_key(seg["text"])) for seg in spans]
+        if [w["text"] for w in words] == [c for line in expected for c in line]:
+            pos = 0
+            for i, chars in enumerate(expected):
+                these = words[pos:pos+len(chars)]
+                pos += len(chars)
+                if (these and abs(these[0]["start"] - spans[i]["start"]) <= 0.85
+                        and (i + 1 == len(spans) or these[-1]["end"] <= spans[i+1]["start"] + 0.15)):
+                    verified_words[i] = these
+        if verified_words:
+            align_backend = "local_asr_sofa"
+
+    levels = []
+    for i, seg in enumerate(spans):
+        # Reject confidence in lexical-only anchors over silence or unsupported
+        # voice timing. F0 alone never establishes text identity.
+        j0, j1 = max(0, int(seg["start"] / HOP_SEC)), min(len(f0_hz), math.ceil(seg["end"] / HOP_SEC))
+        if j1 <= j0 or np.count_nonzero(f0_hz[j0:j1] > 45) < 3:
+            seg["matched"] = False
+    for phrase in phrases:
+        idx = phrase.pop("_matched_local_row", None)
+        estimated_grid = phrase.pop("_estimated_note_grid", False)
+        seg = spans[idx] if idx is not None else None
+        reliable = bool(seg and seg.get("matched"))
+        has_text = bool(phrase.get("new_lyrics"))
+        # A note segmentation can truncate/skip or assign characters; neither
+        # trusted words nor calibrated lines may survive an incomplete mapping.
+        if reliable and (text_key(phrase["new_lyrics"]) != text_key(seg["text"])
+                         or abs(phrase["start"] - seg["start"]) > 0.85):
+            reliable = False
+        evidence = assessment("aligned", "local_asr", "line", "lexical_time_anchor") if reliable else assessment(
+            "needs_review" if has_text else "missing",
+            "local_asr" if seg else "note_heuristic", "none", summary["reason"],
+        )
+        if reliable and idx in verified_words:
+            words_for_phrase = verified_words[idx]
+            # Constrain evidence to phrase, validate correspondence with the edit
+            # engine's real notes. Never silently substitute note starts as words.
+            if (words_for_phrase and all(0 <= w["start"] < w["end"] <= duration for w in words_for_phrase)
+                    and (idx + 1 == len(spans) or words_for_phrase[-1]["end"] <= spans[idx+1]["start"])):
+                syl = [(w["start"], w["end"], w["text"]) for w in words_for_phrase]
+                # Bind the edit engine's notes to the same acoustic boundaries
+                # the player highlights, including pitched portions of slurs.
+                strict = align_word_spans_to_notes(
+                    notes, syl, [w["text"] for w in words_for_phrase],
+                    phrase_gap_sec=float("inf"), f0_hz=f0_hz, hop_sec=HOP_SEC,
+                )
+                wn = -1
+                for j, n in enumerate(strict[0]["notes"]):
+                    if n["type"] == "lyric":
+                        wn += 1
+                    w = words_for_phrase[wn]
+                    next_in_word = j+1 < len(strict[0]["notes"]) and strict[0]["notes"][j+1]["type"] == "slur"
+                    n["start"] = w["start"] if n["type"] == "lyric" else max(w["start"], n["start"])
+                    n["end"] = min(w["end"], n["end"]) if next_in_word else w["end"]
+                    n["id"] = f"{phrase['id']}_n{j+1:03d}"
+                rebuilt = strict[0]["notes"]
+                if all(n["end"] > n["start"] for n in rebuilt) and all(
+                        n0["end"] <= n1["start"] for n0,n1 in zip(rebuilt, rebuilt[1:])):
+                    phrase.update(notes=rebuilt, start=rebuilt[0]["start"], end=rebuilt[-1]["end"])
+                    evidence = assessment("aligned", "local_asr_sofa", "word", "verified_syllable_spans")
+                    evidence["words"] = words_for_phrase
+        phrase["lyric_alignment"] = evidence
+        levels.append(evidence["status"])
+        # Trusting the *line* for subtitles does not imply that a fabricated
+        # rapid-syllable grid is usable by an automatic resinger.
+        if reliable and estimated_grid and evidence["level"] != "word":
+            source = "unverified"
+            evidence["reason"] = "line_verified_word_grid_estimated"
+        else:
+            source = "provided" if reliable else ("asr" if seg else "unverified") if has_text else "missing"
+        _apply_phrase_lyric_metadata(phrase, source=source, requested_language=requested_language)
+    if "aligned" not in levels:
+        summary["status"] = "needs_review" if supplied or observed else "missing"
+    elif any(x != "aligned" for x in levels):
+        summary["status"] = "partial"
+    if supplied:
+        # Store reference text once at cover level (lyrics_text already exists).
+        # Avoid duplicating large provider payloads and retain sufficient provenance.
+        summary["reference_format"] = "lrc" if timed_rows else "text"
     existing_phrases = payload.get("confirmed_phrases")
     if existing_phrases is None and isinstance(payload.get("existing_score"), dict):
         existing_phrases = payload["existing_score"].get("phrases")
     if existing_phrases:
         phrases = merge_confirmed_lyrics_into_phrases(phrases, existing_phrases)
-    phrases = _clamp_phrase_boundaries(phrases)
+    else:
+        phrases = _clamp_phrase_boundaries(phrases)
     detected_key = detect_key_krumhansl(notes)
 
     score = {
         "version": 1,
+        "lyric_alignment": summary,
         "bpm": bpm,
         "detected_key": detected_key,
         "transpose_vocal_semitones": 0,

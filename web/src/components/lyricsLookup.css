@@ -15,3 +15,10 @@
 .lyrics-results li div { min-width: 0; overflow-wrap: anywhere; }
 .lyrics-results li button { flex-shrink: 0; }
 .lyrics-preview pre { overflow: auto; max-height: 13rem; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; margin: 7px 0; background: #0c1018; color: #e3e6f0; }
+.lyrics-track-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 6px; max-height: 180px; overflow: auto; }
+.lyrics-track-list button { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; border-radius: 8px; background: #151923; border: 1px solid #323b4d; color: #c1c9da; font-size: 12px; cursor: pointer; text-align: left; }
+.lyrics-track-list button[aria-pressed=true] { border-color: #8691ff; background: #242c41; color: #fff; }
+.lyrics-track-list button:focus-visible { outline: 2px solid #a1adff; outline-offset: -2px; }
+.lyrics-track-list .lyrics-track-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lyrics-track-list .lyrics-track-status { color: #9aa4bd; white-space: nowrap; }
+.lyrics-lookup .lyrics-auto { background: #283353; border-color: #6575d9; }

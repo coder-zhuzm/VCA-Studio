@@ -269,6 +269,29 @@ export interface LyricSongCandidate {
   match_reasons?: string[]
 }
 
+export interface LyricsMatchRequest {
+  title: string
+  artist?: string
+  duration?: number
+  source?: LyricSource | 'auto'
+}
+
+export interface LyricFetchResult {
+  mid: string
+  source: string
+  lrc_text: string
+  line_count: number
+}
+
+export type LyricsMatchResult = {
+  ok: boolean
+  reason: string
+  songs: LyricSongCandidate[]
+} & (
+  | { status: 'matched'; selected: LyricSongCandidate; lyrics: LyricFetchResult }
+  | { status: 'needs_review' | 'not_found'; selected?: never; lyrics?: never }
+)
+
 export const v2Api = {
   health: () => request<{ ok: boolean; version: string; db_journal_mode: string; active_node: ComputeNode }>('/api/health'),
   getSettings: () => request<{ ok: boolean; settings: AppSettingsInfo }>('/api/settings'),
@@ -288,6 +311,15 @@ export const v2Api = {
     request<{ ok: boolean; mid: string; source: string; lrc_text: string; line_count: number }>(
       `/api/lyrics/fetch?${new URLSearchParams({ mid, source })}`, { signal },
     ),
+
+  // Call only from an explicit user-authorized action, never an effect.
+  matchLyrics: (payload: LyricsMatchRequest, signal?: AbortSignal) =>
+    request<LyricsMatchResult>('/api/lyrics/match', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, allow_online: true }),
+      signal,
+    }),
 
   // Compute Nodes
   listNodes: () => request<{ ok: boolean; nodes: ComputeNode[] }>('/api/nodes'),

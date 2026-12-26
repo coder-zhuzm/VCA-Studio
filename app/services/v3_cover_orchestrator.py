@@ -54,10 +54,10 @@ DEFAULT_V3_PRESET: dict[str, Any] = {
 }
 
 
-def make_initial_stages(auto_refine: bool = True) -> dict[str, dict[str, Any]]:
+def make_initial_stages(auto_refine: bool = True, *, align_lyrics: bool = False) -> dict[str, dict[str, Any]]:
     stages: dict[str, dict[str, Any]] = {}
     for st in V3_STAGES:
-        skipped = (not auto_refine) and st in ("phrase_check", "local_refine")
+        skipped = not auto_refine and (st == "local_refine" or (st == "phrase_check" and not align_lyrics))
         stages[st] = {
             "status": "skipped" if skipped else "pending",
             "label": STAGE_LABELS[st],
@@ -67,6 +67,18 @@ def make_initial_stages(auto_refine: bool = True) -> dict[str, dict[str, Any]]:
             "error": "",
         }
     return stages
+
+
+def _needs_lyric_score(cover: dict[str, Any]) -> bool:
+    return bool(str(cover.get("lyrics_text") or "").strip() or
+                (cover.get("artifacts") or {}).get("library_reused_score"))
+
+
+def _skip_without_refine(stage: str, cover: dict[str, Any]) -> bool:
+    return not cover["auto_refine"] and (
+        stage == "local_refine" or
+        (stage == "phrase_check" and not _needs_lyric_score(cover))
+    )
 
 
 def resolve_local_dry_vocal(
@@ -355,9 +367,9 @@ class V3CoverOrchestrator:
             s_info = stages.get(st) or {"status": "pending", "label": STAGE_LABELS[st]}
             if s_info.get("status") == "succeeded" and _stage_output_valid(s_info):
                 continue
-            if (not cov["auto_refine"]) and st in ("phrase_check", "local_refine"):
+            if _skip_without_refine(st, cov):
                 s_info["status"] = "skipped"
-            elif s_info.get("status") in ("failed", "running", "needs_track_selection"):
+            elif s_info.get("status") in ("failed", "running", "needs_track_selection", "skipped"):
                 s_info["status"] = "pending"
                 s_info["error"] = ""
             stages[st] = s_info
@@ -466,7 +478,7 @@ class V3CoverOrchestrator:
                 return
 
             s_info = stages.get(st) or {"status": "pending", "label": STAGE_LABELS[st]}
-            if (not cov["auto_refine"]) and st in ("phrase_check", "local_refine"):
+            if _skip_without_refine(st, cov):
                 s_info["status"] = "skipped"
                 stages[st] = s_info
                 continue
@@ -633,7 +645,7 @@ class V3CoverOrchestrator:
             next_status = "running"
             if st == "base_convert" and artifacts.get("direct_vocal_a"):
                 # Direct vocal A is playable immediately while refine continues!
-                next_status = "ready_a" if cov["auto_refine"] else "running"
+                next_status = "ready_a" if cov["auto_refine"] or _needs_lyric_score(cov) else "running"
 
             # Sync stems/score back to linked V2 project for seamless V2 Workbench interoperability
             proj = self.repo.get_project(cov["project_id"])
@@ -720,7 +732,13 @@ class V3CoverOrchestrator:
         from app.dispatchers.base import create_dispatcher
         from app.services.offline_manifest import is_offline_mode
 
+        effective_payload = dict(payload)
+        local_only = bool(effective_payload.pop("_local_lyrics_only", False))
         node = self.repo.get_active_compute_node()
+        if local_only:
+            node = self.repo.get_compute_node("node_local")
+            if not node or node.get("node_type") != "local":
+                raise RuntimeError("本地歌词对齐需要可用的本机计算节点")
         settings = self.repo.get_settings()
         if is_offline_mode(settings) and node.get("node_type") != "local":
             local_node = self.repo.get_compute_node("node_local")
@@ -729,7 +747,6 @@ class V3CoverOrchestrator:
 
         dispatcher = create_dispatcher(node)
         work_dir.mkdir(parents=True, exist_ok=True)
-        effective_payload = dict(payload)
         if is_offline_mode(settings):
             effective_payload["offline_mode"] = True
         import uuid
@@ -924,19 +941,25 @@ class V3CoverOrchestrator:
             full_mix_path = str(cover.get("source_audio_path") or "") if eff_mode == "full_song" else ""
 
             reused_score = copy.deepcopy((proj or {}).get("score") or {})
-            if bool(artifacts.get("library_reused_score")) and isinstance(reused_score.get("phrases"), list) and reused_score["phrases"]:
+            manually_aligned = artifacts.get("lyric_score_source_sha256")
+            if manually_aligned:
+                from vca_trace import file_sha256_digest
+                if file_sha256_digest(lead_dry, prefix_len=0) != manually_aligned:
+                    raise ValueError("已对齐歌词的干声来源变化，保留旧结果并停止自动覆盖")
+            if (artifacts.get("library_reused_score") or manually_aligned) and isinstance(reused_score.get("phrases"), list) and reused_score["phrases"]:
                 score = reused_score
                 score["transpose_vocal_semitones"] = int(preset.get("transpose_semitones", 0))
                 import json as _json
 
                 score_path.write_text(_json.dumps(score, ensure_ascii=False, indent=2), encoding="utf-8")
-                progress_cb("phrase_check", 40.0, "已复用本地曲库人工校对歌词与 F0（跳过自动识词）")
+                progress_cb("phrase_check", 40.0, "已复用本地校对歌词与 F0（跳过自动识词）")
             else:
                 tr_res = self._dispatch_worker_stage(
                     job_type="transcribe_score",
                     payload={
                         "vocal_path": str(lead_dry),
                         "lyrics_text": cover.get("lyrics_text") or "",
+                        "_local_lyrics_only": bool(_needs_lyric_score(cover)),
                         "output_score_path": str(score_path),
                         "models_cache_dir": models_cache_dir,
                         "offline_mode": offline_mode,
@@ -947,6 +970,14 @@ class V3CoverOrchestrator:
                 )
                 score = tr_res.get("score") or {}
                 score["transpose_vocal_semitones"] = int(preset.get("transpose_semitones", 0))
+
+            if not cover["auto_refine"]:
+                return {
+                    "output_path": str(score_path),
+                    "artifacts": {"score_path": str(score_path), "reused_score_from_library": bool(artifacts.get("library_reused_score"))},
+                    "diagnostics": [],
+                    "project_score": score,
+                }
 
             diag_res = self._dispatch_worker_stage(
                 job_type="v3_diagnose",
