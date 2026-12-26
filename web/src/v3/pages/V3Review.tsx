@@ -58,6 +58,39 @@ const ACTION_BADGE: Record<string, string> = {
 
 const CONTEXT_PAD_SEC = 0.5
 
+type CandidateTimingLike = {
+  start?: number
+  end?: number
+  bounded_edit?: boolean
+  effective_boundary?: {
+    edit_start_sec?: number
+    edit_end_sec?: number
+  }
+}
+
+export function resolveCandidatePlaybackWindow(
+  phrase: { start: number; end: number },
+  candidate?: CandidateTimingLike,
+): { start: number; end: number; isBounded: boolean } {
+  const isBounded = Boolean(candidate?.bounded_edit)
+  const rawStart = isBounded
+    ? (candidate?.effective_boundary?.edit_start_sec ?? candidate?.start)
+    : candidate?.start
+  const rawEnd = isBounded
+    ? (candidate?.effective_boundary?.edit_end_sec ?? candidate?.end)
+    : candidate?.end
+  if (
+    typeof rawStart === 'number' &&
+    typeof rawEnd === 'number' &&
+    Number.isFinite(rawStart) &&
+    Number.isFinite(rawEnd) &&
+    rawEnd > rawStart
+  ) {
+    return { start: rawStart, end: rawEnd, isBounded }
+  }
+  return { start: phrase.start, end: phrase.end, isBounded: false }
+}
+
 export function V3Review() {
   const { coverId } = useParams<{ coverId?: string }>()
   const navigate = useNavigate()
@@ -271,6 +304,13 @@ export function V3Review() {
   const previewTakeId = selectedPhrase
     ? cover?.artifacts?.preview_takes?.[selectedPhrase.phrase_id] || candMeta?.take_id || ''
     : ''
+  const activeCandTake = selectedPhrase
+    ? (previewTakeId ? cover?.artifacts?.candidate_takes?.[selectedPhrase.phrase_id]?.[previewTakeId] : undefined) || candMeta
+    : undefined
+  const candidateWindow = useMemo(
+    () => (selectedPhrase ? resolveCandidatePlaybackWindow(selectedPhrase, activeCandTake) : null),
+    [selectedPhrase, activeCandTake],
+  )
   const currentBKey = selectedPhrase
     ? `${cover?.id || ''}_${selectedPhrase.phrase_id}_${previewTakeId || candMeta?.cache_key || ''}`
     : ''
@@ -388,12 +428,12 @@ export function V3Review() {
       if (!a) return
       const hasCand = Boolean(canAdoptB)
       const inPhrase =
-        selectedPhrase != null &&
-        timelineSec >= selectedPhrase.start &&
-        timelineSec < selectedPhrase.end
+        candidateWindow != null &&
+        timelineSec >= candidateWindow.start &&
+        timelineSec < candidateWindow.end
 
-      if (activeSide === 'B' && hasCand && b && inPhrase) {
-        const localT = Math.max(0, timelineSec - selectedPhrase.start)
+      if (activeSide === 'B' && hasCand && b && inPhrase && candidateWindow != null) {
+        const localT = Math.max(0, timelineSec - candidateWindow.start)
         if (b.error) {
           fallbackToA(b, `候选 B 媒体解码失败（code=${b.error.code}），已切回 A。`, true)
           return
@@ -421,7 +461,7 @@ export function V3Review() {
         }
       }
     },
-    [activeSide, selectedPhrase, canAdoptB, fallbackToA],
+    [activeSide, candidateWindow, canAdoptB, fallbackToA],
   )
 
   // Live A/B seamless switching WITHOUT resetting playhead or triggering inference!

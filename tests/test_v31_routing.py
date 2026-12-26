@@ -127,6 +127,7 @@ def test_q07_serial_fallback_when_primary_rejected_and_both_fail_deterministic(
             "direct_vocal_a_path": str(dir_p),
             "candidates_dir": str(tmp_path / "cands"),
             "rvc_index_path": "",  # missing index works cleanly
+            "require_rvc": False,
             "preset": {"index_rate": 0.0, "protect": 0.33, "rms_mix_rate": 0.8},
         }
     )
@@ -187,6 +188,7 @@ def test_q07_attempt_cap_persists_across_restart_and_user_decisions_never_overwr
             "reference_vocal_path": str(src_p),
             "direct_vocal_a_path": str(dir_p),
             "candidates_dir": str(tmp_path / "cands"),
+            "require_rvc": False,
             "prior_attempt_history": {
                 "phr_1": [
                     {"attempt_index": 1, "method": "resing_f0", "status": "rejected", "rejection_reason": "prior1"},
@@ -227,6 +229,7 @@ def test_q07_oom_and_cancellation_stop_subsequent_attempts_deterministically(
             "reference_vocal_path": str(src_p),
             "direct_vocal_a_path": str(dir_p),
             "candidates_dir": str(tmp_path / "cands_oom"),
+            "require_rvc": False,
         }
     )
     assert len(oom_calls) == 1  # did not launch fallback after OOM!
@@ -268,9 +271,133 @@ def test_q07_oom_and_cancellation_stop_subsequent_attempts_deterministically(
             "reference_vocal_path": str(src_p),
             "direct_vocal_a_path": str(dir_p),
             "candidates_dir": str(tmp_path / "cands_cancel"),
+            "require_rvc": False,
             "cancel_flag_path": str(cancel_file),
         }
     )
     assert cancel_calls == ["phr_1"]
     assert res_cancel["cancelled"] is True
     assert "phr_2" not in res_cancel["candidate_manifest"]
+
+
+def test_v311_p0_01_missing_rvc_ckpt_and_bypass_backend_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-01: auto_refine defaults to require_rvc=True, refuses missing/empty RVC ckpt and rejects bypass_no_rvc candidates."""
+    src_p = _write_wav(tmp_path / "src.wav", _tone(330.0, 2.0), SR)
+    dir_p = _write_wav(tmp_path / "dir_a.wav", _tone(260.0, 2.0), SR)
+    missing_ckpt = tmp_path / "missing_model.pth"
+
+    # 1. Missing checkpoint -> ZERO render calls, ZERO candidates, direct_only_reason set
+    monkeypatch.setattr(
+        "worker.pipelines.auto_refine.run_svs_render_pipeline",
+        lambda *_: pytest.fail("Must NOT render when RVC checkpoint is missing under default require_rvc=True"),
+    )
+    res_missing = run_v3_local_refine_pipeline(
+        {
+            "score": {"phrases": [_phrase("phr_1", 0.0, 1.2)]},
+            "diagnostics": [{"phrase_id": "phr_1", "start": 0.0, "end": 1.2, "flagged": True, "issue_type": "inter_phrase_noise", "suggested_action": "clean_local"}],
+            "reference_vocal_path": str(src_p),
+            "direct_vocal_a_path": str(dir_p),
+            "rvc_checkpoint_path": str(missing_ckpt),
+            "candidates_dir": str(tmp_path / "cands_missing"),
+        }
+    )
+    assert res_missing["candidate_manifest"] == {}
+    assert "phr_1" in res_missing["skipped_reasons"]
+    assert "RVC" in res_missing["direct_only_reason"]
+
+    # 2. Even if a render stub returns rvc_backend="bypass_no_rvc", auto_refine rejects it strictly!
+    dummy_ckpt = tmp_path / "dummy.pth"
+    dummy_ckpt.write_bytes(b"weights")
+
+    def fake_bypass(payload: dict) -> dict:
+        assert payload.get("require_rvc") is True
+        pid = payload["phrase_ids"][0]
+        out = Path(payload["cache_dir"]) / f"{pid}.wav"
+        _write_wav(out, _tone(330.0, 1.2), SR)
+        return {
+            "candidate_manifest": {
+                pid: {
+                    "phrase_id": pid,
+                    "action": payload["phrase_actions"][pid],
+                    "cache_key": "k_bypass",
+                    "wav_path": str(out),
+                    "backend": "orig_lead_dry_clean_local",
+                    "rvc_backend": "bypass_no_rvc",
+                    "start": 0.0,
+                    "end": 1.2,
+                }
+            }
+        }
+
+    monkeypatch.setattr("worker.pipelines.auto_refine.run_svs_render_pipeline", fake_bypass)
+    res_bypass = run_v3_local_refine_pipeline(
+        {
+            "score": {"phrases": [_phrase("phr_1", 0.0, 1.2)]},
+            "diagnostics": [{"phrase_id": "phr_1", "start": 0.0, "end": 1.2, "flagged": True, "issue_type": "inter_phrase_noise", "suggested_action": "clean_local"}],
+            "reference_vocal_path": str(src_p),
+            "direct_vocal_a_path": str(dir_p),
+            "rvc_checkpoint_path": str(dummy_ckpt),
+            "candidates_dir": str(tmp_path / "cands_bypass"),
+        }
+    )
+    assert res_bypass["candidate_manifest"] == {}
+    assert "phr_1" in res_bypass["skipped_reasons"]
+    assert res_bypass["attempt_history"]["phr_1"][0]["status"] == "rejected"
+
+
+def test_v311_p1_02_per_cover_attempt_cap_slices_batch_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-02: with 11/12 attempts used and 3 flagged phrases remaining, auto_refine executes exactly 1 and stops at 12."""
+    src_p = _write_wav(tmp_path / "src.wav", _tone(330.0, 5.0), SR)
+    dir_p = _write_wav(tmp_path / "dir_a.wav", _tone(260.0, 5.0), SR)
+    dummy_ckpt = tmp_path / "dummy.pth"
+    dummy_ckpt.write_bytes(b"weights")
+
+    rendered_batches: list[list[str]] = []
+
+    def fake_render(payload: dict) -> dict:
+        pids = list(payload["phrase_ids"])
+        rendered_batches.append(pids)
+        manifest = {}
+        for pid in pids:
+            out = Path(payload["cache_dir"]) / f"{pid}.wav"
+            _write_wav(out, _tone(350.0, 1.2), SR)
+            phr = next(p for p in payload["score"]["phrases"] if p["id"] == pid)
+            manifest[pid] = {
+                "phrase_id": pid,
+                "action": payload["phrase_actions"][pid],
+                "cache_key": f"k_{pid}",
+                "wav_path": str(out),
+                "backend": "stub",
+                "rvc_backend": "rvc_v2_stub",
+                "start": phr["start"],
+                "end": phr["end"],
+            }
+        return {"candidate_manifest": manifest}
+
+    monkeypatch.setattr("worker.pipelines.auto_refine.run_svs_render_pipeline", fake_render)
+    phrases = [_phrase("phr_1", 0.0, 1.2), _phrase("phr_2", 1.5, 2.7), _phrase("phr_3", 3.0, 4.2)]
+    diags = [
+        {"phrase_id": p["id"], "start": p["start"], "end": p["end"], "flagged": True, "issue_type": "inter_phrase_noise", "suggested_action": "clean_local"}
+        for p in phrases
+    ]
+    res = run_v3_local_refine_pipeline(
+        {
+            "score": {"phrases": phrases},
+            "diagnostics": diags,
+            "reference_vocal_path": str(src_p),
+            "direct_vocal_a_path": str(dir_p),
+            "rvc_checkpoint_path": str(dummy_ckpt),
+            "candidates_dir": str(tmp_path / "cands_cap"),
+            "prior_attempts_used": 11,
+            "max_auto_attempts_per_cover": 12,
+        }
+    )
+    assert rendered_batches == [["phr_1"]]
+    assert res["auto_attempts_used"] == 12
+    assert list(res["candidate_manifest"].keys()) == ["phr_1"]
+    assert "phr_2" in res["skipped_reasons"] and "上限" in res["skipped_reasons"]["phr_2"]
+    assert "phr_3" in res["skipped_reasons"] and "上限" in res["skipped_reasons"]["phr_3"]

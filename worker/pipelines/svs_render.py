@@ -269,6 +269,12 @@ def compute_phrase_cache_key(
             "rms_mix_rate": round(float(params.get("rms_mix_rate", 0.80)), 4),
         },
     }
+    if isinstance(phrase.get("_bounded_edit"), dict):
+        eb = phrase["_bounded_edit"]
+        canonical["bounded_edit"] = {
+            "edit_start_sec": round(float(eb.get("edit_start_sec") or 0.0), 4),
+            "edit_end_sec": round(float(eb.get("edit_end_sec") or 0.0), 4),
+        }
     blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:16]
 
@@ -952,6 +958,65 @@ def _has_valid_phrase_f0(score: dict[str, Any], start_sec: float, end_sec: float
     return bool(np.any(np.isfinite(arr) & (arr > 40.0)))
 
 
+def _slice_phrase_for_bounded_edit(
+    phrase: dict[str, Any],
+    bounded_edit: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Create a scoped phrase copy strictly clipped to `[edit_start_sec, edit_end_sec]` for bounded rendering."""
+    p_start = float(phrase.get("start") or 0.0)
+    p_end = float(phrase.get("end") or p_start)
+    try:
+        eb_start = float(bounded_edit["edit_start_sec"])
+        eb_end = float(bounded_edit["edit_end_sec"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"bounded_edit 缺少有效的 edit_start_sec / edit_end_sec: {bounded_edit}") from exc
+    if not (np.isfinite(eb_start) and np.isfinite(eb_end)) or eb_end <= eb_start + 1e-4:
+        raise ValueError(f"bounded_edit 区间无效: [{eb_start}, {eb_end}]")
+    if eb_start < p_start - 1e-3 or eb_end > p_end + 1e-3:
+        raise ValueError(
+            f"bounded_edit 区间 [{eb_start:.4f}s, {eb_end:.4f}s] 超出乐句范围 [{p_start:.4f}s, {p_end:.4f}s]"
+        )
+    eb_start = max(p_start, eb_start)
+    eb_end = min(p_end, eb_end)
+
+    sub = copy.deepcopy(phrase)
+    sub["start"] = eb_start
+    sub["end"] = eb_end
+
+    raw_notes = phrase.get("notes") or []
+    sel_notes: list[dict[str, Any]] = []
+    for n in raw_notes:
+        ns = float(n.get("start") if n.get("start") is not None else p_start)
+        ne = float(n.get("end") if n.get("end") is not None else ns)
+        mid = 0.5 * (ns + ne)
+        if eb_start - 1e-4 <= mid <= eb_end + 1e-4:
+            nc = copy.deepcopy(n)
+            nc["start"] = round(max(eb_start, ns), 4)
+            nc["end"] = round(min(eb_end, ne), 4)
+            if nc["end"] > nc["start"] + 1e-5:
+                sel_notes.append(nc)
+
+    sub["notes"] = sel_notes
+    lyric_chars = "".join(
+        str(n.get("char") or "").strip()
+        for n in sel_notes
+        if n.get("type") not in ("rest", "slur") and str(n.get("char") or "").strip() not in ("", "-")
+    )
+    if lyric_chars:
+        sub["new_lyrics"] = lyric_chars
+        sub["orig_lyrics"] = lyric_chars
+
+    norm_eb = {
+        **bounded_edit,
+        "edit_start_sec": round(eb_start, 4),
+        "edit_end_sec": round(eb_end, 4),
+        "phrase_start_sec": round(p_start, 4),
+        "phrase_end_sec": round(p_end, 4),
+    }
+    sub["_bounded_edit"] = norm_eb
+    return sub, norm_eb
+
+
 def run_svs_render_pipeline(
     payload: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
@@ -974,10 +1039,26 @@ def run_svs_render_pipeline(
     candidate_only = bool(payload.get("candidate_only", False))
     fallback_to_keep_direct = bool(payload.get("fallback_to_keep_direct_on_error", False))
 
+    # P0-02: Parse optional bounded_edit sub-phrase interval (strictly scoped to ONE target phrase)
+    raw_bounded_edit = payload.get("bounded_edit")
+    bounded_edit_cfg: dict[str, Any] | None = None
+    if isinstance(raw_bounded_edit, dict) and (
+        raw_bounded_edit.get("edit_start_sec") is not None or raw_bounded_edit.get("edit_end_sec") is not None
+    ):
+        if target_ids is None or len(target_ids) != 1:
+            raise ValueError("bounded_edit 仅支持单句渲染，请指定唯一的 phrase_ids。")
+        bounded_edit_cfg = dict(raw_bounded_edit)
+
     model_id = str(payload.get("model_id") or "default")
     model_version = str(payload.get("model_version") or "")
     rvc_ckpt = str(payload.get("rvc_checkpoint_path") or "").strip()
     rvc_index = str(payload.get("rvc_index_path") or "").strip()
+    require_rvc = bool(payload.get("require_rvc", False))
+    has_rvc = bool(rvc_ckpt and Path(rvc_ckpt).is_file() and Path(rvc_ckpt).stat().st_size > 0)
+    if require_rvc and not has_rvc:
+        raise FileNotFoundError(
+            f"已要求强制经过 RVC 音色转换，但 RVC 权重文件不存在或为空: {rvc_ckpt or '<未指定>'}"
+        )
     transpose_vocal = int(score.get("transpose_vocal_semitones") or 0)
     models_cache_dir = str(payload.get("models_cache_dir") or "")
     device = str(payload.get("device") or "auto")
@@ -1051,14 +1132,19 @@ def run_svs_render_pipeline(
     for idx, phrase in enumerate(phrases):
         pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
         selected = (target_ids is None) or (pid in target_ids)
+        render_phrase = phrase
+        phrase_bounded_eb: dict[str, Any] | None = None
+        if selected and bounded_edit_cfg is not None:
+            render_phrase, phrase_bounded_eb = _slice_phrase_for_bounded_edit(phrase, bounded_edit_cfg)
+
         action = resolve_phrase_action(
-            phrase,
+            render_phrase,
             payload_actions=payload_actions,
             force_resing=force_resing and selected,
             has_reference=(ref_audio is not None),
         )
-        p_start = float(phrase.get("start") or 0.0)
-        p_end = float(phrase.get("end") or (p_start + 1.0))
+        p_start = float(render_phrase.get("start") or 0.0)
+        p_end = float(render_phrase.get("end") or (p_start + 1.0))
 
         if selected and action == "resing_f0" and not _has_valid_phrase_f0(score, p_start, p_end):
             reason = f"乐句 {pid} 缺少有效 F0 音高曲线（区间 {p_start:.2f}s–{p_end:.2f}s），无法执行 resing_f0 (melody) 推理"
@@ -1068,24 +1154,28 @@ def run_svs_render_pipeline(
             else:
                 raise ValueError(reason)
 
-        phrase_override_params = phrase.get("rvc_params_override") if isinstance(phrase.get("rvc_params_override"), dict) else {}
+        phrase_override_params = (
+            render_phrase.get("rvc_params_override")
+            if isinstance(render_phrase.get("rvc_params_override"), dict)
+            else {}
+        )
         eff_params = {
             "index_rate": float(phrase_override_params.get("index_rate", rvc_params["index_rate"])),
             "protect": float(phrase_override_params.get("protect", rvc_params["protect"])),
             "rms_mix_rate": float(phrase_override_params.get("rms_mix_rate", rvc_params["rms_mix_rate"])),
         }
 
-        phrase_ref_override = str(phrase.get("reference_vocal_override") or "").strip()
+        phrase_ref_override = str(render_phrase.get("reference_vocal_override") or "").strip()
         has_phrase_override = bool(phrase_ref_override and Path(phrase_ref_override).is_file())
         eff_ref_digest = _file_content_digest(phrase_ref_override) if has_phrase_override else ref_digest
-        phrase_source_tag = str(phrase.get("source_tag") or ("lead_raw" if has_phrase_override else "lead_dry"))
+        phrase_source_tag = str(render_phrase.get("source_tag") or ("lead_raw" if has_phrase_override else "lead_dry"))
 
         use_orig_hybrid = ((ref_audio is not None) or has_phrase_override) and (action in _DIRECT_ACTIONS)
         source_mode = f"orig_{phrase_source_tag}" if use_orig_hybrid else action
         f0_slice = _extract_phrase_f0_slice(score, p_start, p_end) if action == "resing_f0" else None
 
         sha = compute_phrase_cache_key(
-            phrase,
+            render_phrase,
             model_id=model_id,
             model_version=model_version,
             transpose_vocal_semitones=transpose_vocal,
@@ -1100,12 +1190,12 @@ def run_svs_render_pipeline(
             f0_values=f0_slice,
         )
         cache_wav = cache_dir / f"{pid}_{sha}.wav"
-        is_dirty = bool(phrase.get("dirty", False))
+        is_dirty = bool(render_phrase.get("dirty", False))
 
         if not selected:
             if cache_wav.is_file():
                 cache_hits += 1
-                if not candidate_only:
+                if not candidate_only and bounded_edit_cfg is None:
                     phrase["rendered_wav"] = str(cache_wav)
                     phrase["dirty"] = False
                 clips_for_stitch.append((p_start, p_end, cache_wav))
@@ -1117,20 +1207,25 @@ def run_svs_render_pipeline(
 
         if cache_wav.is_file() and not is_dirty:
             cache_hits += 1
-            if not candidate_only:
+            if not candidate_only and phrase_bounded_eb is None:
                 phrase["rendered_wav"] = str(cache_wav)
                 phrase["dirty"] = False
-            candidate_manifest[pid] = {
+            cand_entry: dict[str, Any] = {
                 "phrase_id": pid,
                 "action": action,
                 "cache_key": sha,
                 "wav_path": str(cache_wav),
                 "backend": "cache_hit",
+                "rvc_backend": "rvc_v2_cached" if has_rvc else "bypass_no_rvc",
                 "source_tag": phrase_source_tag,
                 "start": p_start,
                 "end": p_end,
             }
-            tr = _ensure_phrase_trace(phrase, action)
+            if phrase_bounded_eb is not None:
+                cand_entry["bounded_edit"] = True
+                cand_entry["effective_boundary"] = phrase_bounded_eb
+            candidate_manifest[pid] = cand_entry
+            tr = _ensure_phrase_trace(render_phrase, action)
             tr["checkpoints"]["pre_rvc_guide"] = build_not_applicable_checkpoint(
                 "pre_rvc_guide", reason="cache_hit", backend="cache_hit"
             )
@@ -1146,7 +1241,7 @@ def run_svs_render_pipeline(
             clips_for_stitch.append((p_start, p_end, cache_wav))
             continue
 
-        to_render.append((idx, phrase, cache_wav, action, sha, eff_params))
+        to_render.append((idx, render_phrase, cache_wav, action, sha, eff_params))
 
     pending_items: list[tuple[int, dict[str, Any], Path, np.ndarray, str, str, str, dict[str, Any]]] = []
     phrase_octave_shifts: dict[int, int] = {}
@@ -1423,13 +1518,6 @@ def run_svs_render_pipeline(
                 tmp.unlink(missing_ok=True)
 
     # Stage 2: Batch-run RVC v2 (48k) across all pending phrases loading each model ONCE (Red Line #1)
-    require_rvc = bool(payload.get("require_rvc", False))
-    has_rvc = bool(rvc_ckpt and Path(rvc_ckpt).is_file() and Path(rvc_ckpt).stat().st_size > 0)
-    if require_rvc and not has_rvc:
-        raise FileNotFoundError(
-            f"已要求强制经过 RVC 音色转换，但 RVC 权重文件不存在或为空: {rvc_ckpt or '<未指定>'}"
-        )
-
     rvc_backends_used: set[str] = set()
     f0_backends_used: set[str] = set()
     feature_backends_used: set[str] = set()
@@ -1453,10 +1541,11 @@ def run_svs_render_pipeline(
                 _write_cache_wav_atomic(cache_wav, out_g)
                 b_elapsed_ms = round((time.perf_counter() - t_b0) * 1000.0, 3)
                 pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
-                if not candidate_only:
+                p_bounded_eb = phrase.get("_bounded_edit") if isinstance(phrase.get("_bounded_edit"), dict) else None
+                if not candidate_only and p_bounded_eb is None:
                     phrase["rendered_wav"] = str(cache_wav)
                     phrase["dirty"] = False
-                candidate_manifest[pid] = {
+                b_cand_entry: dict[str, Any] = {
                     "phrase_id": pid,
                     "action": action,
                     "cache_key": sha,
@@ -1467,6 +1556,10 @@ def run_svs_render_pipeline(
                     "start": float(phrase["start"]),
                     "end": float(phrase["end"]),
                 }
+                if p_bounded_eb is not None:
+                    b_cand_entry["bounded_edit"] = True
+                    b_cand_entry["effective_boundary"] = p_bounded_eb
+                candidate_manifest[pid] = b_cand_entry
                 tr = _ensure_phrase_trace(phrase, action)
                 tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
                     "candidate_b",
@@ -1608,7 +1701,8 @@ def run_svs_render_pipeline(
                         synth = (synth / peak * 0.98).astype(np.float32)
                     _write_cache_wav_atomic(cache_wav, synth)
                     rvc_elapsed_ms = round((time.perf_counter() - t_rvc0) * 1000.0, 3)
-                    if not candidate_only:
+                    p_bounded_eb = phrase.get("_bounded_edit") if isinstance(phrase.get("_bounded_edit"), dict) else None
+                    if not candidate_only and p_bounded_eb is None:
                         phrase["rendered_wav"] = str(cache_wav)
                         phrase["dirty"] = False
                     pitch_timeline = {
@@ -1619,7 +1713,7 @@ def run_svs_render_pipeline(
                         "end_sec": p_end_f,
                         **aligned_span,
                     }
-                    candidate_manifest[pid] = {
+                    r_cand_entry: dict[str, Any] = {
                         "phrase_id": pid,
                         "action": action,
                         "cache_key": sha,
@@ -1634,6 +1728,10 @@ def run_svs_render_pipeline(
                         "end": p_end_f,
                         "pitch_timeline": pitch_timeline,
                     }
+                    if p_bounded_eb is not None:
+                        r_cand_entry["bounded_edit"] = True
+                        r_cand_entry["effective_boundary"] = p_bounded_eb
+                    candidate_manifest[pid] = r_cand_entry
                     tr = _ensure_phrase_trace(phrase, action)
                     tr["pitch_timeline"] = pitch_timeline
                     tr["checkpoints"]["candidate_b"] = build_audio_checkpoint(
@@ -1659,7 +1757,7 @@ def run_svs_render_pipeline(
         rvc_backends_used.add("rvc_v2_cached" if has_rvc else "bypass_no_rvc")
 
     all_phrases_ready = len(phrases) > 0 and len(clips_for_stitch) == len(phrases)
-    is_partial_preview = candidate_only or ((target_ids is not None) and (not all_phrases_ready))
+    is_partial_preview = candidate_only or (bounded_edit_cfg is not None) or ((target_ids is not None) and (not all_phrases_ready))
 
     stitched_str = ""
     if not is_partial_preview:

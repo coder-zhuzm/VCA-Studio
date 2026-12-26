@@ -992,6 +992,7 @@ class V3CoverOrchestrator:
                     "model_version": str((model or {}).get("updated_at") or ""),
                     "rvc_checkpoint_path": str((model or {}).get("checkpoint_path") or ""),
                     "rvc_index_path": str((model or {}).get("index_path") or ""),
+                    "require_rvc": True,
                     "preset": preset,
                     "models_cache_dir": models_cache_dir,
                     "offline_mode": offline_mode,

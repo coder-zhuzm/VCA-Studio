@@ -334,6 +334,7 @@ def test_q02_auto_refine_writes_unique_files_and_legacy_candidate_readonly_compa
             "reference_vocal_path": str(lead_dry),
             "direct_vocal_a_path": str(direct_a),
             "candidates_dir": str(cdir),
+            "require_rvc": False,
         }
     )
     r2 = run_v3_local_refine_pipeline(
@@ -343,6 +344,7 @@ def test_q02_auto_refine_writes_unique_files_and_legacy_candidate_readonly_compa
             "reference_vocal_path": str(lead_dry),
             "direct_vocal_a_path": str(direct_a),
             "candidates_dir": str(cdir),
+            "require_rvc": False,
         }
     )
     c1 = r1["candidate_manifest"][pid]

@@ -9,6 +9,11 @@ import numpy as np
 import soundfile as sf
 
 RESING = {"resing_f0", "resing_midi"}
+FORBIDDEN_RVC_BACKENDS: frozenset[str] = frozenset({
+    "bypass_no_rvc",
+    "test_fallback_bypass",
+    "pitch_shift_fallback",
+})
 
 # Frozen Q03 baseline thresholds (do not alter without holdout listening evidence)
 CHECK_FRAME_SEC: float = 0.05

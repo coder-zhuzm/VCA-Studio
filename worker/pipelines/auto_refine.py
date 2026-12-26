@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 import soundfile as sf
 
-from vca_candidate import RESING, evaluate_candidate, evaluate_lyrics, retry_params
+from vca_candidate import FORBIDDEN_RVC_BACKENDS, RESING, evaluate_candidate, evaluate_lyrics, retry_params
 from vca_trace import (
     build_audio_checkpoint,
     build_not_applicable_checkpoint,
@@ -174,10 +174,11 @@ def run_v3_local_refine_pipeline(
     device = str(payload.get("device") or "auto")
     model_id = str(payload.get("model_id") or "")
     model_version = str(payload.get("model_version") or "")
-    rvc_ckpt = str(payload.get("rvc_checkpoint_path") or "")
-    rvc_index = str(payload.get("rvc_index_path") or "")
+    rvc_ckpt = str(payload.get("rvc_checkpoint_path") or "").strip()
+    rvc_index = str(payload.get("rvc_index_path") or "").strip()
     if rvc_index and not Path(rvc_index).is_file():
         rvc_index = ""
+    require_rvc = bool(payload.get("require_rvc", True))
     diagnostics_trace = is_diagnostics_trace_enabled(payload.get("diagnostics_trace"))
     trace_dir = str(payload.get("trace_dir") or (candidates_dir / "_trace"))
 
@@ -214,6 +215,31 @@ def run_v3_local_refine_pipeline(
             "auto_attempts_used": auto_attempts_used,
             "cancelled": False,
             "direct_only_reason": "",
+        }
+
+    # P0-01: Never run local refine without a valid RVC checkpoint when require_rvc=True,
+    # otherwise original singer audio or raw guide vocals could leak into refined outputs.
+    has_valid_rvc_ckpt = bool(rvc_ckpt and Path(rvc_ckpt).is_file() and Path(rvc_ckpt).stat().st_size > 0)
+    if require_rvc and not has_valid_rvc_ckpt:
+        missing_msg = f"RVC 权重文件不存在或无效（{rvc_ckpt or '未指定'}），已跳过局部精修并保留直出 A（防止混入原唱音色）"
+        skip_map: dict[str, str] = {}
+        for d in flagged_diags:
+            pid = str(d.get("phrase_id") or "")
+            if pid and pid not in existing_decisions:
+                skip_map[pid] = missing_msg
+                d["candidate_ready"] = False
+                d["needs_review"] = True
+        if progress_cb:
+            progress_cb("local_refine", 100.0, missing_msg, "warning")
+        return {
+            "candidate_manifest": {},
+            "skipped_reasons": skip_map,
+            "diagnostics": diagnostics,
+            "phrase_traces": {},
+            "attempt_history": attempt_history,
+            "auto_attempts_used": auto_attempts_used,
+            "cancelled": False,
+            "direct_only_reason": missing_msg,
         }
 
     phrases_by_id = {str(p.get("id")): p for p in (score.get("phrases") or [])}
@@ -389,6 +415,7 @@ def run_v3_local_refine_pipeline(
                 "model_version": model_version,
                 "rvc_checkpoint_path": rvc_ckpt,
                 "rvc_index_path": rvc_index,
+                "require_rvc": require_rvc,
                 "index_rate": float(preset.get("index_rate", 0.70)),
                 "protect": float(preset.get("protect", 0.33)),
                 "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
@@ -441,6 +468,36 @@ def run_v3_local_refine_pipeline(
                     elapsed_ms=per_item_ms,
                     first_fault=str(chk.get("first_fault") or "pre_rvc_guide"),
                     reasons=list(chk.get("reasons") or ["render_skipped"]),
+                    rejection_reason=rej_msg,
+                    source_tag=src_tag,
+                )
+                continue
+
+            cand_rvc_backend = str(cand.get("rvc_backend") or "").strip().lower()
+            if require_rvc and cand_rvc_backend in FORBIDDEN_RVC_BACKENDS:
+                d["candidate_ready"] = False
+                d["needs_review"] = True
+                rej_msg = "候选未经过真实 RVC 音色转换（已阻止混入原唱/导唱音色），保留直出 A"
+                skipped_reasons[pid] = rej_msg
+                chk = {
+                    "ok": False,
+                    "status": "rejected",
+                    "code": "rvc_bypassed",
+                    "reasons": ["rvc_bypassed"],
+                    "message": rej_msg,
+                    "first_fault": "post_rvc",
+                }
+                if tr is not None:
+                    tr["candidate_check"] = chk
+                    tr.update(localize_first_fault(tr))
+                _record_attempt(
+                    pid,
+                    method=act_name,
+                    status="rejected",
+                    input_digest=in_dig,
+                    elapsed_ms=per_item_ms,
+                    first_fault="post_rvc",
+                    reasons=["rvc_bypassed"],
                     rejection_reason=rej_msg,
                     source_tag=src_tag,
                 )
@@ -577,13 +634,24 @@ def run_v3_local_refine_pipeline(
                     rem_pid = str(rem_d["phrase_id"])
                     skipped_reasons.setdefault(rem_pid, "任务已取消，未启动后续尝试")
                 break
-            # Filter items still within per-cover / per-phrase budget
-            eligible = [
+            # P1-02: Enforce per-phrase and per-cover attempt caps strictly (slice batch to remaining budget!)
+            remaining_cover_budget = max(0, max_per_cover - auto_attempts_used)
+            eligible_all = [
                 it
                 for it in items
                 if len(attempt_history.get(str(it["phrase_id"])) or []) < max_per_phrase
-                and auto_attempts_used < max_per_cover
             ]
+            eligible = eligible_all[:remaining_cover_budget]
+            over_budget = eligible_all[remaining_cover_budget:]
+            for rem_d in over_budget:
+                rem_pid = str(rem_d["phrase_id"])
+                prior_cnt = len(attempt_history.get(rem_pid) or [])
+                skipped_reasons.setdefault(
+                    rem_pid,
+                    f"已达到自动尝试上限（本句 {prior_cnt}/{max_per_phrase}，本任务 {auto_attempts_used}/{max_per_cover}），保留直出 A 待复核",
+                )
+                rem_d["candidate_ready"] = False
+                rem_d["needs_review"] = True
             if not eligible:
                 continue
 
@@ -610,6 +678,15 @@ def run_v3_local_refine_pipeline(
                             cancelled = True
                             break
                         pid = str(item["phrase_id"])
+                        prior_cnt = len(attempt_history.get(pid) or [])
+                        if prior_cnt >= max_per_phrase or auto_attempts_used >= max_per_cover:
+                            skipped_reasons.setdefault(
+                                pid,
+                                f"已达到自动尝试上限（本句 {prior_cnt}/{max_per_phrase}，本任务 {auto_attempts_used}/{max_per_cover}），保留直出 A 待复核",
+                            )
+                            item["candidate_ready"] = False
+                            item["needs_review"] = True
+                            continue
                         iso_dir = candidates_dir / f"iso_{uuid.uuid4().hex[:10]}"
                         iso_dir.mkdir(parents=True, exist_ok=True)
                         t_iso = time.perf_counter()

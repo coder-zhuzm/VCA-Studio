@@ -188,6 +188,7 @@ def test_m3_02_local_refine_only_flagged_and_exact_splice_preserves_outside_samp
             "direct_vocal_a_path": str(direct_a),
             "candidates_dir": str(tmp_path / "candidates"),
             "model_id": "mdl_m3",
+            "require_rvc": False,
             "preset": {"index_rate": 0.7, "protect": 0.33, "rms_mix_rate": 0.8},
         }
     )

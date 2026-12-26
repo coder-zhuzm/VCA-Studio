@@ -85,6 +85,7 @@ def test_q01_diagnostics_switch_default_off_and_no_extra_audio_copies(
             "direct_vocal_a_path": str(direct_a),
             "candidates_dir": str(cand_dir_off),
             "trace_dir": str(trace_dir_off),
+            "require_rvc": False,
             "diagnostics_trace": False,
         }
     )
@@ -103,6 +104,7 @@ def test_q01_diagnostics_switch_default_off_and_no_extra_audio_copies(
             "direct_vocal_a_path": str(direct_a),
             "candidates_dir": str(cand_dir_on),
             "trace_dir": str(trace_dir_on),
+            "require_rvc": False,
             "diagnostics_trace": True,
         }
     )

@@ -21,7 +21,7 @@ from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Reques
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from vca_candidate import RESING, evaluate_candidate, evaluate_lyrics, retry_params
+from vca_candidate import FORBIDDEN_RVC_BACKENDS, RESING, evaluate_candidate, evaluate_lyrics, retry_params
 from vca_trace import build_audio_checkpoint, file_sha256_digest, is_diagnostics_trace_enabled, localize_first_fault
 
 from app.db.repo import SQLiteRepo, utc_now
@@ -540,9 +540,15 @@ def _require_candidate(
     *,
     is_lyric_edit: bool = False,
 ) -> dict[str, Any]:
-    """Never promote a missing, silent or truncated take, including legacy candidates."""
+    """Never promote a missing, bypassed, silent or truncated take, including legacy candidates."""
     if not cand.get("wav_path"):
         msg = "改词未完成：本次未生成可用的候选 B，请保留直出 A。" if is_lyric_edit else "本次未生成可用的候选 B，请保留直出 A。"
+        raise HTTPException(422, msg)
+    rvc_backend = str(cand.get("rvc_backend") or "").strip().lower()
+    if rvc_backend in FORBIDDEN_RVC_BACKENDS:
+        msg = "候选未经过真实 RVC 音色转换（已阻止混入原唱/导唱音色），请保留直出 A 或检查模型权重后重试。"
+        if is_lyric_edit:
+            msg = f"改词未完成：{msg}"
         raise HTTPException(422, msg)
     timing = (
         cand

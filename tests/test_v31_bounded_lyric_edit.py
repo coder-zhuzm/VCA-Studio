@@ -297,3 +297,141 @@ def test_q11_bounded_edit_api_undo_and_independent_toggle(
             json={"phrase_id": "phr_1", "new_lyrics": "春风吹过"},
         )
         assert r_full.status_code == 200
+
+
+def test_v311_p0_02_real_svs_render_bounded_edit_and_p0_01_bypass_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-02 + P0-01: real API -> real run_svs_render_pipeline (model inference mocked) renders exact 1.0s for [1.0, 2.0] inside [0.5, 2.5],
+    keeps outside PCM bit-identical, and blocks bypass_no_rvc candidates on preview, adopt, and export.
+    """
+    from worker.pipelines.svs_render import TARGET_SR, run_svs_render_pipeline
+
+    sr = TARGET_SR
+    t = np.linspace(0.0, 3.0, sr * 3, endpoint=False, dtype=np.float32)
+    a_wav = tmp_path / "direct_a_48k.wav"
+    sf.write(str(a_wav), (0.20 * np.sin(2.0 * np.pi * 240.0 * t)), sr, subtype="PCM_24")
+    rvc_ckpt = tmp_path / "model.pth"
+    rvc_ckpt.write_bytes(b"fake_ckpt")
+
+    phr = {
+        "id": "phr_1",
+        "start": 0.5,
+        "end": 2.5,
+        "orig_lyrics": "春风吹过",
+        "lyrics_source": "confirmed",
+        "lyrics_confirmed": True,
+        "notes": [
+            {"id": "n1", "start": 0.5, "end": 1.0, "midi": 60, "char": "春", "type": "lyric"},
+            {"id": "n2", "start": 1.0, "end": 1.5, "midi": 62, "char": "风", "type": "lyric"},
+            {"id": "n3", "start": 1.5, "end": 2.0, "midi": 64, "char": "吹", "type": "lyric"},
+            {"id": "n4", "start": 2.0, "end": 2.5, "midi": 65, "char": "过", "type": "lyric"},
+        ],
+    }
+    seen_soulx_durs: list[float] = []
+
+    def fake_soulx(items: list[tuple[int, dict[str, Any]]], **kwargs: Any) -> dict[int, tuple[np.ndarray, int]]:
+        out_map: dict[int, tuple[np.ndarray, int]] = {}
+        for idx, p in items:
+            dur = float(p["end"]) - float(p["start"])
+            seen_soulx_durs.append(round(dur, 4))
+            tt = np.linspace(0.0, dur, int(round(dur * sr)), endpoint=False, dtype=np.float32)
+            out_map[idx] = ((0.22 * np.sin(2.0 * np.pi * 440.0 * tt)).astype(np.float32), 0)
+        return out_map
+
+    monkeypatch.setattr("worker.pipelines.svs_render._has_soulx_backend", lambda *a, **kw: True)
+    monkeypatch.setattr("worker.pipelines.soulx_bridge.run_soulx_batch_subprocess", fake_soulx)
+    monkeypatch.setattr(
+        "worker.pipelines.rvc_core.f0_rmvpe.extract_f0_rmvpe_batch",
+        lambda audios, *_a, **_kw: ([np.full(max(10, int(len(a) / sr * 100)), 440.0, dtype=np.float32) for a in audios], "fake_rmvpe"),
+    )
+    monkeypatch.setattr(
+        "worker.pipelines.rvc_core.features.extract_768_features_batch",
+        lambda audios, *_a, **_kw: ([np.zeros((max(5, int(len(a) / sr * 50)), 768), dtype=np.float32) for a in audios], "fake_hubert"),
+    )
+    monkeypatch.setattr("torch.load", lambda *_a, **_kw: {"weight": {}})
+    monkeypatch.setattr(
+        "worker.pipelines.rvc_core.infer._synthesize_with_rvc_v2_net",
+        lambda _ckpt, _feats, f0, **_kw: (
+            (0.24 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0.0, len(f0) / 100.0, int(round(len(f0) / 100.0 * sr)), endpoint=False))).astype(np.float32),
+            sr,
+            0.1,
+        ),
+    )
+
+    def runner(stage: str, _cov: dict, _cb: Any) -> dict[str, Any]:
+        if stage == "prepare":
+            return {"output_path": str(a_wav), "artifacts": {"lead_dry": str(a_wav)}}
+        if stage == "base_convert":
+            return {"output_path": str(a_wav), "artifacts": {"direct_vocal_a": str(a_wav), "active_export_path": str(a_wav)}}
+        if stage == "phrase_check":
+            return {"project_score": {"phrases": [phr]}, "diagnostics": [{"phrase_id": "phr_1", "start": 0.5, "end": 2.5, "lyrics": "春风吹过", "flagged": True}]}
+        return {}
+
+    app = create_app(data_dir=tmp_path / "data_real", v3_stage_runner=runner, v3_auto_recover=False)
+    orch = app.state.v3_orchestrator
+
+    def real_worker_dispatch(**kwargs: Any) -> dict[str, Any]:
+        payload = dict(kwargs["payload"])
+        payload["rvc_checkpoint_path"] = str(rvc_ckpt)
+        return run_svs_render_pipeline(payload)
+
+    monkeypatch.setattr(orch, "_dispatch_worker_stage", real_worker_dispatch)
+
+    with TestClient(app) as client:
+        cid = client.post("/api/v3/covers", json={"source_audio_path": str(a_wav), "auto_refine": True}).json()["cover"]["id"]
+        assert orch.wait_until_idle(timeout=5.0)
+        cov = client.get(f"/api/v3/covers/{cid}").json()["cover"]
+
+        r_res = client.post(
+            f"/api/v3/covers/{cid}/resing_phrase",
+            json={
+                "phrase_id": "phr_1",
+                "action": "resing_midi",
+                "new_lyrics": "微风",
+                "edit_start": 1.0,
+                "edit_end": 2.0,
+                "expected_version": cov["version"],
+            },
+        )
+        assert r_res.status_code == 200, r_res.text
+        assert seen_soulx_durs == [1.0]
+        cand = r_res.json()["candidate"]
+        assert cand["bounded_edit"] is True
+        assert cand["start"] == 1.0 and cand["end"] == 2.0
+        wav_info = sf.info(cand["wav_path"])
+        assert abs(wav_info.frames / wav_info.samplerate - 1.0) < 0.02
+
+        take_id = r_res.json()["take_id"]
+        cov2 = r_res.json()["cover"]
+        r_ad = client.post(
+            f"/api/v3/covers/{cid}/decisions",
+            json={"phrase_id": "phr_1", "choice": "B", "take_id": take_id, "expected_version": cov2["version"]},
+        )
+        assert r_ad.status_code == 200
+        r_exp = client.post(f"/api/v3/covers/{cid}/export", json={"export_mode": "vocal_pcm"})
+        assert r_exp.status_code == 200
+        exp_path = Path(r_exp.json()["export"]["path"])
+        verify = verify_outside_pcm_equal(a_wav, exp_path, [(sr * 1, sr * 2)])
+        assert verify["ok"] is True
+        assert verify["outside_samples_exact_equal"] is True
+
+        # P0-01 API guard: inject a bypassed candidate take directly into DB -> preview, adopt & export MUST reject with 422!
+        cur_cov = app.state.repo.get_v3_cover(cid)
+        assert cur_cov is not None
+        arts = dict(cur_cov["artifacts"])
+        bypass_tid = "take_bypass_01"
+        bypass_rec = {
+            **cand,
+            "take_id": bypass_tid,
+            "rvc_backend": "bypass_no_rvc",
+        }
+        arts["candidate_takes"]["phr_1"][bypass_tid] = bypass_rec
+        arts["candidate_manifest"]["phr_1"] = bypass_rec
+        decs = dict(cur_cov["decisions"])
+        decs["phrases"]["phr_1"] = {**decs["phrases"]["phr_1"], "take_id": bypass_tid}
+        app.state.repo.update_v3_cover(cid, artifacts=arts, decisions=decs)
+
+        assert client.get(f"/api/v3/covers/{cid}/audio/candidate", params={"phrase_id": "phr_1", "take_id": bypass_tid}).status_code == 422
+        assert client.post(f"/api/v3/covers/{cid}/decisions", json={"phrase_id": "phr_1", "choice": "B", "take_id": bypass_tid}).status_code == 422
+        assert client.post(f"/api/v3/covers/{cid}/export", json={"export_mode": "vocal_pcm"}).status_code == 422

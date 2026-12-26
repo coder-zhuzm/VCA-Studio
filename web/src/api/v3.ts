@@ -88,11 +88,39 @@ export interface V3CoverRecord {
         take_id?: string
         wav_path: string
         backend: string
+        rvc_backend?: string
         start: number
         end: number
+        bounded_edit?: boolean
+        effective_boundary?: {
+          edit_start_sec: number
+          edit_end_sec: number
+          crossfade_ms?: number
+          crossfade_included?: boolean
+        }
       }
     >
-    candidate_takes?: Record<string, Record<string, { take_id: string; wav_path: string; action: string; start: number; end: number }>>
+    candidate_takes?: Record<
+      string,
+      Record<
+        string,
+        {
+          take_id: string
+          wav_path: string
+          action: string
+          rvc_backend?: string
+          start: number
+          end: number
+          bounded_edit?: boolean
+          effective_boundary?: {
+            edit_start_sec: number
+            edit_end_sec: number
+            crossfade_ms?: number
+            crossfade_included?: boolean
+          }
+        }
+      >
+    >
     preview_takes?: Record<string, string>
     refine_skipped_reason?: string
     refine_skipped_reasons?: Record<string, string>

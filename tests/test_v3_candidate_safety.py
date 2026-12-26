@@ -37,6 +37,7 @@ def test_empty_text_preserves_notes_but_never_supplies_placeholder(tmp_path, mon
     for mode in ("resing_f0", "resing_midi"):
         result = run_v3_local_refine_pipeline({
             "score": {"phrases": [phrase]}, "candidates_dir": str(tmp_path),
+            "require_rvc": False,
             "diagnostics": [{"phrase_id": phrase["id"], "flagged": True, "suggested_action": mode}],
         })
         assert not result["candidate_manifest"]

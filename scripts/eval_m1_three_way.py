@@ -723,27 +723,49 @@ def write_anonymous_blind_sheet(
     return {"csv": str(csv_path), "md": str(md_path)}
 
 
+REQUIRED_Q12_SAFETY_CHECKS: tuple[str, ...] = (
+    "a_overwritten",
+    "bad_b_adopted",
+    "wrong_export_version",
+    "unconfirmed_lyrics_auto_resung",
+)
+_VALID_Q12_SPLITS: frozenset[str] = frozenset({"holdout", "dev", "train", "calibration"})
+
+
 def aggregate_q12_release_gate(
     records: list[dict[str, Any]],
     *,
     safety_checks: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate Q12 blind-test & holdout records into an honest release-gate matrix.
+    """Aggregate Q12 blind-test & holdout records into an honest, fail-closed release-gate matrix.
 
     Enforces Section 6 rules:
-      - Zero-tolerance safety gate: any non-zero violation stops release immediately.
+      - Zero-tolerance safety gate: all 4 safety checks must be explicitly supplied as non-negative
+        integers; missing/invalid checks or any non-zero violation stops release immediately.
+      - Record integrity gate: every record must declare non-empty `sample_id`, non-empty `scenario`
+        (not `unspecified`), explicit `split` (never defaulting missing split to `holdout`), and valid `verdict`.
       - Always reports valid denominator alongside total attempted (never hides failures/fallbacks).
       - Recommends enabling a scenario ONLY when holdout valid controls exist, improvements > regressions,
         zero new severe dropouts or lyric errors, and review time did not increase.
     """
-    safety = {
-        "a_overwritten": int((safety_checks or {}).get("a_overwritten", 0)),
-        "bad_b_adopted": int((safety_checks or {}).get("bad_b_adopted", 0)),
-        "wrong_export_version": int((safety_checks or {}).get("wrong_export_version", 0)),
-        "unconfirmed_lyrics_auto_resung": int((safety_checks or {}).get("unconfirmed_lyrics_auto_resung", 0)),
-    }
-    safety_violations = [k for k, v in safety.items() if v > 0]
-    safety_passed = len(safety_violations) == 0
+    raw_safety = safety_checks if isinstance(safety_checks, dict) else {}
+    safety: dict[str, int | None] = {}
+    missing_safety_checks: list[str] = []
+    for key in REQUIRED_Q12_SAFETY_CHECKS:
+        if key not in raw_safety or raw_safety[key] is None:
+            safety[key] = None
+            missing_safety_checks.append(key)
+            continue
+        val = raw_safety[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            safety[key] = None
+            missing_safety_checks.append(key)
+            continue
+        safety[key] = int(val)
+
+    safety_violations = [k for k, v in safety.items() if isinstance(v, int) and v > 0]
+    safety_complete = len(missing_safety_checks) == 0
+    safety_passed = safety_complete and len(safety_violations) == 0
 
     outcome_counts = {
         "better_than_a": 0,
@@ -754,23 +776,58 @@ def aggregate_q12_release_gate(
         "fallback_to_a": 0,
     }
     failures: list[dict[str, Any]] = []
+    invalid_records: list[dict[str, Any]] = []
     by_scenario: dict[str, list[dict[str, Any]]] = {}
+    invalid_scenarios: set[str] = set()
 
-    for rec in records:
-        verdict = str(rec.get("verdict") or "unrateable")
-        if verdict in outcome_counts:
-            outcome_counts[verdict] += 1
+    for idx, rec in enumerate(records):
+        sample_id = str(rec.get("sample_id") or "").strip() if isinstance(rec, dict) else ""
+        scenario = str(rec.get("scenario") or "").strip() if isinstance(rec, dict) else ""
+        split_raw = str(rec.get("split") or "").strip().lower() if isinstance(rec, dict) else ""
+        verdict_raw = str(rec.get("verdict") or "").strip() if isinstance(rec, dict) else ""
+
+        missing_fields: list[str] = []
+        if not isinstance(rec, dict):
+            missing_fields.append("record_not_dict")
         else:
-            outcome_counts["unrateable"] += 1
-        scenario = str(rec.get("scenario") or "unspecified")
-        by_scenario.setdefault(scenario, []).append(rec)
-        if verdict in ("worse_than_a", "not_generated", "unrateable") or rec.get("new_severe_dropout") or rec.get("new_lyric_error"):
+            if not sample_id:
+                missing_fields.append("sample_id")
+            if not scenario or scenario.lower() == "unspecified":
+                missing_fields.append("scenario")
+            if not split_raw or split_raw not in _VALID_Q12_SPLITS:
+                missing_fields.append("split")
+            if not verdict_raw or verdict_raw not in outcome_counts:
+                missing_fields.append("verdict")
+
+        eff_scenario = scenario or "unspecified"
+        eff_verdict = verdict_raw if verdict_raw in outcome_counts else "unrateable"
+        outcome_counts[eff_verdict] += 1
+        by_scenario.setdefault(eff_scenario, []).append(
+            rec if isinstance(rec, dict) else {"verdict": eff_verdict, "split": ""}
+        )
+
+        if missing_fields:
+            invalid_scenarios.add(eff_scenario)
+            invalid_records.append(
+                {
+                    "index": idx,
+                    "sample_id": sample_id,
+                    "scenario": eff_scenario,
+                    "missing_or_invalid_fields": missing_fields,
+                }
+            )
+
+        if isinstance(rec, dict) and (
+            eff_verdict in ("worse_than_a", "not_generated", "unrateable")
+            or rec.get("new_severe_dropout")
+            or rec.get("new_lyric_error")
+        ):
             failures.append(
                 {
-                    "sample_id": str(rec.get("sample_id") or ""),
-                    "scenario": scenario,
-                    "verdict": verdict,
-                    "reason": str(rec.get("failure_reason") or rec.get("notes") or verdict),
+                    "sample_id": sample_id,
+                    "scenario": eff_scenario,
+                    "verdict": eff_verdict,
+                    "reason": str(rec.get("failure_reason") or rec.get("notes") or eff_verdict),
                 }
             )
 
@@ -781,7 +838,7 @@ def aggregate_q12_release_gate(
     )
     release_matrix: dict[str, dict[str, Any]] = {}
     for scenario, items in sorted(by_scenario.items()):
-        holdout = [x for x in items if str(x.get("split") or "holdout") == "holdout"]
+        holdout = [x for x in items if str(x.get("split") or "").strip().lower() == "holdout"]
         h_better = sum(1 for x in holdout if x.get("verdict") == "better_than_a")
         h_tied = sum(1 for x in holdout if x.get("verdict") == "tied_with_a")
         h_worse = sum(1 for x in holdout if x.get("verdict") == "worse_than_a")
@@ -790,8 +847,12 @@ def aggregate_q12_release_gate(
         lyric_err = any(bool(x.get("new_lyric_error")) for x in holdout)
         review_slower = any(bool(x.get("review_time_increased")) for x in holdout)
 
-        if not safety_passed:
+        if safety_violations:
             decision = "blocked_safety_violation"
+        elif not safety_complete:
+            decision = "blocked_incomplete_safety_checks"
+        elif scenario in invalid_scenarios:
+            decision = "blocked_invalid_records"
         elif h_valid == 0:
             decision = "blocked_insufficient_evidence"
         elif severe_dropout or lyric_err or review_slower or h_better <= h_worse:
@@ -811,18 +872,30 @@ def aggregate_q12_release_gate(
             "decision": decision,
         }
 
+    has_holdout_evidence = any(m["holdout_valid_denominator"] > 0 for m in release_matrix.values())
+    can_merge_main = bool(
+        safety_passed
+        and len(records) > 0
+        and len(invalid_records) == 0
+        and valid_denominator > 0
+        and len(release_matrix) > 0
+        and has_holdout_evidence
+        and all(m["decision"] in ("recommend_enable", "keep_manual_only") for m in release_matrix.values())
+    )
+
     return {
         "safety_passed": safety_passed,
+        "safety_complete": safety_complete,
         "safety_checks": safety,
+        "missing_safety_checks": missing_safety_checks,
         "safety_violations": safety_violations,
         "total_attempted": len(records),
         "valid_denominator": valid_denominator,
+        "invalid_records": invalid_records,
         "outcomes": outcome_counts,
         "failures": failures,
         "release_matrix": release_matrix,
-        "can_merge_main": bool(safety_passed and valid_denominator > 0 and all(
-            m["decision"] in ("recommend_enable", "keep_manual_only") for m in release_matrix.values()
-        )),
+        "can_merge_main": can_merge_main,
     }
 
 
