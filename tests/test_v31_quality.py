@@ -215,6 +215,7 @@ def test_q03_guide_failure_skips_downstream_rvc_and_single_phrase_failure_isolat
             "reference_vocal_path": str(lead_dry),
             "direct_vocal_a_path": str(direct_a),
             "rvc_checkpoint_path": str(rvc_ckpt_dummy),
+            "require_rvc": False,
             "candidates_dir": str(tmp_path / "cands"),
         }
     )

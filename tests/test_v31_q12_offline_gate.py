@@ -231,16 +231,72 @@ def test_q12_anonymous_blind_sheet_zero_leak_and_release_gate_matrix(tmp_path: P
         {"sample_id": "S03", "scenario": "cantonese_fast", "split": "holdout", "verdict": "worse_than_a", "failure_reason": "方言吞字"},
         {"sample_id": "S04", "scenario": "cantonese_fast", "split": "holdout", "verdict": "not_generated", "failure_reason": "缺少粤语音素"},
     ]
-    gate_ok = aggregate_q12_release_gate(sample_records, safety_checks={"a_overwritten": 0, "bad_b_adopted": 0})
+    # These three controls were rated and timed. A failed generation has no listening observations.
+    for rec in sample_records[:3]:
+        rec.update(new_severe_dropout=False, new_lyric_error=False, review_time_increased=False)
+    all_clean_safety = {
+        "a_overwritten": 0,
+        "bad_b_adopted": 0,
+        "wrong_export_version": 0,
+        "unconfirmed_lyrics_auto_resung": 0,
+    }
+    gate_ok = aggregate_q12_release_gate(sample_records, safety_checks=all_clean_safety)
     assert gate_ok["safety_passed"] is True
+    assert gate_ok["safety_complete"] is True
+    assert gate_ok["missing_safety_checks"] == []
+    assert gate_ok["invalid_records"] == []
     assert gate_ok["total_attempted"] == 4
     assert gate_ok["valid_denominator"] == 3  # excludes not_generated!
     assert gate_ok["release_matrix"]["harmony_bleed"]["decision"] == "recommend_enable"
     assert gate_ok["release_matrix"]["cantonese_fast"]["decision"] == "keep_manual_only"
+    assert gate_ok["can_merge_main"] is True
     assert len(gate_ok["failures"]) == 2
 
     # Any single safety violation MUST block release immediately!
-    gate_unsafe = aggregate_q12_release_gate(sample_records, safety_checks={"bad_b_adopted": 1})
+    gate_unsafe = aggregate_q12_release_gate(
+        sample_records,
+        safety_checks={**all_clean_safety, "bad_b_adopted": 1},
+    )
     assert gate_unsafe["safety_passed"] is False
     assert gate_unsafe["can_merge_main"] is False
     assert gate_unsafe["release_matrix"]["harmony_bleed"]["decision"] == "blocked_safety_violation"
+
+
+def test_v311_p1_03_release_gate_fails_closed_on_missing_safety_or_metadata() -> None:
+    """P1-03: bare improvement record without safety checks, sample_id, scenario, or split MUST NOT pass can_merge_main."""
+    # 1. Exact reproduction: single improvement record with no safety checks and no metadata
+    bare = aggregate_q12_release_gate([{"verdict": "better_than_a"}])
+    assert bare["safety_passed"] is False
+    assert bare["safety_complete"] is False
+    assert len(bare["missing_safety_checks"]) == 4
+    assert len(bare["invalid_records"]) == 1
+    assert bare["can_merge_main"] is False
+
+    # 2. Valid record but partial safety_checks (missing wrong_export_version & unconfirmed_lyrics_auto_resung)
+    valid_rec = [{"sample_id": "S01", "scenario": "harmony_bleed", "split": "holdout", "verdict": "better_than_a"}]
+    partial_safety = aggregate_q12_release_gate(valid_rec, safety_checks={"a_overwritten": 0, "bad_b_adopted": 0})
+    assert partial_safety["safety_passed"] is False
+    assert partial_safety["safety_complete"] is False
+    assert set(partial_safety["missing_safety_checks"]) == {"wrong_export_version", "unconfirmed_lyrics_auto_resung"}
+    assert partial_safety["release_matrix"]["harmony_bleed"]["decision"] == "blocked_incomplete_safety_checks"
+    assert partial_safety["can_merge_main"] is False
+
+    # 3. Complete safety checks, but missing split MUST NOT default to holdout!
+    all_clean = {
+        "a_overwritten": 0,
+        "bad_b_adopted": 0,
+        "wrong_export_version": 0,
+        "unconfirmed_lyrics_auto_resung": 0,
+    }
+    no_split = aggregate_q12_release_gate(
+        [{"sample_id": "S01", "scenario": "harmony_bleed", "verdict": "better_than_a"}],
+        safety_checks=all_clean,
+    )
+    assert no_split["safety_passed"] is True
+    assert len(no_split["invalid_records"]) == 1
+    assert no_split["release_matrix"]["harmony_bleed"]["holdout_valid_denominator"] == 0
+    assert no_split["can_merge_main"] is False
+
+    # 4. Empty records -> cannot merge
+    empty = aggregate_q12_release_gate([], safety_checks=all_clean)
+    assert empty["can_merge_main"] is False

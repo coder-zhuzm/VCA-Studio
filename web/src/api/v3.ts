@@ -51,6 +51,19 @@ export interface V3Preset {
   output_dir: string
 }
 
+/** Current workers key rows by phrase_id; older covers embed it in each row. */
+export interface V3AutoAttempt {
+  method?: string
+  status?: 'submitted' | 'accepted' | 'rejected' | 'failed' | 'skipped'
+  accepted?: boolean
+  rejection_reason?: string
+  elapsed_ms?: number
+}
+
+export type V3AutoAttemptHistory =
+  | Record<string, V3AutoAttempt[]>
+  | Array<V3AutoAttempt & { phrase_id: string }>
+
 export interface V3CoverRecord {
   id: string
   project_id: string
@@ -88,21 +101,47 @@ export interface V3CoverRecord {
         take_id?: string
         wav_path: string
         backend: string
+        rvc_backend?: string
         start: number
         end: number
+        lyrics_snapshot?: { orig_lyrics?: string; new_lyrics?: string }
+        audition?: { start: number; end: number }
+        bounded_edit?: boolean
+        effective_boundary?: {
+          edit_start_sec: number
+          edit_end_sec: number
+          crossfade_ms?: number
+          crossfade_included?: boolean
+        }
       }
     >
-    candidate_takes?: Record<string, Record<string, { take_id: string; wav_path: string; action: string; start: number; end: number }>>
+    candidate_takes?: Record<
+      string,
+      Record<
+        string,
+        {
+          take_id: string
+          wav_path: string
+          action: string
+          rvc_backend?: string
+          start: number
+          end: number
+          lyrics_snapshot?: { orig_lyrics?: string; new_lyrics?: string }
+          audition?: { start: number; end: number }
+          bounded_edit?: boolean
+          effective_boundary?: {
+            edit_start_sec: number
+            edit_end_sec: number
+            crossfade_ms?: number
+            crossfade_included?: boolean
+          }
+        }
+      >
+    >
     preview_takes?: Record<string, string>
     refine_skipped_reason?: string
     refine_skipped_reasons?: Record<string, string>
-    auto_attempt_history?: Array<{
-      phrase_id: string
-      method?: string
-      accepted?: boolean
-      rejection_reason?: string
-      elapsed_ms?: number
-    }>
+    auto_attempt_history?: V3AutoAttemptHistory
     [key: string]: unknown
   }
   diagnostics: V3DiagnosticItem[]
@@ -298,10 +337,12 @@ export interface V3LibrarySong {
 
 export class V3ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  readonly code?: string
+  constructor(status: number, message: string, code?: string) {
     super(message)
     this.name = 'V3ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -309,13 +350,17 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`
+    let code: string | undefined
     try {
-      const body = await res.json()
-      if (body?.detail) msg = String(body.detail)
+      const { detail } = await res.json()
+      if (typeof detail?.message === 'string' && typeof detail?.code === 'string') {
+        msg = detail.message
+        code = detail.code
+      } else if (detail) msg = String(detail)
     } catch {
       // ignore non-json error body
     }
-    throw new V3ApiError(res.status, msg)
+    throw new V3ApiError(res.status, msg, code)
   }
   return (await res.json()) as T
 }
@@ -431,6 +476,7 @@ export const v3Api = {
       label?: string
       output_dir?: string
       rollback_version?: number
+      expected_version?: number
       export_mode?: 'vocal_pcm' | 'master_mix'
       loudness_preset?: 'streaming' | 'hot'
     } = {},

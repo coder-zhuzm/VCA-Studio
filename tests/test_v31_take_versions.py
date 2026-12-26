@@ -8,6 +8,7 @@ import concurrent.futures
 import hashlib
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ import soundfile as sf
 from fastapi.testclient import TestClient
 
 from app.server import create_app
+from test_pr3_review_attempt_history import chromium
 from worker.pipelines.auto_refine import run_v3_local_refine_pipeline
 from worker.pipelines.transcribe_score import align_lyrics_to_notes
 
@@ -334,6 +336,7 @@ def test_q02_auto_refine_writes_unique_files_and_legacy_candidate_readonly_compa
             "reference_vocal_path": str(lead_dry),
             "direct_vocal_a_path": str(direct_a),
             "candidates_dir": str(cdir),
+            "require_rvc": False,
         }
     )
     r2 = run_v3_local_refine_pipeline(
@@ -343,6 +346,7 @@ def test_q02_auto_refine_writes_unique_files_and_legacy_candidate_readonly_compa
             "reference_vocal_path": str(lead_dry),
             "direct_vocal_a_path": str(direct_a),
             "candidates_dir": str(cdir),
+            "require_rvc": False,
         }
     )
     c1 = r1["candidate_manifest"][pid]
@@ -404,3 +408,159 @@ def test_q02_auto_refine_writes_unique_files_and_legacy_candidate_readonly_compa
         assert client.get(f"/api/v3/covers/{cid}/audio/candidate", params={"phrase_id": pid}).status_code == 422
 
     assert _sha256(direct_a) == a_digest_before
+
+
+@pytest.mark.parametrize("choice", [None, "A", "B"])
+@pytest.mark.parametrize("action", ["rvc_retry", "clean_local"])
+def test_original_source_repair_uses_accepted_original_not_unadopted_words(tmp_path, monkeypatch, choice, action):
+    """Retry after a draft is valid if direct A or an unmodified B is still selected."""
+    app, pid, a, _, _ = _setup_two_take_app(tmp_path, monkeypatch)
+    worker = app.state.v3_orchestrator
+    with TestClient(app) as client:
+        cid = client.post("/api/v3/covers", json={"source_audio_path": str(a), "auto_refine": True}).json()["cover"]["id"]
+        assert worker.wait_until_idle(timeout=5)
+        url = f"/api/v3/covers/{cid}"
+        if choice:
+            decision = {"phrase_id": pid, "choice": choice}
+            if choice == "B":
+                decision["take_id"] = client.get(url).json()["cover"]["artifacts"]["candidate_manifest"][pid]["take_id"]
+            assert client.post(url + "/decisions", json=decision).status_code == 200
+        draft = client.post(url + "/resing_phrase", json={"phrase_id": pid, "action": "resing_f0", "new_lyrics": "秋雨"})
+        assert draft.status_code == 200, draft.text
+        before = client.get(url).json()["cover"]
+        payloads = []
+        dispatch = worker._dispatch_worker_stage
+        def capture(**kwargs):
+            payloads.append(kwargs["payload"])
+            return dispatch(**kwargs)
+        monkeypatch.setattr(worker, "_dispatch_worker_stage", capture)
+        res = client.post(url + "/resing_phrase", json={"phrase_id": pid, "action": action})
+        assert res.status_code == 200, res.text
+        assert len(payloads) == 1 and payloads[0]["reference_vocal_path"] == str(a)
+        for ph in (payloads[0]["score"]["phrases"][0], res.json()["candidate"]["score_snapshot"]):
+            assert (ph.get("new_lyrics") or ph["orig_lyrics"]) == "春风"
+        assert res.json()["cover"]["decisions"] == before["decisions"]
+
+
+@pytest.mark.parametrize("action", ["rvc_retry", "clean_local"])
+def test_original_source_repair_ambiguous_legacy_decision_rejects_even_with_a_latest_preview(tmp_path, action):
+    from fastapi import HTTPException
+    from app.v3_routes import _require_original_retry_source
+    wav = _write_wav(tmp_path / "old.wav", _tone(220, 1.0))
+    original = {"id": "p", "start": 0, "end": 1, "orig_lyrics": "春风"}
+    proj = {"score": {"phrases": [original]}}
+    cov = {"artifacts": {"candidate_manifest": {"p": {"take_id": "latest", "score_snapshot": original}}},
+           "decisions": {"phrases": {"p": {"choice": "B"}}}}
+    for old_ref in ({}, {"candidate_wav": str(wav)}):
+        cov["decisions"]["phrases"]["p"].update(old_ref)
+        with pytest.raises(HTTPException) as exc:
+            _require_original_retry_source(cov, proj, "p", original, action=action)
+        assert exc.value.status_code == 422
+        assert exc.value.detail["code"] == "accepted_pre_rvc_guide_unavailable"
+
+
+@pytest.mark.parametrize("action", ["rvc_retry", "clean_local"])
+def test_original_source_repair_cannot_accept_new_words_or_silently_ignore_requested_selection(tmp_path, monkeypatch, action):
+    app, pid, a, _, _ = _setup_two_take_app(tmp_path, monkeypatch)
+    worker = app.state.v3_orchestrator
+    with TestClient(app) as client:
+        cid = client.post("/api/v3/covers", json={"source_audio_path": str(a), "auto_refine": True}).json()["cover"]["id"]
+        assert worker.wait_until_idle(timeout=5)
+        url = f"/api/v3/covers/{cid}"
+        version = client.get(url).json()["cover"]["version"]
+        dispatched = []
+        def unexpected_dispatch(**kwargs):
+            dispatched.append(kwargs["payload"])
+            return {}
+        monkeypatch.setattr(worker, "_dispatch_worker_stage", unexpected_dispatch)
+        for extra in ({"new_lyrics": "秋雨"}, {"edit_start": .5}, {"edit_end": 1.0},
+                      {"edit_start": .5, "edit_end": 1.0}, {"new_lyrics": "秋", "edit_start": .5, "edit_end": 1.0}):
+            res = client.post(url + "/resing_phrase", json={"phrase_id": pid, "action": action, **extra})
+            assert res.status_code == 422, res.text
+            assert res.json()["detail"]["code"] == "accepted_pre_rvc_guide_unavailable"
+            assert "选区" in res.json()["detail"]["message"]
+            assert ("降噪" if action == "clean_local" else "重跑 RVC") in res.json()["detail"]["message"]
+        assert not dispatched and client.get(url).json()["cover"]["version"] == version
+
+
+@pytest.mark.parametrize("action", ["rvc_retry", "clean_local"])
+@pytest.mark.parametrize("edited", [True, False], ids=["accepted-edit", "original-words"])
+def test_review_page_original_source_repair(chromium, tmp_path, monkeypatch, action, edited):
+    """Click the actual manual actions in Chromium against the real FastAPI routes."""
+    app, pid, source, _, _ = _setup_two_take_app(tmp_path, monkeypatch)
+    worker = app.state.v3_orchestrator
+    with TestClient(app) as client:
+        cid = client.post("/api/v3/covers", json={"source_audio_path": str(source), "auto_refine": True}).json()["cover"]["id"]
+        assert worker.wait_until_idle(timeout=5)
+        url = f"/api/v3/covers/{cid}"
+        if edited:
+            edit = client.post(url + "/resing_phrase", json={"phrase_id": pid, "action": "resing_f0", "new_lyrics": "秋雨"})
+            assert edit.status_code == 200, edit.text
+            tid = edit.json()["take_id"]
+        else:
+            tid = client.get(url).json()["cover"]["artifacts"]["candidate_manifest"][pid]["take_id"]
+        adoption = client.post(url + "/decisions", json={"phrase_id": pid, "choice": "B", "take_id": tid})
+        assert adoption.status_code == 200, adoption.text
+        before = client.get(url).json()["cover"]
+        pcm_before = client.get(url + "/audio/candidate", params={"phrase_id": pid, "take_id": tid}).content
+        dispatched = []
+        dispatch = worker._dispatch_worker_stage
+        def capture(**kwargs):
+            dispatched.append(kwargs["payload"])
+            return dispatch(**kwargs)
+        monkeypatch.setattr(worker, "_dispatch_worker_stage", capture)
+
+        with chromium.new_context() as context:
+            def serve(route):
+                parsed = urlsplit(route.request.url)
+                assert parsed.hostname == "127.0.0.1"
+                target = parsed.path + ("?" + parsed.query if parsed.query else "")
+                request = route.request
+                headers = {k: v for k, v in request.headers.items() if k in ("range", "content-type")}
+                response = client.request(request.method, target, headers=headers,
+                                          content=request.post_data if request.method != "GET" else None)
+                route.fulfill(status=response.status_code, body=response.content, headers={
+                    k: v for k, v in response.headers.items() if k in ("content-type", "content-range", "accept-ranges")})
+            context.route("**/*", serve)
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.goto(f"http://127.0.0.1/#/review/{cid}")
+            b_button = page.get_by_role("button", name="B 精修换声")
+            b_button.wait_for(state="visible", timeout=10000)
+            b_button.click()
+            active_class = "bg-[#2a3042]"
+            assert active_class in b_button.get_attribute("class")
+            if action == "clean_local":
+                page.get_by_role("button", name="更多参数").click()
+                page.get_by_role("combobox").filter(has=page.get_by_role("option", name="句缘温和降噪清理")).select_option("clean_local")
+                execute = page.get_by_role("button", name="生成候选 B")
+            else:
+                execute = page.get_by_role("button", name="仅重跑 RVC")
+
+            with page.expect_response(lambda res: res.url.endswith("/resing_phrase") and res.request.method == "POST") as pending:
+                execute.click()
+            response = pending.value
+            assert response.request.post_data_json["action"] == action
+            assert response.status == (422 if edited else 200)
+            if edited:
+                detail = response.json()["detail"]
+                assert detail["code"] == "accepted_pre_rvc_guide_unavailable"
+                expected_action = "降噪" if action == "clean_local" else "重跑 RVC"
+                assert expected_action in detail["message"]
+                page.get_by_text(detail["message"], exact=False).wait_for(state="visible")
+            else:
+                page.get_by_text("已为该句生成新候选 B", exact=False).wait_for(state="visible")
+            assert active_class in b_button.get_attribute("class")
+            assert errors == []
+
+        after = client.get(url).json()["cover"]
+        assert after["decisions"] == before["decisions"]
+        assert client.get(url + "/audio/candidate", params={"phrase_id": pid, "take_id": tid}).content == pcm_before
+        if edited:
+            assert not dispatched
+            assert after["version"] == before["version"]
+            assert after["artifacts"] == before["artifacts"] and after["score"] == before["score"]
+        else:
+            assert len(dispatched) == 1 and dispatched[0]["reference_vocal_path"] == str(source)
+            assert after["artifacts"]["preview_takes"][pid] != tid

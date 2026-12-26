@@ -138,6 +138,7 @@ def test_q06_case1_dereverb_damage_routes_alt_source_only_to_damaged_phrase_and_
             "direct_vocal_a_path": str(direct_a_p),
             "candidates_dir": str(tmp_path / "cands"),
             "model_id": "m1",
+            "require_rvc": False,
             "preset": params,
         }
     )

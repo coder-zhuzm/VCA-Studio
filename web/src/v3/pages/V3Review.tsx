@@ -18,7 +18,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import WaveSurfer from 'wavesurfer.js'
-import { type V3CoverRecord, type V3DiagnosticItem, V3ApiError, v3Api } from '../../api/v3'
+import { type V3AutoAttempt, type V3AutoAttemptHistory, type V3CoverRecord, type V3DiagnosticItem, V3ApiError, v3Api } from '../../api/v3'
 import { F0PhraseCanvas } from '../components/F0PhraseCanvas'
 import { V3GhostButton, V3PrimaryButton, formatDuration } from '../components/ui'
 import { cn } from '../lib/cn'
@@ -57,6 +57,73 @@ const ACTION_BADGE: Record<string, string> = {
 }
 
 const CONTEXT_PAD_SEC = 0.5
+
+type CandidateTimingLike = {
+  audition?: { start: number; end: number }
+  start?: number
+  end?: number
+  bounded_edit?: boolean
+  effective_boundary?: {
+    edit_start_sec?: number
+    edit_end_sec?: number
+  }
+}
+
+export function resolveCandidatePlaybackWindow(
+  phrase: { start: number; end: number },
+  candidate?: CandidateTimingLike,
+): { start: number; end: number; isBounded: boolean } {
+  const isBounded = Boolean(candidate?.bounded_edit)
+  const rawStart = isBounded
+    ? (candidate?.audition?.start ?? candidate?.effective_boundary?.edit_start_sec ?? candidate?.start)
+    : candidate?.start
+  const rawEnd = isBounded
+    ? (candidate?.audition?.end ?? candidate?.effective_boundary?.edit_end_sec ?? candidate?.end)
+    : candidate?.end
+  if (
+    typeof rawStart === 'number' &&
+    typeof rawEnd === 'number' &&
+    Number.isFinite(rawStart) &&
+    Number.isFinite(rawEnd) &&
+    rawEnd > rawStart
+  ) {
+    return { start: rawStart, end: rawEnd, isBounded }
+  }
+  return { start: phrase.start, end: phrase.end, isBounded: false }
+}
+
+// The API normally supplies phrase_review_meta. Keep the fallback for older payloads.
+function latestAttemptRejections(history?: V3AutoAttemptHistory): Map<string, string> {
+  const reasons = new Map<string, string>()
+  const visit = (pid: string, row: V3AutoAttempt) => {
+    if (!pid || !row) return
+    if (row.status === 'accepted' || row.accepted === true) reasons.delete(pid)
+    else if (typeof row.rejection_reason === 'string' && row.rejection_reason.trim()) {
+      reasons.set(pid, row.rejection_reason.trim())
+    }
+  }
+  if (Array.isArray(history)) {
+    for (const row of history) if (row) visit(row.phrase_id, row)
+  } else if (history && typeof history === 'object') {
+    for (const [pid, rows] of Object.entries(history)) {
+      if (Array.isArray(rows)) for (const row of rows) visit(pid, row)
+    }
+  }
+  return reasons
+}
+
+function committedLyrics(cover: V3CoverRecord, phraseId: string): string {
+  const p = cover.score?.phrases?.find((p) => p.id === phraseId)
+  const d = cover.diagnostics?.find((d) => d.phrase_id === phraseId)
+  const raw = String(p?.new_lyrics || p?.orig_lyrics || d?.lyrics || '').trim()
+  const confirmed = ['confirmed', 'provided'].includes(p?.lyrics_source || '')
+  if (
+    p?.lyrics_source === 'missing' ||
+    (/^啦+$/.test(raw) && !confirmed) ||
+    (p?.lyrics_confirmed === false && !confirmed)
+  ) return ''
+  return raw
+}
 
 export function V3Review() {
   const { coverId } = useParams<{ coverId?: string }>()
@@ -139,12 +206,7 @@ export function V3Review() {
     const decisionsMap = cover.decisions?.phrases || {}
     const metaMap = cover.phrase_review_meta || {}
     const skippedMap = cover.artifacts?.refine_skipped_reasons || {}
-    const latestHistReject = new Map<string, string>()
-    for (const h of cover.artifacts?.auto_attempt_history || []) {
-      if (h?.phrase_id && !h.accepted && h.rejection_reason) {
-        latestHistReject.set(h.phrase_id, h.rejection_reason)
-      }
-    }
+    const latestHistReject = latestAttemptRejections(cover.artifacts?.auto_attempt_history)
 
     const computeFallbackBucket = (
       pid: string,
@@ -271,6 +333,14 @@ export function V3Review() {
   const previewTakeId = selectedPhrase
     ? cover?.artifacts?.preview_takes?.[selectedPhrase.phrase_id] || candMeta?.take_id || ''
     : ''
+  const activeCandTake = selectedPhrase
+    ? (previewTakeId ? cover?.artifacts?.candidate_takes?.[selectedPhrase.phrase_id]?.[previewTakeId] : undefined) || candMeta
+    : undefined
+  const draftWords = activeCandTake?.lyrics_snapshot?.new_lyrics || activeCandTake?.lyrics_snapshot?.orig_lyrics
+  const candidateWindow = useMemo(
+    () => (selectedPhrase ? resolveCandidatePlaybackWindow(selectedPhrase, activeCandTake) : null),
+    [selectedPhrase, activeCandTake],
+  )
   const currentBKey = selectedPhrase
     ? `${cover?.id || ''}_${selectedPhrase.phrase_id}_${previewTakeId || candMeta?.cache_key || ''}`
     : ''
@@ -388,12 +458,12 @@ export function V3Review() {
       if (!a) return
       const hasCand = Boolean(canAdoptB)
       const inPhrase =
-        selectedPhrase != null &&
-        timelineSec >= selectedPhrase.start &&
-        timelineSec < selectedPhrase.end
+        candidateWindow != null &&
+        timelineSec >= candidateWindow.start &&
+        timelineSec < candidateWindow.end
 
-      if (activeSide === 'B' && hasCand && b && inPhrase) {
-        const localT = Math.max(0, timelineSec - selectedPhrase.start)
+      if (activeSide === 'B' && hasCand && b && inPhrase && candidateWindow != null) {
+        const localT = Math.max(0, timelineSec - candidateWindow.start)
         if (b.error) {
           fallbackToA(b, `候选 B 媒体解码失败（code=${b.error.code}），已切回 A。`, true)
           return
@@ -421,7 +491,7 @@ export function V3Review() {
         }
       }
     },
-    [activeSide, selectedPhrase, canAdoptB, fallbackToA],
+    [activeSide, candidateWindow, canAdoptB, fallbackToA],
   )
 
   // Live A/B seamless switching WITHOUT resetting playhead or triggering inference!
@@ -541,6 +611,11 @@ export function V3Review() {
         if (!mountedRef.current) return
         setCover(res.cover)
         upsertCover(res.cover)
+        setActiveSide(choice)
+        setManualLyrics(committedLyrics(res.cover, selectedPhrase.phrase_id))
+        setBoundedStart('')
+        setBoundedEnd('')
+        setPreflightWarning(null)
         if (advanceNext && visibleList.length > 1) {
           const curIdx = visibleList.findIndex((p) => p.phrase_id === selectedPhrase.phrase_id)
           const next = visibleList[(curIdx + 1) % visibleList.length]
@@ -567,11 +642,19 @@ export function V3Review() {
       if (!mountedRef.current) return
       setCover(res.cover)
       upsertCover(res.cover)
-      if (res.undone) setNotice('已撤销上一次 A/B 选择')
+      if (res.undone) {
+        const choice = selectedPhrase && res.cover.decisions?.phrases?.[selectedPhrase.phrase_id]?.choice
+        setActiveSide(choice || 'A')
+        if (selectedPhrase) setManualLyrics(committedLyrics(res.cover, selectedPhrase.phrase_id))
+        setBoundedStart('')
+        setBoundedEnd('')
+        setPreflightWarning(null)
+        setNotice('已撤销上一次 A/B 选择')
+      }
     } catch (err) {
       if (mountedRef.current) handleApiError('撤销失败', err)
     }
-  }, [cover, upsertCover, handleApiError])
+  }, [cover, selectedPhrase, upsertCover, handleApiError])
 
   const executeResing = useCallback(
     async (action: string, lyricsOverride?: string) => {
@@ -624,6 +707,7 @@ export function V3Review() {
         upsertCover(res.cover)
         setBPlaybackErrorKey(null)
         setActiveSide('B')
+        setManualLyrics(committedLyrics(res.cover, reqPhraseId))
         setManualOpen(false)
         setBoundedStart('')
         setBoundedEnd('')
@@ -631,7 +715,10 @@ export function V3Review() {
         setNotice(`已为该句生成新候选 B（${ACTION_BADGE[action] || action}），原直出 A 保持只读`)
       } catch (err) {
         if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
-        setActiveSide('A')
+        if (!(['rvc_retry', 'clean_local'].includes(action) &&
+              err instanceof V3ApiError && err.code === 'accepted_pre_rvc_guide_unavailable')) {
+          setActiveSide('A')
+        }
         handleApiError('单句重做失败', err)
       } finally {
         if (mountedRef.current && resingSeqRef.current === reqSeq) setResinging(false)
@@ -645,6 +732,10 @@ export function V3Review() {
 
   const openLyricEditor = () => {
     if (!manualAction.startsWith('resing_')) setManualAction('resing_f0')
+    setManualLyrics(cover && selectedPhrase ? committedLyrics(cover, selectedPhrase.phrase_id) : '')
+    setBoundedStart('')
+    setBoundedEnd('')
+    setPreflightWarning(null)
     setManualOpen(true)
     setTimeout(() => lyricInputRef.current?.focus(), 0)
   }
@@ -654,7 +745,7 @@ export function V3Review() {
     setExporting(true)
     setNotice(null)
     try {
-      const res = await v3Api.exportCover(cover.id, { export_mode: 'vocal_pcm' })
+      const res = await v3Api.exportCover(cover.id, { export_mode: 'vocal_pcm', expected_version: cover.version })
       if (!mountedRef.current) return
       setCover(res.cover)
       upsertCover(res.cover)
@@ -670,7 +761,7 @@ export function V3Review() {
   const handleRollback = async (version: number) => {
     if (!cover) return
     try {
-      const res = await v3Api.exportCover(cover.id, { rollback_version: version })
+      const res = await v3Api.exportCover(cover.id, { rollback_version: version, expected_version: cover.version })
       if (!mountedRef.current) return
       setCover(res.cover)
       upsertCover(res.cover)
@@ -1110,6 +1201,9 @@ export function V3Review() {
                 <div className="mb-3 space-y-1.5 rounded-xl border border-[#1f2433] bg-[#10131a] p-3">
                   <div className="break-words text-sm font-medium text-white">
                     {selectedPhrase.lyrics || '（尚未填写本句歌词）'}
+                    {activeSide === 'B' && draftWords && draftWords !== selectedPhrase.lyrics && (
+                      <span className="block text-xs text-[#adb3df]">候选 B：{draftWords}</span>
+                    )}
                   </div>
                   <div className="break-words text-xs text-[#8b94ab]">
                     诊断原因：{selectedPhrase.reason}

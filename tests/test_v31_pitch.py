@@ -402,6 +402,7 @@ def test_q05_auto_refine_rvc_retry_preserves_zero_index_and_rejects_unimproved(
             "reference_vocal_path": str(src_p),
             "direct_vocal_a_path": str(dir_p),
             "candidates_dir": str(tmp_path / "cands"),
+            "require_rvc": False,
             "preset": {"index_rate": 0.0, "protect": 0.33, "rms_mix_rate": 0.8},
         }
     )
