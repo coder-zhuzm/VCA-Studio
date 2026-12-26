@@ -70,7 +70,7 @@ def _voiced_activity_ratio(seg: np.ndarray, sr: int) -> float:
     return float(np.mean(env > max(0.008, peak * 0.12)))
 
 
-from vca_candidate import compute_pitch_metrics
+from vca_candidate import compute_pitch_metrics, vocal_dropout_evidence
 from worker.pipelines.rvc_core.f0_rmvpe import estimate_f0_secondary_offline
 
 
@@ -790,6 +790,11 @@ def diagnose_cover_phrases(
                 f0_offset,
             )
 
+        # Compare like stems only. Describe acoustic loss, not missing words.
+        src_is_mix = bool(full_mix_path and _same_file_path(source_vocal_path, full_mix_path))
+        post_loss = vocal_dropout_evidence(src_seg, src_sr, dir_seg, dir_sr, start_sec=p_start) if not src_is_mix else {}
+        pre_loss = vocal_dropout_evidence(raw_seg, raw_sr, src_seg, src_sr, start_sec=p_start) if not src_is_mix else {}
+
         # 1. Harmony bleed / overlapping backing vocals (strictly verified inside lead_dry!)
         if harm_wav is not None and bool(bleed_info["bleed_detected"]):
             issue_type = "harmony_bleed"
@@ -857,13 +862,24 @@ def diagnose_cover_phrases(
                 reason = f"检测到 {f0_stats['octave_jumps']} 处跳八度，缺少可靠乐谱，暂保留直接版"
 
         # 3. Post-RVC consonant/articulation drop (source clear, direct A degraded -> retry RVC first!)
+        elif post_loss.get("intervals"):
+            issue_type = "rvc_mumble"
+            severity = "high"
+            priority = 76
+            flagged = True
+            suggested_action = "rvc_retry"
+            reason = "干声有声区在换声后局部显著衰减，建议仅重跑 RVC；此指标不等于漏词判定。"
+
         elif (
-            dir_wav is not None
+            not src_is_mix and dir_wav is not None
             and src_rms >= 0.025
             and (
                 (src_hf >= 0.08 and dir_hf < src_hf * 0.40)
-                or (src_va >= 0.35 and dir_va < src_va * 0.55)
-                or (dir_rms < src_rms * 0.35)
+                or (
+                    src_va >= 0.35 and dir_va < src_va * 0.55
+                    and post_loss.get("gain_db") is not None
+                    and _voiced_activity_ratio(dir_seg * 10**(-post_loss["gain_db"] / 20), dir_sr) < src_va * 0.55
+                )
             )
         ):
             issue_type = "rvc_mumble"
@@ -938,6 +954,13 @@ def diagnose_cover_phrases(
                     f"检测到去混响导致局部字头/尾音受损（区域: {dmg_reg}，延迟对齐 {source_comparison.get('lag_ms', 0.0):+.1f}ms），"
                     "前级 lead_raw 串音与混响可控，建议仅对该句使用 lead_raw 生成候选 B（整首 A 不变）"
                 )
+
+        if pre_loss.get("intervals") and not source_comparison.get("use_alt_source"):
+            # No safe pre-dereverb replacement was established by the Q06
+            # bleed/reverb gate. Never clean away more content or mix the raw in.
+            flagged, issue_type, severity, priority = True, "dereverb_damage", "high", 80
+            suggested_action, preferred_source = "keep_direct", "lead_dry"
+            reason = "去混响前的有声区在干声中出现局部缺失，停止自动清理；请复核或更换干声。"
 
         # 6. Inter-phrase residual noise / reverb tail (guarded against soft_onset)
         if not flagged and raw_wav is not None and src_wav is not None and "soft_onset" not in fp_risks:
@@ -1021,6 +1044,8 @@ def diagnose_cover_phrases(
             pitch_metrics = compute_pitch_metrics(f0_stats["slice_hz"], pitch_ref["hz"], hop_sec=f0_hop)
 
         metrics: dict[str, Any] = {
+            "raw_to_dry_integrity": pre_loss,
+            "dry_to_direct_integrity": post_loss,
             "src_rms": round(src_rms, 4),
             "direct_rms": round(dir_rms, 4),
             "src_hf_ratio": round(src_hf, 4),

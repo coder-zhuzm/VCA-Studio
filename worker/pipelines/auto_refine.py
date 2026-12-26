@@ -157,6 +157,9 @@ def plan_phrase_repair_route(
         return {"primary": "keep_direct", "fallback": None, "reason": "正常乐句，不启动额外渲染"}
 
     user_act = str(phrase.get("user_action") or "").strip().lower()
+    losses = (diag_item.get("metrics") or {}).get("raw_to_dry_integrity") or {}
+    if losses.get("intervals") and user_act == "clean_local":
+        return {"primary": "keep_direct", "fallback": None, "reason": "上游干声已有局部缺失，禁止自动继续降噪"}
     if user_act:
         return {"primary": user_act, "fallback": None, "reason": "遵循用户显式指定方案"}
 
@@ -177,6 +180,8 @@ def plan_phrase_repair_route(
         }
 
     if issue == "rvc_mumble":
+        if ((diag_item.get("metrics") or {}).get("dry_to_direct_integrity") or {}).get("intervals"):
+            return {"primary": "rvc_retry", "fallback": None, "reason": "干声有声区局部失声，仅重跑 RVC 并复核"}
         # Primary: conservative RVC retry. Distinct fallback: SoulX F0 ONLY if lyrics valid & SoulX ready & not fast rap.
         fb = "resing_f0" if (lyric_ok and soulx_available and "fast_rap" not in fp_risks) else None
         return {
@@ -537,15 +542,41 @@ def run_v3_local_refine_pipeline(
                 start=p_start,
                 phrase=phrase_snap,
                 action=act_name,
+                automatic=True,
             )
             if check_res.get("a_needs_review"):
                 d["a_needs_review"] = True
                 d["a_review_reason"] = str(check_res.get("a_review_reason") or "直出 A 异常，请复核")
 
+            local_loss = ((d.get("metrics") or {}).get("dry_to_direct_integrity") or {}).get("intervals") or []
+            if check_res["ok"] and local_loss and act_name == "rvc_retry":
+                # Passing a global energy/HF test alone does not prove a lost
+                # syllable recovered. Compare B against the same dry reference.
+                from vca_candidate import vocal_dropout_evidence
+                improved = False
+                evidence = {}
+                try:
+                    with sf.SoundFile(str(reference_vocal_path)) as src:
+                        src.seek(round(p_start * src.samplerate))
+                        segment = src.read(round(exp_dur * src.samplerate), dtype="float32", always_2d=True).mean(axis=1)
+                        b, b_sr = sf.read(str(cand["wav_path"]), dtype="float32", always_2d=True)
+                        evidence = vocal_dropout_evidence(segment, src.samplerate, b.mean(axis=1), b_sr,
+                                                          start_sec=p_start, recovery_intervals=local_loss)
+                        improved = (evidence["status"] == "measured" and not evidence["intervals"]
+                                    and evidence["gain_db"] is not None and all(evidence["recovered"])
+                                    and not check_res.get("a_needs_review"))
+                except (OSError, RuntimeError, ValueError):
+                    pass  # no verifiable improvement: never automatically adopt
+                check_res["dry_to_candidate_integrity"] = evidence
+                if not improved:
+                    check_res.update(ok=False, status="rejected", code="no_improvement",
+                                     reasons=["no_improvement"], first_fault="post_rvc",
+                                     message="局部失声恢复证据不足，保留 A 待复核")
+
             # Q05: For post-RVC swallowing retries (`rvc_retry`), require genuine articulation/energy improvement over A
             if (
                 check_res["ok"]
-                and act_name == "rvc_retry"
+                and act_name == "rvc_retry" and not local_loss
                 and str(d.get("issue_type") or "") == "rvc_mumble"
                 and direct_vocal_a_path
                 and reference_vocal_path

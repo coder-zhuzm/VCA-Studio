@@ -481,6 +481,144 @@ def evaluate_guide_audio(
     }
 
 
+# Diagnostic priors, not a universal definition of a swallowed syllable.
+# Timings are on the reference clock. No waveform is resynthesized or mixed here.
+def _voice_envelope(x: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, int]:
+    width = max(1, round(sr * .03))
+    # Round absolute positions (do not accumulate rounded hops at nonstandard rates).
+    starts = np.rint(np.arange(int(len(x) * 100 / sr) + 1) * (sr / 100)).astype(np.int64)
+    starts = starts[starts + width <= len(x)]
+    energy = np.concatenate(([0.], np.cumsum(np.square(x, dtype=np.float64))))
+    db = 10 * np.log10(np.maximum((energy[starts + width] - energy[starts]) / width, 1e-14))
+    return db, starts, width
+
+
+def _align_phrase_envelopes(ref: np.ndarray, out: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Track a bounded delay per second, on a common 10-ms grid, not on waveform phase."""
+    n = min(len(ref), len(out))
+    grid = np.arange(n)
+    picked = grid.copy()
+    anchored = np.zeros(n, dtype=bool)
+    lags = []
+    ref = np.maximum(ref, max(-85., float(np.max(ref)) - 45.))
+    out = np.maximum(out, max(-85., float(np.max(out)) - 45.))
+    for pos in range(0, n, 100):
+        last = min(n, pos + 100)
+        # Compare lags on identical support so a displaced gap can't be "fixed"
+        # by dropping the unmatched end. A weak/flat match is not a timing anchor.
+        bound = min(20, n // 6)
+        lo, hi = max(bound, pos - 75), min(n - bound, last + 75)
+        a = ref[lo:hi]
+        lag, strong = 0, False
+        if len(a) >= 12 and np.std(a) >= 2:
+            a = a - a.mean()
+            norm = np.linalg.norm(a)
+            best, zero = -1., -1.
+            for k in sorted(range(-bound, bound + 1), key=abs):
+                b = out[lo + k:hi + k]
+                b = b - b.mean()
+                corr = float(np.dot(a, b) / max(1e-8, norm * np.linalg.norm(b)))
+                if k == 0:
+                    zero = corr
+                if corr > best + 1e-5:
+                    best, lag = corr, k
+            strong = best >= .72
+            if not strong or best - zero < .05:
+                lag = 0
+        picked[pos:last] += lag
+        anchored[pos:last] = strong
+        lags.append(lag * 10)
+    return picked, anchored, lags
+
+
+def vocal_dropout_evidence(
+    ref: np.ndarray, ref_sr: int, out: np.ndarray, out_sr: int, *, start_sec: float = 0.,
+    attenuation_db: float = 16., min_support_ms: float = 90.,
+    recovery_intervals: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Conservative loss of sustained voiced energy, not an ASR/word error rate.
+
+    Estimate level shift on jointly audible samples. For unanchored/flat sections,
+    report only holes that cannot be explained by a shift up to ±200 ms (the
+    reference is active throughout that neighbourhood). Broad-band breath/noise
+    alone is insufficient. Tunable priors require real listening calibration.
+    """
+    result = {"status": "insufficient_evidence", "intervals": [], "gain_db": None, "offsets_ms": [],
+              "recovered": []}
+    if min(ref_sr, out_sr) <= 0 or not len(ref) or not len(out):
+        return result
+    if not np.isfinite(ref).all() or not np.isfinite(out).all():
+        return result
+    a, starts, width = _voice_envelope(ref, ref_sr)
+    b, b_starts, b_width = _voice_envelope(out, out_sr)
+    n = min(len(a), len(b))
+    if n < 8:
+        return result
+    a, b = a[:n], b[:n]
+    active = a > max(-64., float(np.percentile(a, 95)) - 30.)
+    if not np.any(active):
+        return result
+    ids, anchored, lags = _align_phrase_envelopes(a, b)
+    valid = (ids >= 0) & (ids < n)
+    paired = b[np.clip(ids, 0, n-1)]
+    # Digital silence throughout has no measurable gain; don't normalize it away.
+    silent = np.max(np.abs(out)) < 1e-8
+    shared = active & valid & (paired > -110)
+    if not silent and np.count_nonzero(shared) < 5:
+        return result
+    gain = 0. if silent else float(np.median((paired - a)[shared]))
+    loss = a + gain - paired
+    mask = active & valid & (loss >= attenuation_db)
+    result.update(status="measured", gain_db=None if silent else round(gain, 2), offsets_ms=lags)
+    def voiced_checker(x, sr, starts_, width_):
+        window = np.hanning(width_)
+        hz = np.fft.rfftfreq(width_, 1. / sr)
+        band = (hz >= 65.) & (hz <= 2400.)
+        def check(i):
+            frame = x[starts_[i]:starts_[i]+width_]
+            spec = np.abs(np.fft.rfft(window * (frame - np.mean(frame)))) ** 2
+            total = np.sum(spec)
+            voiced = spec[band]
+            return (total > 1e-14 and len(voiced) >= 4 and np.sum(voiced) >= .5 * total
+                    and np.sum(np.partition(voiced, -4)[-4:]) >= .40 * total)
+        return check
+
+    ref_voiced = voiced_checker(ref, ref_sr, starts, width)
+    for i in np.flatnonzero(mask):
+        if not (silent or anchored[i]):
+            # Guard ambiguous onsets, tails, pauses, and quiet->loud transitions.
+            pad = 20
+            if (i < pad or i + pad >= n or np.min(a[i-pad:i+pad+1]) + gain - paired[i] < attenuation_db):
+                mask[i] = False
+                continue
+        # Broad-band breath/frication alone is insufficient.
+        mask[i] = ref_voiced(i)
+    if recovery_intervals:
+        out_voiced = voiced_checker(out, out_sr, b_starts, b_width)
+        for span in recovery_intervals:
+            lo = max(0, int(np.ceil((span["start_sec"] - start_sec)*100 - 1e-6)))
+            hi = min(n, int(np.floor((span["end_sec"] - start_sec - .03)*100 + 1e-6))+1)
+            idx = np.arange(lo, hi)
+            idx = idx[active[idx] & valid[idx]]
+            # Absence of newly flagged losses is NOT proof of recovery: require
+            # voiced, level-matched output within the originally damaged span.
+            hits = sum(abs(loss[i]) <= 8. and out_voiced(ids[i]) for i in idx)
+            result["recovered"].append(bool(len(idx) >= 5 and hits >= .75 * max(hi-lo, 1)))
+    edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+    for lo, stop in edges.reshape(-1, 2):
+        dur = (stop - lo - 1) * 10 + 30
+        if dur >= min_support_ms:
+            attenuation = float(np.median(loss[lo:stop]))
+            result["intervals"].append({
+                "start_sec": round(start_sec + lo * .01, 4),
+                "end_sec": round(start_sec + lo * .01 + dur * .001, 4),
+                "duration_ms": int(dur), "relative_loss_db": round(attenuation, 1),
+                # Qualitative strength of the acoustic evidence, not probability.
+                "confidence": "high" if attenuation >= 24 and (silent or anchored[lo:stop].all()) else "moderate",
+            })
+    return result
+
+
 def evaluate_candidate(
     path: Path | str,
     duration: float,
@@ -490,6 +628,7 @@ def evaluate_candidate(
     phrase: dict[str, Any] | None = None,
     action: str = "",
     is_lyric_edit: bool = False,
+    automatic: bool = False,
 ) -> dict[str, Any]:
     """Structured candidate safety check unified across auto, manual, preview, adopt, and export.
 
@@ -593,7 +732,8 @@ def evaluate_candidate(
                 a_raw = src.read(max(1, round(p_dur * src.samplerate)), dtype="float32", always_2d=True)
                 a_mono = a_raw.mean(axis=1)
                 a_rms = float(np.sqrt(np.mean(a_mono ** 2))) if len(a_mono) else 0.0
-                a_levels = _levels(a_mono, src.samplerate)
+                a_sr = src.samplerate
+                a_levels = _levels(a_mono, a_sr)
             b_levels = _levels(wav, sr)
             count = min(len(a_levels), len(b_levels))
             metrics["a_rms"] = round(a_rms, 6)
@@ -624,6 +764,12 @@ def evaluate_candidate(
                         a_needs_review=a_needs_review,
                         a_reason=a_review_reason,
                     )
+            if automatic:
+                local = vocal_dropout_evidence(a_mono, a_sr, wav, sr, start_sec=p_start)
+                metrics["a_to_candidate_integrity"] = local
+                if local["intervals"]:
+                    return _reject("new_dropout", "自动候选在直出 A 的有声区出现新增局部失声。",
+                                   a_needs_review=a_needs_review, a_reason=a_review_reason)
         except (OSError, RuntimeError, ValueError) as exc:
             a_needs_review = True
             a_review_reason = f"直出 A 音频回读异常（{exc}），请人工复核该句。"
