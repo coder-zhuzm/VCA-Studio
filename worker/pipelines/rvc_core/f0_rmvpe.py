@@ -60,7 +60,9 @@ def _yin_f0(
     min_lag = max(2, int(sr / fmax))
     max_lag = min(win // 2, int(sr / fmin))
 
-    n_frames = max(1, 1 + max(0, len(audio) - win) // hop)
+    # Match RMVPE centered timestamps for this test-only estimator.
+    n_frames = 1 + len(audio) // hop
+    audio = np.pad(audio, (win // 2, win // 2))
     f0 = np.zeros(n_frames, dtype=np.float32)
     rms_floor = 0.008
 

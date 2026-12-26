@@ -32,6 +32,7 @@ from vca_trace import (
     save_local_trace_slice,
 )
 from worker.pipelines.rvc_core.infer import run_rvc_infer_pipeline
+from worker.pipelines.rvc_core.timeline import ALGORITHM_VERSION, TimelineError, align_conditioning, finish_synthesis
 from worker.vram_guard import VRAMGuard, select_device
 
 ProgressCallback = Callable[[str, float, str, str], None]
@@ -326,6 +327,7 @@ def compute_phrase_cache_key(
 
     canonical = {
         "guide_ver": ver,
+        "rvc_timeline_version": ALGORITHM_VERSION,
         "source_mode": source_mode,
         "phrase_action": phrase_action or source_mode,
         "phrase_id": phrase.get("id"),
@@ -1678,9 +1680,7 @@ def run_svs_render_pipeline(
             from worker.pipelines.rvc_core.faiss_index import retrieve_batch_with_faiss_index
             from worker.pipelines.rvc_core.features import FEATURE_DIM, extract_768_features_batch
             from worker.pipelines.rvc_core.infer import (
-                _apply_protect_blend,
                 _synthesize_with_rvc_v2_net,
-                align_resampled_phrase_length,
                 describe_rvc_backend,
                 match_rms_envelope,
             )
@@ -1712,12 +1712,16 @@ def run_svs_render_pipeline(
 
             if progress_cb:
                 progress_cb("svs_rvc_feat", 45.0, f"批量 ContentVec 提取 {len(guide_audios)} 句 768 维特征（单次加载 GPU）...", "info")
+            feature_info_list: list[dict] = []
             orig_feats_list, feat_backend_name = extract_768_features_batch(
-                guide_audios, TARGET_SR, models_cache_dir=models_cache_dir, device=device
+                guide_audios, TARGET_SR, models_cache_dir=models_cache_dir, device=device, timeline_meta=feature_info_list
             )
             if feat_backend_name:
                 feature_backends_used.add(str(feat_backend_name))
 
+            if len(f0_list) != len(guide_audios) or len(orig_feats_list) != len(guide_audios) or (
+                    feature_info_list and len(feature_info_list) != len(guide_audios)):
+                raise TimelineError("RVC batch lost one or more phrase conditioning streams")
             blended_feats_list = list(orig_feats_list)
             if rvc_index and Path(rvc_index).is_file():
                 if progress_cb:
@@ -1737,6 +1741,8 @@ def run_svs_render_pipeline(
                         expected_dim=FEATURE_DIM,
                         log_fn=(lambda m: progress_cb("svs_rvc_faiss", 62.0, m, "info")) if progress_cb else None,
                     )
+                    if len(sub_blended) != len(idxs):
+                        raise TimelineError("RVC FAISS batch returned an incomplete phrase group")
                     for i_orig, b_feat in zip(idxs, sub_blended):
                         blended_feats_list[i_orig] = b_feat
 
@@ -1756,16 +1762,11 @@ def run_svs_render_pipeline(
                 t_rvc0 = time.perf_counter()
                 pid = str(phrase.get("id") or f"phr_{idx + 1:03d}")
                 try:
-                    orig_f100 = np.repeat(orig_f50, 2, axis=0)
-                    blend_f100 = np.repeat(blend_f50, 2, axis=0)
-                    n_align = max(4, min(len(blend_f100), len(f0)))
-                    if len(blend_f100) < n_align:
-                        blend_f100 = np.pad(blend_f100, ((0, n_align - len(blend_f100)), (0, 0)), mode="edge")
-                        orig_f100 = np.pad(orig_f100, ((0, n_align - len(orig_f100)), (0, 0)), mode="edge")
-                    if len(f0) < n_align:
-                        f0 = np.pad(f0, (0, n_align - len(f0)), mode="edge")
-                    feats_100 = _apply_protect_blend(orig_f100, blend_f100, f0, protect=eff_params["protect"])
-                    f0_100 = f0[: len(feats_100)]
+                    feats_100, f0_100, timeline = align_conditioning(
+                        orig_f50, blend_f50, f0, source_samples=len(guide_wav), source_sr=TARGET_SR,
+                        protect=eff_params["protect"], feature_backend=feat_backend_name, f0_backend=f0_backend_name,
+                        feature_info=feature_info_list[i_item] if feature_info_list else None,
+                    )
 
                     p_start_f = float(phrase.get("start") or 0.0)
                     p_end_f = float(phrase.get("end") or (p_start_f + len(guide_wav) / float(TARGET_SR)))
@@ -1776,24 +1777,27 @@ def run_svs_render_pipeline(
                         )
                         peak_vram_gb = max(peak_vram_gb, float(phrase_peak_vram_gb or 0.0))
                         rvc_b = rvc_meta["backend"]
-                        synth, aligned_span = align_resampled_phrase_length(
-                            synth,
-                            src_sr=int(model_sr),
-                            target_sr=TARGET_SR,
-                            start_sec=p_start_f,
-                            end_sec=p_end_f,
-                        )
+                        synth = finish_synthesis(synth, int(model_sr), timeline)
+                        start_sample = round(p_start_f * TARGET_SR)
+                        end_sample = round(p_end_f * TARGET_SR)
+                        span_n = end_sample - start_sample
+                        # The guide producer and phrase boundary independently round time.
+                        # Larger discrepancies are not an invitation to silence-pad a phrase.
+                        if span_n <= 0 or abs(span_n - len(guide_wav)) > 1:
+                            raise TimelineError(f"RVC phrase/guide duration mismatch: {span_n} vs {len(guide_wav)} samples")
+                        aligned_span = {"sr": TARGET_SR, "start_sample": start_sample,
+                                        "end_sample_exclusive": end_sample, "frames": span_n, "rvc_timeline": timeline}
                     elif _allow_test_fallback() and not require_rvc:
                         synth = guide_wav
                         rvc_b = "test_fallback_bypass"
                     else:
                         raise ValueError(f"无效的 RVC v2 权重文件，无法执行声码器合成: {rvc_ckpt}")
 
-                    if len(synth) > len(guide_wav):
-                        synth = synth[: len(guide_wav)]
-                    elif len(synth) < len(guide_wav):
-                        synth = np.pad(synth, (0, len(guide_wav) - len(synth)))
                     synth = match_rms_envelope(guide_wav, synth, TARGET_SR, rms_mix_rate=eff_params["rms_mix_rate"])
+                    if aligned_span:
+                        if len(synth) < span_n:  # one physical-end sample from independent rounding
+                            synth = np.pad(synth, (0, 1), mode="edge")
+                        synth = synth[:span_n]
                     peak = float(np.max(np.abs(synth)) + 1e-9)
                     if peak > 0.98:
                         synth = (synth / peak * 0.98).astype(np.float32)

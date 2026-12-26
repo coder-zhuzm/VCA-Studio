@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +24,7 @@ from worker.vram_guard import VRAMGuard, select_device
 from .f0_rmvpe import extract_f0_rmvpe
 from .faiss_index import retrieve_with_faiss_index
 from .features import FEATURE_DIM, extract_768_features
+from .timeline import TimelineError, align_conditioning, finish_synthesis, protect_blend as _apply_protect_blend
 
 ProgressCallback = Callable[[str, float, str, str], None]
 
@@ -98,7 +100,7 @@ def match_rms_envelope(
         return target.astype(np.float32)
 
     n = min(len(source), len(target))
-    win = max(64, int(sr * 0.04))
+    win = min(n, max(64, int(sr * 0.04)))
     kernel = np.ones(win, dtype=np.float32) / win
     src_rms = np.sqrt(np.convolve(source[:n] ** 2, kernel, mode="same") + 1e-8)
     tgt_rms = np.sqrt(np.convolve(target[:n] ** 2, kernel, mode="same") + 1e-8)
@@ -131,10 +133,15 @@ def align_resampled_phrase_length(
     end_sample = max(start_sample + 1, int(round(max(float(start_sec), float(end_sec)) * t_sr)))
     target_len = end_sample - start_sample
 
+    # Compatibility helper for callers already supplying phrase-local audio.
+    # A partial 10 ms synthesis tick may be trimmed; at most one sample may
+    # be missing due to independent timestamp rounding, never a whole lost span.
+    if not arr.size or len(arr) < target_len - 1 or len(arr) - target_len >= (t_sr + 99) // 100:
+        raise TimelineError(f"phrase duration mismatch: expected {target_len} samples, got {len(arr)}")
     if len(arr) > target_len:
         arr = arr[:target_len]
     elif len(arr) < target_len:
-        arr = np.pad(arr, (0, target_len - len(arr))).astype(np.float32)
+        arr = np.pad(arr, (0, target_len - len(arr)), mode="edge").astype(np.float32)
 
     return arr.astype(np.float32), {
         "sr": t_sr,
@@ -142,26 +149,6 @@ def align_resampled_phrase_length(
         "end_sample_exclusive": end_sample,
         "frames": target_len,
     }
-
-
-def _apply_protect_blend(
-    orig_feats_100: np.ndarray,
-    blended_feats_100: np.ndarray,
-    f0_100: np.ndarray,
-    protect: float,
-) -> np.ndarray:
-    """Protect voiceless consonants & breaths (f0 < 1 Hz) matching official RVC v2 formula:
-    unvoiced = protect * blended + (1 - protect) * orig (protect=0.33 preserves 67% original breaths).
-    """
-    p = float(np.clip(protect, 0.0, 0.5))
-    if p >= 0.499:
-        return blended_feats_100
-    n = min(len(orig_feats_100), len(blended_feats_100), len(f0_100))
-    out = blended_feats_100[:n].copy()
-    unvoiced = f0_100[:n] < 1.0
-    if np.any(unvoiced):
-        out[unvoiced] = p * out[unvoiced] + (1.0 - p) * orig_feats_100[:n][unvoiced]
-    return out
 
 
 def _synthesize_with_rvc_v2_net(
@@ -270,6 +257,7 @@ def run_rvc_infer_pipeline(
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Run RVC v2 48k voice conversion with RMVPE + ContentVec 768-dim + FAISS + NSF-HiFiGAN."""
+    started = time.perf_counter()
     input_path = Path(str(payload["input_path"])).expanduser().resolve()
     if not input_path.is_file():
         raise FileNotFoundError(f"RVC 推理输入音频不存在: {input_path}")
@@ -295,6 +283,7 @@ def run_rvc_infer_pipeline(
         progress_cb("rvc_load", 10.0, "加载人声干声并统一采样率至 48kHz...", "info")
 
     audio, sr = sf.read(str(input_path), dtype="float32")
+    native_samples, native_sr = len(audio), int(sr)
     if audio.ndim > 1:
         audio = np.mean(audio, axis=1)
     if sr != target_sr:
@@ -320,7 +309,8 @@ def run_rvc_infer_pipeline(
 
     if progress_cb:
         progress_cb("rvc_features", 50.0, "提取 768 维声学特征...", "info")
-    orig_feats_50, feat_backend = extract_768_features(audio, sr, models_cache_dir=models_cache_dir, device=device)
+    feature_info: dict = {}
+    orig_feats_50, feat_backend = extract_768_features(audio, sr, models_cache_dir=models_cache_dir, device=device, timeline_meta=feature_info)
 
     feats_50 = orig_feats_50
     faiss_meta: dict[str, Any] = {"applied": False}
@@ -346,20 +336,11 @@ def run_rvc_infer_pipeline(
     if progress_cb:
         progress_cb("rvc_synth", 80.0, f"执行 RVC v2 ({target_sr // 1000}k) 声码器推理合成...", "info")
 
-    # Upsample 50Hz features -> 100Hz to align with 10ms F0 & 48k/40k hop
-    orig_feats_100 = np.repeat(orig_feats_50, 2, axis=0)
-    blended_feats_100 = np.repeat(feats_50, 2, axis=0)
-    n_align = min(len(blended_feats_100), len(f0))
-    if n_align < 4:
-        n_align = max(len(blended_feats_100), len(f0), 4)
-        if len(blended_feats_100) < n_align:
-            blended_feats_100 = np.pad(blended_feats_100, ((0, n_align - len(blended_feats_100)), (0, 0)), mode="edge")
-            orig_feats_100 = np.pad(orig_feats_100, ((0, n_align - len(orig_feats_100)), (0, 0)), mode="edge")
-        if len(f0) < n_align:
-            f0 = np.pad(f0, (0, n_align - len(f0)), mode="edge")
-
-    feats_100 = _apply_protect_blend(orig_feats_100, blended_feats_100, f0, protect=protect)
-    f0_100 = f0[: len(feats_100)]
+    feats_100, f0_100, timeline = align_conditioning(
+        orig_feats_50, feats_50, f0, source_samples=len(audio), source_sr=sr, protect=protect,
+        feature_backend=feat_backend, f0_backend=f0_backend, feature_info=feature_info,
+    )
+    timeline.update(input_samples=native_samples, input_sr=native_sr)
 
     rvc_meta = describe_rvc_backend(device, use_fp16)
     synth_backend = "pitch_shift_fallback"
@@ -378,10 +359,10 @@ def run_rvc_infer_pipeline(
             use_fp16=use_fp16,
             sid=int(payload.get("sid") or 0),
         )
-        if model_sr != sr:
-            gcd = int(np.gcd(model_sr, sr))
-            synthesized = signal.resample_poly(synthesized, sr // gcd, model_sr // gcd).astype(np.float32)
+        synthesized = finish_synthesis(synthesized, model_sr, timeline)
         synth_backend = "rvc_v2_nsf_hifigan"
+    except TimelineError:
+        raise
     except Exception as exc:
         if not _allow_test_fallback():
             raise RuntimeError(f"RVC v2 声码器推理失败 ({checkpoint_path.name}): {exc}") from exc
@@ -393,12 +374,8 @@ def run_rvc_infer_pipeline(
         stereo = np.stack([audio, audio], axis=0)
         synthesized = pitch_shift_audio(stereo, sr, f0_up_key)[0]
 
-    # Trim/pad to match source duration and blend source RMS envelope
-    if len(synthesized) > len(audio):
-        synthesized = synthesized[: len(audio)]
-    elif len(synthesized) < len(audio):
-        synthesized = np.pad(synthesized, (0, len(audio) - len(synthesized)))
-
+    if len(synthesized) != len(audio):
+        raise TimelineError(f"RVC output/source lengths differ: {len(synthesized)} vs {len(audio)}")
     synthesized = match_rms_envelope(audio, synthesized, sr, rms_mix_rate=rms_mix_rate)
 
     peak = float(np.max(np.abs(synthesized)) + 1e-9)
@@ -423,6 +400,8 @@ def run_rvc_infer_pipeline(
         "feature_backend": feat_backend,
         "peak_vram_gb": round(peak_vram_gb, 3),
         "faiss": faiss_meta,
+        "timeline": timeline,
+        "elapsed_sec": round(time.perf_counter() - started, 6),
         "params": {
             "f0_up_key": f0_up_key,
             "index_rate": index_rate,
