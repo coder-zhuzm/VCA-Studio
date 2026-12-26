@@ -536,53 +536,52 @@ def create_app(
             repo.set_setting("offline_mode", bool(req.offline_mode))
         return api_get_settings()
 
-    @app.get("/api/lyrics/search")
-    def api_search_lyrics(
-        q: str = Query(...),
-        source: str = Query("auto"),
-        api_key: str = Query(""),
-    ) -> dict[str, Any]:
+    def _lyrics_key(request: Request) -> str:
         from app.services.offline_manifest import is_offline_mode
 
-        if is_offline_mode(repo.get_settings()):
-            raise HTTPException(
-                status_code=503,
-                detail="离线模式已启用，已禁止在线搜词。请直接粘贴本地歌词或 LRC 文本。",
-            )
-        from app.services.lyric_lookup import search_songs
+        settings = repo.get_settings()
+        if is_offline_mode(settings):
+            raise HTTPException(503, "离线模式已启用，已禁止在线搜词和拉取歌词。请粘贴本地 LRC。")
+        if "api_key" in request.query_params or "key" in request.query_params:
+            raise HTTPException(400, "请在本机设置中保存密钥，不要在网址中传递。")
+        key = str(settings.get("yaohud_api_key") or "").strip()
+        if not key:
+            raise HTTPException(400, "请先配置妖狐 API Key")
+        return key
 
-        key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
+    @app.get("/api/lyrics/search")
+    def api_search_lyrics(
+        request: Request, q: str = Query(...), source: str = Query("auto"),
+        artist: str = Query(""), duration: float | None = Query(None),
+    ) -> dict[str, Any]:
+        from app.services.lyric_lookup import LookupError, search_songs
+
+        key = _lyrics_key(request)
         try:
-            songs = search_songs(q, key, source=source)
+            songs = search_songs(q, key, source=source, artist=artist, duration=duration)
             return {"ok": True, "songs": songs}
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"歌词搜索接口异常: {exc}")
+            raise HTTPException(400, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except Exception:
+            raise HTTPException(502, "歌词搜索失败；请稍后重试。") from None
 
     @app.get("/api/lyrics/fetch")
     def api_fetch_lyrics(
-        mid: str = Query(...),
-        source: str = Query("qq"),
-        api_key: str = Query(""),
+        request: Request, mid: str = Query(...), source: str = Query("qq"),
     ) -> dict[str, Any]:
-        from app.services.offline_manifest import is_offline_mode
+        from app.services.lyric_lookup import LookupError, fetch_lrc
 
-        if is_offline_mode(repo.get_settings()):
-            raise HTTPException(
-                status_code=503,
-                detail="离线模式已启用，已禁止在线拉取歌词。请直接粘贴本地歌词或 LRC 文本。",
-            )
-        from app.services.lyric_lookup import fetch_lrc
-
-        key = api_key.strip() or str(repo.get_settings().get("yaohud_api_key") or "")
+        key = _lyrics_key(request)
         try:
-            res = fetch_lrc(mid, key, source=source)
-            return {"ok": True, **res}
+            return {"ok": True, **fetch_lrc(mid, key, source=source)}
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"歌词拉取失败: {exc}")
+            raise HTTPException(400, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except Exception:
+            raise HTTPException(502, "歌词拉取失败；请稍后重试。") from None
 
     # ------------------------------------------------------------------
     # Compute Nodes
