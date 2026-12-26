@@ -42,6 +42,10 @@ _CREDIT_LINE_RE = re.compile(
 )
 
 
+class InvalidSelection(ValueError):
+    """Locally validated user input; safe to show the fixed message."""
+
+
 class LookupError(RuntimeError):
     """Only locally authored user-safe messages may cross the API boundary."""
 
@@ -68,7 +72,7 @@ def _fail_status(status: int) -> LookupError:
 def _request(path: str, key: str, **params) -> Any:
     global _LAST_CALL_TS
     if path not in _PATHS:
-        raise ValueError("不支持的歌词接口")
+        raise InvalidSelection("不支持的歌词接口")
     deadline = _DEADLINE.get() or (time.monotonic() + 15.0)
     # Bound queue time and space request starts, including failed attempts.
     if not _RATE_LOCK.acquire(timeout=max(0.0, min(2.0, deadline - time.monotonic()))):
@@ -175,8 +179,7 @@ def _list_data(path: str, key: str, query: str, size: int) -> list:
     return items
 
 
-def _candidates(path: str, key: str, src: str, query: str, limit: int) -> list[dict]:
-    items = _list_data(path, key, query, limit)
+def _rows(items: list, src: str) -> list[tuple[dict, int | None]]:
     rows = []
     for raw in items:
         if not isinstance(raw, dict):
@@ -193,13 +196,21 @@ def _candidates(path: str, key: str, src: str, query: str, limit: int) -> list[d
         ordinal = raw.get("n")
         ordinal = int(ordinal) if re.fullmatch(r"[1-9]\d{0,2}", str(ordinal)) else None
         rows.append((row, ordinal))
+    return rows
+
+
+def _candidates(path: str, key: str, src: str, query: str, limit: int) -> list[dict]:
+    items = _list_data(path, key, query, limit)
+    rows = _rows(items, src)
     counts = collections.Counter(_identity(row) for row, _ in rows)
     ords = collections.Counter(n for _, n in rows)
     result, seen = [], set()
     for row, n in rows:
         identity = _identity(row)
         if not row["mid"] and src == "wy" and n and all(identity) and counts[identity] == ords[n] == 1:
-            row["mid"] = _register((path, query, n, identity))
+            row["mid"] = _register((path, query, limit, n, identity))
+        if any(_has_secret(row[k], key) for k in ("title", "album", "singer", "mid")):
+            raise _fail_status(502)
         if row["mid"] and row["mid"] not in seen:
             result.append(row)
             seen.add(row["mid"])
@@ -229,13 +240,13 @@ def _rank(c: dict, title: str, artist: str, duration: float | None):
 def search_songs(query: str, api_key: str, *, source="qq", limit=10, artist="", duration=None):
     q, key = (query or "").strip(), (api_key or "").strip()
     if not q or len(q) > 160 or len(artist) > 160:
-        raise ValueError("请输入有效歌名或歌手名（最多 160 字符）")
+        raise InvalidSelection("请输入有效歌名或歌手名（最多 160 字符）")
     if not key:
-        raise ValueError("请先配置妖狐 API Key")
+        raise InvalidSelection("请先配置妖狐 API Key")
     if source not in {*_SEARCH, "auto"}:
-        raise ValueError("不支持的搜索来源")
+        raise InvalidSelection("不支持的搜索来源")
     if duration is not None and _seconds(duration) is None:
-        raise ValueError("时长须为有效秒数")
+        raise InvalidSelection("时长须为有效秒数")
     limit = max(1, min(20, int(limit)))
     t = _DEADLINE.set(time.monotonic() + 20)
     try:
@@ -291,6 +302,11 @@ def parse_lrc_lines(lrc_text: str) -> list[dict[str, Any]]:
             for ms, text in sorted(entries, key=lambda pair: pair[0])]
 
 
+def _has_secret(value: str, key: str) -> bool:
+    # Only inspect outbound fields. Some catalog JSON includes ignored URLs with keys.
+    return key in value if len(key) >= 4 else key == value
+
+
 def _lrc_value(data) -> str:
     if isinstance(data, dict):
         data = data.get("lrc") or data.get("lyric")
@@ -315,16 +331,22 @@ def _canonical(lines) -> str:
 def fetch_lrc(mid: str, api_key: str, *, source="qq") -> dict[str, Any]:
     mid, key = (mid or "").strip(), (api_key or "").strip()
     if source not in {"qq", "wy", "kw", "kg", "mg"}:
-        raise ValueError("不支持的歌词来源")
+        raise InvalidSelection("不支持的歌词来源")
     if not key:
-        raise ValueError("请先配置妖狐 API Key")
+        raise InvalidSelection("请先配置妖狐 API Key")
     lines = []
     if source == "wy" and mid.startswith("pick:"):
         with _PICK_LOCK:
             expiry, selection = _PICKS.get(mid, (0, None))
         if not selection or expiry <= time.monotonic():
             raise LookupError(409, "候选已过期，请重新搜索并选择版本。")
-        path, query, ordinal, expected = selection
+        path, query, size, ordinal, expected = selection
+        # The same index can move or acquire a duplicate after search. Check the
+        # current catalog independently AND check the detail identity below.
+        current = _rows(_list_data(path, key, query, size), "wy")
+        by_ordinal = [_identity(row) for row, n in current if n == ordinal]
+        if by_ordinal != [expected] or sum(_identity(row) == expected for row, _ in current) != 1:
+            raise LookupError(409, "候选顺序或版本已发生变化；请重新搜索。")
         # Fetch only the documented JSON object. Never request an audio URL from it.
         data = _request(path, key, msg=query, n=ordinal)
         if not isinstance(data, dict) or _identity({
@@ -335,7 +357,7 @@ def fetch_lrc(mid: str, api_key: str, *, source="qq") -> dict[str, Any]:
         lines = _timed(data.get("lrctxt"))
     else:
         if not _ident(mid):
-            raise ValueError("无效歌曲 ID，请勿填写链接或搜索序号。")
+            raise InvalidSelection("无效歌曲 ID，请勿填写链接或搜索序号。")
         if source == "qq":
             try:
                 lines = _timed(_lrc_value(_request(_QQ, key, type="lrc", mid=mid, format="json")))
@@ -346,5 +368,7 @@ def fetch_lrc(mid: str, api_key: str, *, source="qq") -> dict[str, Any]:
             lines = _timed(_lrc_value(_request(_LRC, key, type=source, mid=mid)))
     if not lines:
         raise LookupError(422, "未返回带时间戳的歌词；请换一个版本或粘贴本地 LRC。")
+    if _has_secret(mid, key) or any(_has_secret(line["text"], key) for line in lines):
+        raise _fail_status(502)
     return {"mid": mid, "source": source, "lrc_text": _canonical(lines),
             "lines": lines, "line_count": len(lines)}

@@ -554,13 +554,13 @@ def create_app(
         request: Request, q: str = Query(...), source: str = Query("auto"),
         artist: str = Query(""), duration: float | None = Query(None),
     ) -> dict[str, Any]:
-        from app.services.lyric_lookup import LookupError, search_songs
+        from app.services.lyric_lookup import InvalidSelection, LookupError, search_songs
 
         key = _lyrics_key(request)
         try:
             songs = search_songs(q, key, source=source, artist=artist, duration=duration)
             return {"ok": True, "songs": songs}
-        except ValueError as exc:
+        except InvalidSelection as exc:
             raise HTTPException(400, str(exc)) from None
         except LookupError as exc:
             raise HTTPException(exc.status, str(exc)) from None
@@ -571,12 +571,12 @@ def create_app(
     def api_fetch_lyrics(
         request: Request, mid: str = Query(...), source: str = Query("qq"),
     ) -> dict[str, Any]:
-        from app.services.lyric_lookup import LookupError, fetch_lrc
+        from app.services.lyric_lookup import InvalidSelection, LookupError, fetch_lrc
 
         key = _lyrics_key(request)
         try:
             return {"ok": True, **fetch_lrc(mid, key, source=source)}
-        except ValueError as exc:
+        except InvalidSelection as exc:
             raise HTTPException(400, str(exc)) from None
         except LookupError as exc:
             raise HTTPException(exc.status, str(exc)) from None

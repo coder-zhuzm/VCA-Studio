@@ -210,3 +210,33 @@ def test_lrc_ignores_metadata_bom_and_handles_negative_offset():
     assert [(row["start"], row["text"]) for row in svc.parse_lrc_lines(
         "\ufeff[ti:测试]\n[offset:-25]\n[00:01.2][00:02.345]片段甲\n[00:00.20]制作：人\n[00:66.0]无效"
     )] == [(1.225, "片段甲"), (2.37, "片段甲")]
+
+
+@pytest.mark.parametrize("change", ["reordered", "new_duplicate"])
+def test_new_wy_catalog_change_blocks_before_detail(change, mock_provider):
+    hits = []
+    def upstream(path, p):
+        assert "n" not in p, "must not request detail after ambiguity/change"
+        original = {"n": 4, "name": "测试版", "singer": "甲", "album": "样本"}
+        hits.append(path)
+        if len(hits) == 1:
+            return {"songs": [original]}
+        return {"songs": ([{**original, "n": 2}] if change == "reordered" else [original, {**original, "n": 9}])}
+    mock_provider(upstream)
+    item = svc.search_songs("测试版", KEY, source="wy")[0]
+    with pytest.raises(svc.LookupError) as err:
+        svc.fetch_lrc(item["mid"], KEY, source="wy")
+    assert err.value.status == 409 and len(hits) == 2
+
+
+@pytest.mark.parametrize("mode", ["unexpected_value_error", "echo_key"])
+def test_no_key_returned_even_if_upstream_repeats_it(mode, tmp_path, mock_provider):
+    def upstream(path, p):
+        if mode == "unexpected_value_error":
+            raise ValueError("bad url?key=" + KEY)
+        return {"lrc": "[01:01.23]" + KEY}
+    mock_provider(upstream)
+    client = api(tmp_path)
+    client.put("/api/settings", json={"yaohud_api_key": KEY, "offline_mode": False})
+    res = client.get("/api/lyrics/fetch", params={"source": "mg", "mid": "123456"})
+    assert res.status_code == 502 and KEY not in res.text
