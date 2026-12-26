@@ -864,6 +864,13 @@ class V3CoverOrchestrator:
             if not lead_dry or not Path(lead_dry).is_file():
                 raise FileNotFoundError("缺少干声输入，无法执行基础换声（禁止使用全曲混音替代）")
 
+            if artifacts.get("library_reused_stems"):
+                from vca_trace import file_sha256_digest
+
+                expected = artifacts.get("library_input_sha256")
+                if not expected or file_sha256_digest(lead_dry, prefix_len=0) != expected:
+                    raise ValueError("曲库导唱缺少已验证的版本或内容已变更，已停止换声。请从已核对的曲库版本重新创建任务。")
+
             direct_a = v3_dir / "direct_vocal_a.wav"
             tmp_a = direct_a.with_suffix(".tmp.wav")
             model = self.repo.get_model(cover["model_id"]) if cover.get("model_id") else None
