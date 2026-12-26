@@ -1,3 +1,4 @@
+import { LyricsKeySettings } from '../components/LyricsLookup'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
   ArrowLeftRight,
@@ -293,6 +294,8 @@ export function V3Layout({ children }: { children: React.ReactNode }) {
                   }}
                 />
               </div>
+
+              <LyricsKeySettings />
 
               {/* Tiered Offline Capability Summary */}
               {offlineStatus && (

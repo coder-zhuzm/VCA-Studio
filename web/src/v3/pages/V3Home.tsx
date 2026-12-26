@@ -1,3 +1,4 @@
+import { LyricsLookup, lyricTitleSeed } from '../../components/LyricsLookup'
 import * as Collapsible from '@radix-ui/react-collapsible'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
@@ -57,6 +58,7 @@ interface StagedAudio {
 export function V3Home() {
   const navigate = useNavigate()
   const {
+    offlineStatus,
     models,
     selectedModelId,
     preset,
@@ -249,6 +251,7 @@ export function V3Home() {
     })
     setStagedFiles([])
     setAccompaniment(null)
+    setLyricsText('')
   }
 
   const handleEnqueue = async () => {
@@ -280,7 +283,6 @@ export function V3Home() {
       }
       // Stay on Home, preserve selected model, clear current input per spec 02
       clearStaged()
-      setLyricsText('')
       setLyricsOpen(false)
       setFeedback({
         kind: 'success',
@@ -621,12 +623,14 @@ export function V3Home() {
                       onClick={() => fileInputRef.current?.click()}
                       className="cursor-pointer text-xs text-[#8b94ab] hover:text-white"
                     >
-                      替换音频
+                      继续添加音频
                     </button>
                     <button
                       type="button"
                       aria-label="清空已选音频"
-                      onClick={clearStaged}
+                      onClick={() => {
+                        if (!lyricsText.trim() || window.confirm('清空已选音频，同时移除这首歌的歌词？')) clearStaged()
+                      }}
                       className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[#7c859c] hover:bg-[#1f2433] hover:text-white"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -718,6 +722,15 @@ export function V3Home() {
                   transition={{ duration: 0.2 }}
                   className="overflow-hidden"
                 >
+                  <LyricsLookup
+                    key={primaryStaged?.id ?? 'no-track'}
+                    seed={lyricTitleSeed(primaryStaged?.filename)}
+                    duration={primaryStaged?.durationSec}
+                    offline={offlineStatus?.offline_mode ?? true}
+                    currentText={lyricsText}
+                    onApply={setLyricsText}
+                  />
+                  {stagedFiles.length > 1 && <p className="text-xs text-[#9aa4bd]">本次填写的歌词仅用于第一首。</p>}
                   <textarea
                     rows={3}
                     value={lyricsText}

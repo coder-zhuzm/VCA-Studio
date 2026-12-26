@@ -242,8 +242,13 @@ export function subscribeJobs(onUpdate: (job: JobRecord) => void, jobId?: string
 
 export interface AppSettingsInfo {
   has_yaohud_key: boolean
+  offline_mode: boolean
   yaohud_key_preview: string
 }
+
+export type LyricSource = 'qq' | 'wy' | 'kw'
+
+export type LyricFetchSource = LyricSource | 'kg' | 'mg'
 
 export interface LyricSongCandidate {
   n: number
@@ -251,7 +256,9 @@ export interface LyricSongCandidate {
   title: string
   singer: string
   album: string
-  source: 'qq' | 'wy'
+  source: LyricSource
+  duration?: number | null
+  match_reasons?: string[]
 }
 
 export const v2Api = {
@@ -263,13 +270,15 @@ export const v2Api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
-  searchLyrics: (q: string, source: 'auto' | 'qq' | 'wy' = 'auto') =>
-    request<{ ok: boolean; songs: LyricSongCandidate[] }>(
-      `/api/lyrics/search?q=${encodeURIComponent(q)}&source=${encodeURIComponent(source)}`,
-    ),
-  fetchLyrics: (mid: string, source: 'qq' | 'wy' = 'qq') =>
+  searchLyrics: (q: string, source: LyricSource | 'auto', artist: string, duration: number | undefined, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ q, source })
+    if (artist) params.set('artist', artist)
+    if (duration && Number.isFinite(duration) && duration > 0) params.set('duration', String(duration))
+    return request<{ ok: boolean; songs: LyricSongCandidate[] }>(`/api/lyrics/search?${params}`, { signal })
+  },
+  fetchLyrics: (mid: string, source: LyricFetchSource, signal?: AbortSignal) =>
     request<{ ok: boolean; mid: string; source: string; lrc_text: string; line_count: number }>(
-      `/api/lyrics/fetch?mid=${encodeURIComponent(mid)}&source=${encodeURIComponent(source)}`,
+      `/api/lyrics/fetch?${new URLSearchParams({ mid, source })}`, { signal },
     ),
 
   // Compute Nodes

@@ -1,3 +1,4 @@
+import { LyricsLookup } from '../components/LyricsLookup'
 import {
   Alert,
   Button,
@@ -22,10 +23,8 @@ import {
 } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import {
-  type AppSettingsInfo,
   type DaoziWarning,
   type JobRecord,
-  type LyricSongCandidate,
   type ModelRecord,
   type PitchAdvice,
   type ProjectRecord,
@@ -53,13 +52,6 @@ export function Workbench() {
   const [selectedPhraseId, setSelectedPhraseId] = useState<string | null>(null)
   const [lyricDrafts, setLyricDrafts] = useState<Record<string, string>>({})
   const [rawLyricsHint, setRawLyricsHint] = useState('')
-  const [settingsInfo, setSettingsInfo] = useState<AppSettingsInfo | null>(null)
-  const [yaohudKeyInput, setYaohudKeyInput] = useState('')
-  const [showKeyConfig, setShowKeyConfig] = useState(false)
-  const [songQuery, setSongQuery] = useState('')
-  const [songCandidates, setSongCandidates] = useState<LyricSongCandidate[]>([])
-  const [searchingLyrics, setSearchingLyrics] = useState(false)
-  const [fetchingMid, setFetchingMid] = useState<string>('')
   const [daoziWarnings, setDaoziWarnings] = useState<DaoziWarning[]>([])
   const [pitchAdvice, setPitchAdvice] = useState<PitchAdvice | null>(null)
 
@@ -86,14 +78,12 @@ export function Workbench() {
   selectedPhraseIdRef.current = selectedPhraseId
 
   const loadList = async () => {
-    const [pRes, mRes, sRes] = await Promise.all([
+    const [pRes, mRes] = await Promise.all([
       v2Api.listProjects(),
       v2Api.listModels(),
-      v2Api.getSettings().catch(() => null),
     ])
     setProjects(pRes.projects)
     setModels(mRes.models)
-    if (sRes) setSettingsInfo(sRes.settings)
     if (!projectId && pRes.projects.length > 0) {
       setProjectId(pRes.projects[0].id)
     }
@@ -106,6 +96,7 @@ export function Workbench() {
   const loadProject = async (pid: string) => {
     if (!pid) return
     const isSameProject = loadedProjectIdRef.current === pid
+    if (!isSameProject) setRawLyricsHint('')
     loadedProjectIdRef.current = pid
     const res = await v2Api.getProject(pid)
     setProject(res.project)
@@ -735,131 +726,10 @@ export function Workbench() {
                   className="studio-panel"
                   title="方案 B：改词 / 调音高 / ACE Studio 互通"
                   size="small"
-                  extra={
-                    <Space size={8}>
-                      <Button size="small" onClick={() => setShowKeyConfig((v) => !v)}>
-                        {settingsInfo?.has_yaohud_key ? `Key: ${settingsInfo.yaohud_key_preview}` : '配置搜词 Key'}
-                      </Button>
-                      <Tag color="cyan">进阶精修</Tag>
-                    </Space>
-                  }
+                  extra={<Tag color="cyan">进阶精修</Tag>}
                 >
                   <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                    {showKeyConfig && (
-                      <Space.Compact style={{ width: '100%' }}>
-                        <Input.Password
-                          size="small"
-                          placeholder="输入妖狐 API Key（本地 SQLite 持久化保存）"
-                          value={yaohudKeyInput}
-                          onChange={(e) => setYaohudKeyInput(e.target.value)}
-                        />
-                        <Button
-                          size="small"
-                          type="primary"
-                          onClick={async () => {
-                            if (!yaohudKeyInput.trim()) return
-                            const res = await v2Api.updateSettings({ yaohud_api_key: yaohudKeyInput.trim() })
-                            setSettingsInfo(res.settings)
-                            setYaohudKeyInput('')
-                            setShowKeyConfig(false)
-                            message.success('妖狐 API Key 已保存')
-                          }}
-                        >
-                          保存 Key
-                        </Button>
-                      </Space.Compact>
-                    )}
-
-                    <Space.Compact style={{ width: '100%' }}>
-                      <Input
-                        placeholder="输入歌名/歌手一键拉取官方时间轴 LRC（如：晴天 周杰伦）"
-                        value={songQuery}
-                        onChange={(e) => setSongQuery(e.target.value)}
-                        onPressEnter={async () => {
-                          if (!songQuery.trim()) return
-                          setSearchingLyrics(true)
-                          try {
-                            const res = await v2Api.searchLyrics(songQuery.trim(), 'auto')
-                            setSongCandidates(res.songs)
-                            if (res.songs.length === 0) message.warning('未找到匹配歌曲，可尝试只搜歌名')
-                          } catch (err) {
-                            message.error(String(err))
-                            if (!settingsInfo?.has_yaohud_key) setShowKeyConfig(true)
-                          } finally {
-                            setSearchingLyrics(false)
-                          }
-                        }}
-                      />
-                      <Button
-                        loading={searchingLyrics}
-                        onClick={async () => {
-                          if (!songQuery.trim()) return
-                          setSearchingLyrics(true)
-                          try {
-                            const res = await v2Api.searchLyrics(songQuery.trim(), 'auto')
-                            setSongCandidates(res.songs)
-                            if (res.songs.length === 0) message.warning('未找到匹配歌曲，可尝试只搜歌名')
-                          } catch (err) {
-                            message.error(String(err))
-                            if (!settingsInfo?.has_yaohud_key) setShowKeyConfig(true)
-                          } finally {
-                            setSearchingLyrics(false)
-                          }
-                        }}
-                      >
-                        搜歌查词
-                      </Button>
-                    </Space.Compact>
-
-                    {songCandidates.length > 0 && (
-                      <div
-                        style={{
-                          maxHeight: 130,
-                          overflowY: 'auto',
-                          border: '1px solid #1f2a3d',
-                          borderRadius: 8,
-                          padding: 6,
-                          background: '#0a101b',
-                        }}
-                      >
-                        {songCandidates.slice(0, 6).map((s) => (
-                          <div
-                            key={`${s.source}-${s.mid}`}
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              padding: '4px 6px',
-                              borderBottom: '1px solid #141d2e',
-                            }}
-                          >
-                            <Typography.Text ellipsis style={{ fontSize: 12, maxWidth: '72%' }}>
-                              [{s.source.toUpperCase()}] {s.title} — {s.singer}
-                            </Typography.Text>
-                            <Button
-                              size="small"
-                              type="link"
-                              loading={fetchingMid === s.mid}
-                              onClick={async () => {
-                                setFetchingMid(s.mid)
-                                try {
-                                  const res = await v2Api.fetchLyrics(s.mid, s.source)
-                                  setRawLyricsHint(res.lrc_text)
-                                  message.success(`已拉取 ${res.line_count} 句时间轴 LRC，可直接点下方扒谱对齐`)
-                                } catch (err) {
-                                  message.error(String(err))
-                                } finally {
-                                  setFetchingMid('')
-                                }
-                              }}
-                            >
-                              拉取 LRC
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
+                    <LyricsLookup key={project.id} currentText={rawLyricsHint} onApply={setRawLyricsHint} />
                     <Input.TextArea
                       rows={4}
                       placeholder="支持直接粘贴带 [00:28.97] 时间轴的 LRC 或纯文本歌词（每行一句）；留空则自动语音识别..."

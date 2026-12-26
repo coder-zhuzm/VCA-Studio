@@ -1,0 +1,17 @@
+.lyrics-lookup { margin: 8px 0; padding: 10px; background: #11151e; border: 1px solid #293045; border-radius: 10px; color: #dce2ee; font-size: 13px; }
+.lyrics-lookup button, .lyrics-lookup select, .lyrics-lookup input:not([type=file]) { border: 1px solid #343d54; border-radius: 6px; color: #e1e6f0; background: #1b2030; padding: 5px 9px; font: inherit; }
+.lyrics-lookup button:not(:disabled), .lyrics-lookup select, .lyrics-key summary { cursor: pointer; }
+.lyrics-lookup button:not(:disabled):hover { border-color: #7f8cfa; background: #272e47; }
+.lyrics-lookup button:disabled { opacity: .45; cursor: not-allowed; }
+.lyrics-lookup :focus-visible { outline: 2px solid #8996ff; outline-offset: 2px; }
+.lyrics-lookup p, .lyrics-lookup small { margin: 4px 0; display: block; color: #a8b3c9; font-size: 12px; }
+.lyrics-actions, .lyrics-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.lyrics-fields { margin: 7px 0; }
+.lyrics-fields input { flex: 1 1 112px; min-width: 0; }
+.lyrics-search, .lyrics-preview { border-top: 1px solid #2c3346; margin-top: 9px; padding-top: 8px; }
+.lyrics-key summary { color: #b3b9d1; font-size: 12px; }
+.lyrics-results { list-style: none; margin: 7px 0 0; padding: 0; overflow: auto; max-height: 17rem; }
+.lyrics-results li { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 2px; border-bottom: 1px solid #262d3b; }
+.lyrics-results li div { min-width: 0; overflow-wrap: anywhere; }
+.lyrics-results li button { flex-shrink: 0; }
+.lyrics-preview pre { overflow: auto; max-height: 13rem; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; margin: 7px 0; background: #0c1018; color: #e3e6f0; }
