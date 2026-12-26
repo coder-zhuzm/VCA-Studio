@@ -23,7 +23,7 @@ LRC 的 `[分:秒.小数]` 标记通常是一行开始的时间，不是每个�
 | [聚合歌词](https://api.yaohud.cn/doc/33) | 已知**同平台**曲目 ID 后，按平台与 ID 取歌词。文档列出 QQ、网易、酷狗、咪咕、酷我；它不是跨库搜索，也不能把 QQ 的 ID 当作酷我的 ID。 |
 | [网易免费](https://api.yaohud.cn/doc/32)、[网易会员](https://api.yaohud.cn/doc/48) | 列表可能只给序号而无固定 ID。取详情时复核原候选的歌名、歌手和专辑；数据变化则重新搜索，不将序号当作永久 ID，也不把歌词链接当成文本。 |
 | [酷我](https://api.yaohud.cn/doc/47) | 搜索页可给歌曲 `rid`，用它查询聚合歌词的 `kw` 来源。真实曲目未命中时不会拿同名歌曲的歌词代替。 |
-| [酷狗](https://api.yaohud.cn/doc/83)、咪咕（见[聚合歌词](https://api.yaohud.cn/doc/33)） | 未列入前端的可搜索来源。酷狗文档给多种音质的 hash，未说明与聚合歌词 ID 的对应；咪咕文档仅注明可凭已有 ID 查词，未找到配套搜索。 |
+| [酷狗](https://api.yaohud.cn/doc/83)、咪咕（见[聚合歌词](https://api.yaohud.cn/doc/33)） | 未列入关键词搜索；可展开「按已知曲目 ID 查词」，手动选择酷狗或咪咕并输入确切 ID。酷狗文档给多种音质的 hash，未说明与聚合歌词 ID 的对应；咪咕也未找到配套搜索，不尝试猜测 ID。 |
 | [Apple Music](https://api.yaohud.cn/doc/84)、[Qobuz](https://api.yaohud.cn/doc/110)、[TIDAL](https://api.yaohud.cn/doc/100)、[喜马拉雅](https://api.yaohud.cn/doc/65) | 前三者的多选或曲目元数据未给出本流程可用的时间轴歌词链路；有声内容也不是当前录音版本匹配的来源。不接入。 |
 | [QQ 扫码](https://api.yaohud.cn/doc/109)、[账号信息](https://api.yaohud.cn/doc/91)、[Cookie 刷新](https://api.yaohud.cn/doc/55)、[JSON 卡片](https://api.yaohud.cn/doc/29) | 都不参与歌词匹配。无需 QQ/微信登录、扫码或提交 Cookie。 |
 
