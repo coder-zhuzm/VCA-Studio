@@ -668,7 +668,9 @@ class SineGen(nn.Module):
         self.sampling_rate = samp_rate
         self.voiced_threshold = voiced_threshold
 
-    def forward(self, f0: torch.Tensor, upp: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self, f0: torch.Tensor, upp: int, phase_origin_cycles: float = 0.0
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             f0_buf = f0.unsqueeze(-1)
             fn = torch.multiply(f0_buf, torch.arange(1, self.dim + 1, device=f0.device, dtype=f0.dtype).view(1, 1, -1))
@@ -678,7 +680,11 @@ class SineGen(nn.Module):
             rad_values[:, 0, :] = rad_values[:, 0, :] + rand_ini
             # Upsample phase increments smoothly
             rad_up = F.interpolate(rad_values.transpose(1, 2), scale_factor=float(upp), mode="linear", align_corners=False)
-            phase = torch.cumsum(rad_up, dim=-1) * 2.0 * math.pi
+            cycles = torch.cumsum(rad_up, dim=-1)
+            if phase_origin_cycles:
+                harmonic = torch.arange(1, self.dim + 1, device=fn.device, dtype=cycles.dtype).view(1, -1, 1)
+                cycles = cycles + harmonic * phase_origin_cycles
+            phase = cycles * 2.0 * math.pi
             sines = torch.sin(phase).transpose(1, 2) * self.sine_amp
 
             uv = (f0_buf > self.voiced_threshold).to(f0.dtype)
@@ -705,8 +711,10 @@ class SourceModuleHnNSF(nn.Module):
         self.l_linear = nn.Linear(harmonic_num + 1, 1)
         self.l_tanh = nn.Tanh()
 
-    def forward(self, x: torch.Tensor, upp: int = 1) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        sine_wavs, uv, _ = self.l_sin_gen(x, upp)
+    def forward(
+        self, x: torch.Tensor, upp: int = 1, phase_origin_cycles: float = 0.0
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        sine_wavs, uv, _ = self.l_sin_gen(x, upp, phase_origin_cycles)
         sine_merge = self.l_tanh(self.l_linear(sine_wavs.to(self.l_linear.weight.dtype)))
         return sine_merge, None, None  # type: ignore[return-value]
 
@@ -765,9 +773,10 @@ class GeneratorNSF(nn.Module):
             self.cond = nn.Conv1d(gin_channels, upsample_initial_channel, 1)
 
     def forward(
-        self, x: torch.Tensor, f0: torch.Tensor, g: Optional[torch.Tensor] = None
+        self, x: torch.Tensor, f0: torch.Tensor, g: Optional[torch.Tensor] = None,
+        phase_origin_cycles: float = 0.0,
     ) -> torch.Tensor:
-        har_source, _, _ = self.m_source(f0, self.upp)
+        har_source, _, _ = self.m_source(f0, self.upp, phase_origin_cycles)
         har_source = har_source.transpose(1, 2)
         x = self.conv_pre(x)
         if g is not None:
@@ -890,12 +899,13 @@ class SynthesizerTrnMs768NSFsid(nn.Module):
         pitch: torch.Tensor,
         nsff0: torch.Tensor,
         sid: torch.Tensor,
+        phase_origin_cycles: float = 0.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[torch.Tensor, ...]]:
         g = self.emb_g(sid).unsqueeze(-1)
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
         z = self.flow(z_p, x_mask, g=g, reverse=True)
-        o = self.dec(z * x_mask, nsff0, g=g)
+        o = self.dec(z * x_mask, nsff0, g=g, phase_origin_cycles=phase_origin_cycles)
         return o, x_mask, (z, z_p, m_p, logs_p)
 
     def remove_weight_norm(self) -> None:

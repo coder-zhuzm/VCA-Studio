@@ -165,6 +165,14 @@ def _synthesize_with_rvc_v2_net(
     from .synthesizer import build_rvc_v2_generator, f0_to_coarse, rvc_v2_config_for_sr
 
     state, config_list, model_sr, hop_length = _validate_rvc_v2_ckpt(ckpt)
+    n_frames = len(feats_100)
+    if (feats_100.ndim != 2 or feats_100.shape[1] != FEATURE_DIM or
+            f0_100.shape != (n_frames,) or n_frames < 4):
+        raise ValueError(f"RVC synthesis expects aligned 100 Hz inputs (>=4 frames), got {feats_100.shape}, {f0_100.shape}")
+    if hop_length * 100 != model_sr:
+        raise ValueError(f"RVC synthesis hop {hop_length} incompatible with {model_sr} Hz at 100 frames/s")
+    if not np.all(np.isfinite(f0_100)) or np.any(f0_100 < 0):
+        raise ValueError("RVC synthesis requires finite, non-negative F0")
     is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
     peak_vram_gb = 0.0
 
@@ -180,9 +188,6 @@ def _synthesize_with_rvc_v2_net(
         net_g = net_g.to(device)
         guard.track(net_g)
 
-        n_frames = min(len(feats_100), len(f0_100))
-        feats_100 = feats_100[:n_frames]
-        f0_100 = f0_100[:n_frames]
         pitch_coarse = f0_to_coarse(f0_100)
 
         # Chunk by 1200 frames (12s) with 100 frames (1s) overlap to keep 2060S VRAM < 2GB
@@ -195,16 +200,20 @@ def _synthesize_with_rvc_v2_net(
         win_buf = np.zeros(out_total_samples, dtype=np.float32)
         sid_t = torch.tensor([int(sid)], dtype=torch.long, device=device)
 
+        # NSF integrates F0 to form its carrier. Restarting at zero for every
+        # 11 s step can put adjacent chunks half a cycle apart. Advance by the
+        # *step*, not the chunk length; unvoiced zero-Hz frames add no cycles.
+        phase_origin_cycles = 0.0
         with torch.no_grad():
             for start in range(0, n_frames, step_frames):
+                if start:
+                    step_cycles = f0_100[start-step_frames:start].sum(dtype=np.float64) * hop_length / model_sr
+                    phase_origin_cycles = float((phase_origin_cycles + step_cycles) % 1.0)
                 end = min(n_frames, start + chunk_frames)
                 sub_f = feats_100[start:end]
                 sub_p = pitch_coarse[start:end]
                 sub_pf = f0_100[start:end]
                 nf = end - start
-                if nf < 4:
-                    break
-
                 phone_t = torch.from_numpy(sub_f).unsqueeze(0).to(device)
                 if use_fp16 and is_cuda:
                     phone_t = phone_t.half()
@@ -214,11 +223,15 @@ def _synthesize_with_rvc_v2_net(
                 pitch_t = torch.from_numpy(sub_p).unsqueeze(0).to(device)
                 pitchf_t = torch.from_numpy(sub_pf).unsqueeze(0).to(device).float()
 
-                audio_t, _, _ = net_g.infer(phone_t, lengths_t, pitch_t, pitchf_t, sid_t)
-                chunk_wav = audio_t.squeeze().float().cpu().numpy().astype(np.float32)
+                audio_t, _, _ = net_g.infer(
+                    phone_t, lengths_t, pitch_t, pitchf_t, sid_t, phase_origin_cycles=phase_origin_cycles
+                )
+                if tuple(audio_t.shape) != (1, 1, nf * hop_length):
+                    raise ValueError(f"RVC chunk at frame {start} expected {nf * hop_length} mono samples, got {tuple(audio_t.shape)}")
+                chunk_wav = audio_t[0, 0].float().cpu().numpy()
 
                 s_pos = start * hop_length
-                e_pos = min(out_total_samples, s_pos + len(chunk_wav))
+                e_pos = end * hop_length
                 seg_len = e_pos - s_pos
                 w = np.ones(seg_len, dtype=np.float32)
                 fade = min(overlap_frames * hop_length // 2, seg_len // 4)
