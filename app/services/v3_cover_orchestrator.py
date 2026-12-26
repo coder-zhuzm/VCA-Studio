@@ -26,6 +26,7 @@ import numpy as np
 import soundfile as sf
 
 from app.db.repo import SQLiteRepo, utc_now
+from app.services.v3_attempt_history import group_attempt_history
 
 V3_STAGES: tuple[str, ...] = (
     "prepare",
@@ -976,6 +977,7 @@ class V3CoverOrchestrator:
             lead_dry = resolve_local_dry_vocal(cover, artifacts, proj)
             eff_mode = str(artifacts.get("effective_input_mode") or cover.get("detected_input_mode") or cover.get("input_mode") or "").lower()
             full_mix_path = str(cover.get("source_audio_path") or "") if eff_mode == "full_song" else ""
+            prior_history = group_attempt_history(artifacts.get("auto_attempt_history"))
             ref_res = self._dispatch_worker_stage(
                 job_type="v3_local_refine",
                 payload={
@@ -996,7 +998,7 @@ class V3CoverOrchestrator:
                     "preset": preset,
                     "models_cache_dir": models_cache_dir,
                     "offline_mode": offline_mode,
-                    "prior_attempt_history": artifacts.get("auto_attempt_history") or {},
+                    "prior_attempt_history": prior_history,
                     "prior_attempts_used": int(artifacts.get("auto_attempts_used") or 0),
                     "existing_decisions": (cover.get("decisions") or {}).get("phrases") or {},
                     "cancel_flag_path": str(v3_dir / ".cancelled"),
@@ -1008,7 +1010,7 @@ class V3CoverOrchestrator:
             out_art: dict[str, Any] = {
                 "candidate_manifest": ref_res.get("candidate_manifest") or {},
                 "refine_skipped_reasons": ref_res.get("skipped_reasons") or {},
-                "auto_attempt_history": ref_res.get("attempt_history") or (artifacts.get("auto_attempt_history") or {}),
+                "auto_attempt_history": ref_res.get("attempt_history") or prior_history,
                 "auto_attempts_used": int(ref_res.get("auto_attempts_used", artifacts.get("auto_attempts_used") or 0)),
             }
             if ref_res.get("phrase_traces"):

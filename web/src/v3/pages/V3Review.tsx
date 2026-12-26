@@ -18,7 +18,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import WaveSurfer from 'wavesurfer.js'
-import { type V3CoverRecord, type V3DiagnosticItem, V3ApiError, v3Api } from '../../api/v3'
+import { type V3AutoAttempt, type V3AutoAttemptHistory, type V3CoverRecord, type V3DiagnosticItem, V3ApiError, v3Api } from '../../api/v3'
 import { F0PhraseCanvas } from '../components/F0PhraseCanvas'
 import { V3GhostButton, V3PrimaryButton, formatDuration } from '../components/ui'
 import { cn } from '../lib/cn'
@@ -90,6 +90,26 @@ export function resolveCandidatePlaybackWindow(
     return { start: rawStart, end: rawEnd, isBounded }
   }
   return { start: phrase.start, end: phrase.end, isBounded: false }
+}
+
+// The API normally supplies phrase_review_meta. Keep the fallback for older payloads.
+function latestAttemptRejections(history?: V3AutoAttemptHistory): Map<string, string> {
+  const reasons = new Map<string, string>()
+  const visit = (pid: string, row: V3AutoAttempt) => {
+    if (!pid || !row) return
+    if (row.status === 'accepted' || row.accepted === true) reasons.delete(pid)
+    else if (typeof row.rejection_reason === 'string' && row.rejection_reason.trim()) {
+      reasons.set(pid, row.rejection_reason.trim())
+    }
+  }
+  if (Array.isArray(history)) {
+    for (const row of history) if (row) visit(row.phrase_id, row)
+  } else if (history && typeof history === 'object') {
+    for (const [pid, rows] of Object.entries(history)) {
+      if (Array.isArray(rows)) for (const row of rows) visit(pid, row)
+    }
+  }
+  return reasons
 }
 
 function committedLyrics(cover: V3CoverRecord, phraseId: string): string {
@@ -186,12 +206,7 @@ export function V3Review() {
     const decisionsMap = cover.decisions?.phrases || {}
     const metaMap = cover.phrase_review_meta || {}
     const skippedMap = cover.artifacts?.refine_skipped_reasons || {}
-    const latestHistReject = new Map<string, string>()
-    for (const h of cover.artifacts?.auto_attempt_history || []) {
-      if (h?.phrase_id && !h.accepted && h.rejection_reason) {
-        latestHistReject.set(h.phrase_id, h.rejection_reason)
-      }
-    }
+    const latestHistReject = latestAttemptRejections(cover.artifacts?.auto_attempt_history)
 
     const computeFallbackBucket = (
       pid: string,
@@ -700,7 +715,9 @@ export function V3Review() {
         setNotice(`已为该句生成新候选 B（${ACTION_BADGE[action] || action}），原直出 A 保持只读`)
       } catch (err) {
         if (!mountedRef.current || resingSeqRef.current !== reqSeq) return
-        setActiveSide('A')
+        if (!(action === 'rvc_retry' && err instanceof V3ApiError && err.code === 'accepted_pre_rvc_guide_unavailable')) {
+          setActiveSide('A')
+        }
         handleApiError('单句重做失败', err)
       } finally {
         if (mountedRef.current && resingSeqRef.current === reqSeq) setResinging(false)

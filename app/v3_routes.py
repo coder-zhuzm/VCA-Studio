@@ -27,6 +27,7 @@ from vca_trace import build_audio_checkpoint, file_sha256_digest, is_diagnostics
 from app.db.repo import SQLiteRepo, utc_now
 from app.services.offline_manifest import inspect_offline_capabilities, is_offline_mode
 from app.services.separation_install import MODELS, SeparationInstaller
+from app.services.v3_attempt_history import group_attempt_history
 from app.services.v3_cover_orchestrator import (
     DEFAULT_V3_PRESET,
     V3CoverOrchestrator,
@@ -242,16 +243,13 @@ def classify_cover_phrases(
     cand_manifest = artifacts.get("candidate_manifest") or {}
     preview_takes = artifacts.get("preview_takes") or {}
     skipped_reasons = artifacts.get("refine_skipped_reasons") or {}
-    attempt_history = artifacts.get("auto_attempt_history") or []
-
     latest_reject: dict[str, str] = {}
-    for entry in attempt_history:
-        if not isinstance(entry, dict):
-            continue
-        pid_h = str(entry.get("phrase_id") or "")
-        rej = str(entry.get("rejection_reason") or "").strip()
-        if pid_h and not entry.get("accepted") and rej:
-            latest_reject[pid_h] = rej
+    for pid, entries in group_attempt_history(artifacts.get("auto_attempt_history")).items():
+        for entry in entries:
+            if entry.get("status") == "accepted" or entry.get("accepted") is True:
+                latest_reject.pop(pid, None)  # A successful retry supersedes the failure.
+            elif isinstance(reason := entry.get("rejection_reason"), str) and reason.strip():
+                latest_reject[pid] = reason.strip()
 
     score_phrases = (score or {}).get("phrases") or []
     ordered_ids: list[str] = []
@@ -623,6 +621,48 @@ def _accepted_phrase(cov: dict, pid: str, current: dict) -> dict:
     if rec.get("bounded_edit"):
         snap.update(start=current["start"], end=current["end"])
     return snap
+
+
+def _blocked_rvc_retry(message: str) -> HTTPException:
+    return HTTPException(422, {"code": "accepted_pre_rvc_guide_unavailable", "message": message})
+
+
+def _require_original_retry_source(cov: dict, proj: dict, pid: str, accepted: dict) -> None:
+    """The existing RVC-only worker slices the original lead, never a take-local edited guide."""
+    decision = ((cov.get("decisions") or {}).get("phrases") or {}).get(pid) or {}
+    if decision.get("choice") != "B":
+        return
+
+    def unavailable() -> HTTPException:
+        return _blocked_rvc_retry(
+            "无法验证与已采用歌词对应的整句 RVC 前导唱，已阻止使用原始干声。"
+            "已采用的歌词和音频保持不变；如需新候选，请用当前歌词选择 F0 或 MIDI 重唱。"
+        )
+
+    # Never inspect a mutable latest preview as though it were the accepted B.
+    tid, hint = decision.get("take_id"), decision.get("candidate_wav")
+    if not tid and not hint:
+        raise unavailable()
+    take, _ = _resolve_take_for_phrase(cov, proj, pid, tid, legacy_wav_hint=hint or "")
+    if (take.get("bounded_edit") or take.get("accepted_parent")
+            or not (take.get("score_snapshot") or take.get("lyrics_snapshot"))):
+        # A legacy WAV pointer alone cannot attest which words were sung.
+        raise unavailable()
+
+    from app.services.score_reflow import extract_singable_chars
+
+    direct = ((cov.get("artifacts") or {}).get("direct_phrase_scores") or {}).get(pid) or {}
+    direct_words = extract_singable_chars(direct.get("new_lyrics") or direct.get("orig_lyrics") or "")
+    # Edited score fields on old records vary. Cross-check the immutable take's
+    # words with both its original transcription and the saved A score. A
+    # diagnostic PCM16 excerpt or the converted B is not a reusable guide.
+    for snap in (accepted, take.get("score_snapshot") or {}, take.get("lyrics_snapshot") or {}):
+        if snap.get("lyric_modified") or snap.get("last_bounded_edit"):
+            raise unavailable()
+        original = extract_singable_chars(snap.get("orig_lyrics") or "")
+        new = extract_singable_chars(snap.get("new_lyrics") or "")
+        if (new and new != original) or (direct_words and (new or original) and (new or original) != direct_words):
+            raise unavailable()
 
 
 def _restore_preview(artifacts: dict, pid: str, rec: dict) -> None:
@@ -1051,7 +1091,10 @@ def register_v3_routes(
         artifacts.setdefault("direct_phrase_scores", {}).setdefault(req.phrase_id, copy.deepcopy(phrases_list[target_idx]))
         # A whole-phrase retry may reuse the displayed draft confirmation (legacy
         # workflow); a bounded edit must always build on the actual accepted score.
-        editing_source = baseline if (req.edit_start is not None or req.edit_end is not None) else phrases_list[target_idx]
+        editing_source = (
+            baseline if req.action == "rvc_retry" or req.edit_start is not None or req.edit_end is not None
+            else phrases_list[target_idx]
+        )
         target_phrase = phrases_list[target_idx] = copy.deepcopy(editing_source)
         next_phrase_start = (
             float(phrases_list[target_idx + 1]["start"])
@@ -1061,6 +1104,13 @@ def register_v3_routes(
 
         if req.expected_version is not None and req.expected_version != cov["version"]:
             raise HTTPException(409, "任务已更新，请刷新后重试。")
+        if req.action == "rvc_retry":
+            if req.new_lyrics is not None or req.edit_start is not None or req.edit_end is not None:
+                raise _blocked_rvc_retry(
+                    "仅重跑 RVC 不会生成改词导唱，也不支持局部选区。请清除改词和选区后重试，"
+                    "或选择 F0 / MIDI 重唱；当前歌词和音频未修改。"
+                )
+            _require_original_retry_source(cov, proj, req.phrase_id, baseline)
         is_bounded_edit = req.edit_start is not None or req.edit_end is not None
         bounded_plan: dict[str, Any] | None = None
         is_lyric_edit = req.new_lyrics is not None

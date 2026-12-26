@@ -406,3 +406,72 @@ def test_q02_auto_refine_writes_unique_files_and_legacy_candidate_readonly_compa
         assert client.get(f"/api/v3/covers/{cid}/audio/candidate", params={"phrase_id": pid}).status_code == 422
 
     assert _sha256(direct_a) == a_digest_before
+
+
+@pytest.mark.parametrize("choice", [None, "A", "B"])
+def test_rvc_only_retry_uses_accepted_original_not_unadopted_words(tmp_path, monkeypatch, choice):
+    """Retry after a draft is valid if direct A or an unmodified B is still selected."""
+    app, pid, a, _, _ = _setup_two_take_app(tmp_path, monkeypatch)
+    worker = app.state.v3_orchestrator
+    with TestClient(app) as client:
+        cid = client.post("/api/v3/covers", json={"source_audio_path": str(a), "auto_refine": True}).json()["cover"]["id"]
+        assert worker.wait_until_idle(timeout=5)
+        url = f"/api/v3/covers/{cid}"
+        if choice:
+            decision = {"phrase_id": pid, "choice": choice}
+            if choice == "B":
+                decision["take_id"] = client.get(url).json()["cover"]["artifacts"]["candidate_manifest"][pid]["take_id"]
+            assert client.post(url + "/decisions", json=decision).status_code == 200
+        draft = client.post(url + "/resing_phrase", json={"phrase_id": pid, "action": "resing_f0", "new_lyrics": "秋雨"})
+        assert draft.status_code == 200, draft.text
+        before = client.get(url).json()["cover"]
+        payloads = []
+        dispatch = worker._dispatch_worker_stage
+        def capture(**kwargs):
+            payloads.append(kwargs["payload"])
+            return dispatch(**kwargs)
+        monkeypatch.setattr(worker, "_dispatch_worker_stage", capture)
+        res = client.post(url + "/resing_phrase", json={"phrase_id": pid, "action": "rvc_retry"})
+        assert res.status_code == 200, res.text
+        assert len(payloads) == 1 and payloads[0]["reference_vocal_path"] == str(a)
+        for ph in (payloads[0]["score"]["phrases"][0], res.json()["candidate"]["score_snapshot"]):
+            assert (ph.get("new_lyrics") or ph["orig_lyrics"]) == "春风"
+        assert res.json()["cover"]["decisions"] == before["decisions"]
+
+
+def test_rvc_only_retry_ambiguous_legacy_decision_rejects_even_with_a_latest_preview(tmp_path):
+    from fastapi import HTTPException
+    from app.v3_routes import _require_original_retry_source
+    wav = _write_wav(tmp_path / "old.wav", _tone(220, 1.0))
+    original = {"id": "p", "start": 0, "end": 1, "orig_lyrics": "春风"}
+    proj = {"score": {"phrases": [original]}}
+    cov = {"artifacts": {"candidate_manifest": {"p": {"take_id": "latest", "score_snapshot": original}}},
+           "decisions": {"phrases": {"p": {"choice": "B"}}}}
+    for old_ref in ({}, {"candidate_wav": str(wav)}):
+        cov["decisions"]["phrases"]["p"].update(old_ref)
+        with pytest.raises(HTTPException) as exc:
+            _require_original_retry_source(cov, proj, "p", original)
+        assert exc.value.status_code == 422
+        assert exc.value.detail["code"] == "accepted_pre_rvc_guide_unavailable"
+
+
+def test_rvc_only_cannot_accept_new_words_or_silently_ignore_requested_selection(tmp_path, monkeypatch):
+    app, pid, a, _, _ = _setup_two_take_app(tmp_path, monkeypatch)
+    worker = app.state.v3_orchestrator
+    with TestClient(app) as client:
+        cid = client.post("/api/v3/covers", json={"source_audio_path": str(a), "auto_refine": True}).json()["cover"]["id"]
+        assert worker.wait_until_idle(timeout=5)
+        url = f"/api/v3/covers/{cid}"
+        version = client.get(url).json()["cover"]["version"]
+        dispatched = []
+        def unexpected_dispatch(**kwargs):
+            dispatched.append(kwargs["payload"])
+            return {}
+        monkeypatch.setattr(worker, "_dispatch_worker_stage", unexpected_dispatch)
+        for extra in ({"new_lyrics": "秋雨"}, {"edit_start": .5}, {"edit_end": 1.0},
+                      {"edit_start": .5, "edit_end": 1.0}, {"new_lyrics": "秋", "edit_start": .5, "edit_end": 1.0}):
+            res = client.post(url + "/resing_phrase", json={"phrase_id": pid, "action": "rvc_retry", **extra})
+            assert res.status_code == 422, res.text
+            assert res.json()["detail"]["code"] == "accepted_pre_rvc_guide_unavailable"
+            assert "选区" in res.json()["detail"]["message"]
+        assert not dispatched and client.get(url).json()["cover"]["version"] == version
