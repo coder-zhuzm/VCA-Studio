@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import json
 import os
 import re
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 import soundfile as sf
@@ -631,18 +633,35 @@ def _blocked_original_source_repair(message: str) -> HTTPException:
     return HTTPException(422, {"code": "accepted_pre_rvc_guide_unavailable", "message": message})
 
 
+def _has_changed_words(snapshot: dict, direct_words: list[str]) -> bool:
+    from app.services.score_reflow import extract_singable_chars
+
+    original = extract_singable_chars(snapshot.get("orig_lyrics") or "")
+    new = extract_singable_chars(snapshot.get("new_lyrics") or "")
+    return bool(snapshot.get("lyric_modified") or snapshot.get("last_bounded_edit")
+                or (new and new != original)
+                or (direct_words and (new or original) and (new or original) != direct_words))
+
+
 def _require_original_retry_source(cov: dict, proj: dict, pid: str, accepted: dict, *, action: str) -> None:
     """Verify use of the original lead for manual actions, never a take-local edited guide."""
     action_label = _ORIGINAL_SOURCE_ACTIONS[action]
-    decision = ((cov.get("decisions") or {}).get("phrases") or {}).get(pid) or {}
-    if decision.get("choice") != "B":
-        return
 
     def unavailable() -> HTTPException:
         return _blocked_original_source_repair(
             f"{action_label}：无法验证与已采用歌词对应的整句 RVC 前导唱，已阻止使用原始干声。"
             "已采用的歌词和音频保持不变；如需新候选，请用当前歌词选择 F0 或 MIDI 重唱。"
         )
+
+    _require_accepted_original_words(cov, proj, pid, accepted, unavailable)
+
+
+def _require_accepted_original_words(
+    cov: dict, proj: dict, pid: str, accepted: dict, unavailable: Callable[[], HTTPException],
+) -> None:
+    decision = ((cov.get("decisions") or {}).get("phrases") or {}).get(pid) or {}
+    if decision.get("choice") != "B":
+        return
 
     # Never inspect a mutable latest preview as though it were the accepted B.
     tid, hint = decision.get("take_id"), decision.get("candidate_wav")
@@ -662,12 +681,54 @@ def _require_original_retry_source(cov: dict, proj: dict, pid: str, accepted: di
     # words with both its original transcription and the saved A score. A
     # diagnostic PCM16 excerpt or the converted B is not a reusable guide.
     for snap in (accepted, take.get("score_snapshot") or {}, take.get("lyrics_snapshot") or {}):
-        if snap.get("lyric_modified") or snap.get("last_bounded_edit"):
+        if _has_changed_words(snap, direct_words):
             raise unavailable()
-        original = extract_singable_chars(snap.get("orig_lyrics") or "")
-        new = extract_singable_chars(snap.get("new_lyrics") or "")
-        if (new and new != original) or (direct_words and (new or original) and (new or original) != direct_words):
-            raise unavailable()
+
+
+_LIBRARY_GUIDE_ERROR = (
+    "无法验证曲库干声与已采用歌词一致，已阻止使用原始干声换声。原任务、试听和导出不受影响。"
+    "如需复用改词，请使用与新歌词一致的完整 RVC 前导唱另行入库；不要使用已换声的 B 或导出成品。"
+)
+
+
+def _library_binding(digest: str, score: dict, confirmed: list, cover_id: str) -> dict:
+    # Pinned to this version's portable content, not its location or a mutable source task.
+    snapshot = json.dumps([score, confirmed], ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":")).encode("utf-8")
+    return {"schema": 1, "source_cover_id": cover_id, "lead_sha256": digest,
+            "score_sha256": hashlib.sha256(snapshot).hexdigest()}
+
+
+def _library_score_from_cover(cov: dict, proj: dict, lead_digest: str) -> dict:
+    """Snapshot committed words only. A latest preview and a post-RVC B are never guides."""
+    if not lead_digest:
+        raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+    arts = cov.get("artifacts") or {}
+    if arts.get("library_reused_stems") and arts.get("library_input_sha256") != lead_digest:
+        # Do not launder an unverified historical cross-task run by saving it again.
+        raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+    score = copy.deepcopy(proj.get("score") or {})
+    decisions = (cov.get("decisions") or {}).get("phrases") or {}
+    seen = set()
+    for i, current in enumerate(score.get("phrases") or []):
+        pid = str(current.get("id") or "")
+        if not pid or pid in seen:
+            raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+        seen.add(pid)
+        accepted = _accepted_phrase(cov, pid, current)
+        if _has_changed_words(accepted, []):
+            raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+        if (decisions.get(pid) or {}).get("choice") == "B":
+            try:
+                _require_accepted_original_words(
+                    cov, proj, pid, accepted, lambda: HTTPException(422, _LIBRARY_GUIDE_ERROR),
+                )
+            except HTTPException as exc:
+                raise HTTPException(422, _LIBRARY_GUIDE_ERROR) from exc
+        score["phrases"][i] = accepted
+    if any(d.get("choice") == "B" and pid not in seen for pid, d in decisions.items()):
+        raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+    return score
 
 
 def _restore_preview(artifacts: dict, pid: str, rec: dict) -> None:
@@ -1928,8 +1989,6 @@ def register_v3_routes(
         if not lead_dry_raw or not Path(lead_dry_raw).is_file():
             raise HTTPException(status_code=422, detail="当前任务尚未生成有效主唱干声 lead_dry，无法入库。")
         proj = repo.get_project(cov["project_id"]) or {}
-        score = copy.deepcopy(proj.get("score") or {})
-
         paths_map = {
             "source_audio_path": _validate_local_path(str(cov.get("source_audio_path") or ""), "source_audio_path"),
             "lead_dry_path": _validate_local_path(lead_dry_raw, "lead_dry_path", required=True),
@@ -1940,7 +1999,10 @@ def register_v3_routes(
             ),
         }
         digests = _compute_library_digests(paths_map)
+        lead_digest = (digests.get("lead_dry_path") or {}).get("sha256") or ""
+        score = _library_score_from_cover(cov, proj, lead_digest)
         timeline, confirmed_lyrics, f0 = _extract_timeline_and_lyrics(paths_map["lead_dry_path"], score)
+        timeline["guide_binding"] = _library_binding(lead_digest, score, confirmed_lyrics, cover_id)
         song = repo.create_song_library_entry(
             title=req.title.strip() or cov["title"],
             source_origin="local_authorized",
@@ -2040,9 +2102,37 @@ def register_v3_routes(
                 detail="检测到曲库主唱干声文件内容已发生变更（摘要不匹配），请核对文件或确认允许使用变更后的文件。",
             )
 
+        # A health override acknowledges a changed file; it cannot assert what was sung.
+        lead_digest = str(lead_status.get("actual_digest") or "")
+        if not lead_digest:
+            raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+        origin_id = target_ver.get("source_cover_id")
+        if origin_id:
+            binding = (target_ver.get("timeline") or {}).get("guide_binding")
+            expected = _library_binding(lead_digest, target_ver.get("score") or {},
+                                        target_ver.get("confirmed_lyrics") or [], origin_id)
+            if binding is None:
+                # Old from-cover rows stored no guide provenance. Recover only if
+                # the original unedited source still independently matches this snapshot.
+                src = repo.get_v3_cover(origin_id)
+                src_lead = ((src or {}).get("artifacts") or {}).get("lead_dry")
+                src_proj = repo.get_project(src["project_id"]) if src else None
+                v1 = next((v for v in song.get("versions") or [] if v.get("version") == 1), {})
+                birth_digest = ((v1.get("file_digests") or {}).get("lead_dry_path") or {}).get("sha256")
+                if (not src_proj or birth_digest != lead_digest or lead_status.get("expected_digest") != lead_digest
+                        or file_sha256_digest(src_lead, prefix_len=0) != lead_digest):
+                    raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+                clean_score = _library_score_from_cover(src, src_proj, lead_digest)
+                _, clean_lyrics, _ = _extract_timeline_and_lyrics(src_lead, clean_score)
+                if _library_binding(lead_digest, clean_score, clean_lyrics, origin_id) != expected:
+                    raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+            elif binding != expected:
+                raise HTTPException(422, _LIBRARY_GUIDE_ERROR)
+
         model_id = req.model_id
         if not model_id:
-            default_m = repo.get_default_model()
+            models = repo.list_models()
+            default_m = next((m for m in models if m.get("is_default")), models[0] if models else None)
             model_id = default_m["id"] if default_m else None
         model = repo.get_model(model_id) if model_id else None
         saved_preset = repo.get_v3_model_preset(model_id) if model_id else {}
@@ -2073,6 +2163,7 @@ def register_v3_routes(
             "library_song_id": song_id,
             "library_song_version": int(target_ver["version"]),
             "library_reused_stems": True,
+            "library_input_sha256": lead_digest,
             "library_reused_score": has_reused_phrases,
             "lead_dry": lead_dry_path,
         }

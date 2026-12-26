@@ -98,6 +98,12 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
             assert sr == SR and pcm.shape == orig_pcm.shape
             return pcm
 
+        def assert_library_save_refused():
+            response = client.post(f"/api/v3/library/from_cover/{cid}", json={})
+            assert response.status_code == 422, response.text
+            assert "导唱" in response.json()["detail"]
+            assert client.get("/api/v3/library").json()["songs"] == []
+
         def assert_retry_refused(action):
             before = client.get(url).json()["cover"]
             pid_artifacts = before["artifacts"]["candidate_takes"][pid]
@@ -129,6 +135,7 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
         verify_words(post("decisions", phrase_id=pid, choice="B", take_id=first), "甲东西丁")
         for action in ("rvc_retry", "clean_local"):
             assert_retry_refused(action)
+        assert_library_save_refused()
         exp1 = export_pcm()
         one, two, end = SR, 2 * SR, 5 * SR // 2
         assert np.count_nonzero(exp1[one:two] != orig_pcm[one:two]) > .95 * SR
@@ -146,6 +153,7 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
         verify_words(post("decisions", phrase_id=pid, choice="B", take_id=second), "甲东西南")
         for action in ("rvc_retry", "clean_local"):
             assert_retry_refused(action)
+        assert_library_save_refused()
         exp2 = export_pcm()
         np.testing.assert_array_equal(exp2[:two], exp1[:two])
         np.testing.assert_array_equal(exp2[end:], orig_pcm[end:])
@@ -181,6 +189,7 @@ def test_same_phrase_adjacent_accepted_edits_round_trip_pcm_and_score(tmp_path, 
         whole = post("resing_phrase", phrase_id=pid, action="resing_midi", new_lyrics="南北东西")["take_id"]
         whole_decision = post("decisions", phrase_id=pid, choice="B", take_id=whole)
         verify_words(whole_decision, "南北东西")
+        assert_library_save_refused()
         for action in ("rvc_retry", "clean_local"):
             assert_retry_refused(action)
         record = post("export", export_mode="vocal_pcm")["export"]
