@@ -231,6 +231,9 @@ def test_q12_anonymous_blind_sheet_zero_leak_and_release_gate_matrix(tmp_path: P
         {"sample_id": "S03", "scenario": "cantonese_fast", "split": "holdout", "verdict": "worse_than_a", "failure_reason": "方言吞字"},
         {"sample_id": "S04", "scenario": "cantonese_fast", "split": "holdout", "verdict": "not_generated", "failure_reason": "缺少粤语音素"},
     ]
+    # These three controls were rated and timed. A failed generation has no listening observations.
+    for rec in sample_records[:3]:
+        rec.update(new_severe_dropout=False, new_lyric_error=False, review_time_increased=False)
     all_clean_safety = {
         "a_overwritten": 0,
         "bad_b_adopted": 0,

@@ -82,6 +82,8 @@ def splice_candidates_onto_direct_a(
     replacements: list[dict[str, Any]],
     output_path: Path,
     crossfade_ms: float = 18.0,
+    source_window: tuple[float, float] | None = None,
+    decision_order: bool = False,
 ) -> dict[str, Any]:
     """Splice selected candidate clips onto a copy of `direct_vocal_a_path` and write atomically.
 
@@ -96,7 +98,13 @@ def splice_candidates_onto_direct_a(
     preserved_subtype = src_subtype if (src_format == "WAV" and src_subtype in _LOSSLESS_PCM_SUBTYPES) else "PCM_24"
 
     # Read in float64 (53-bit mantissa > 24/32-bit PCM) so unedited samples round-trip bit-exact!
-    base_wav, sr = sf.read(str(direct_vocal_a_path), dtype="float64", always_2d=False)
+    # Bounded auditions render the same layer stack as an export, but only read
+    # the enclosing source interval. Round absolute endpoints before subtracting.
+    sr = src_info.samplerate
+    origin, limit = (0, src_info.frames) if source_window is None else (
+        max(0, round(source_window[0] * sr)), min(src_info.frames, round(source_window[1] * sr))
+    )
+    base_wav, sr = sf.read(str(direct_vocal_a_path), start=origin, stop=limit, dtype="float64", always_2d=False)
     is_stereo = base_wav.ndim == 2
     channels = int(base_wav.shape[1]) if is_stereo else 1
     out = base_wav.copy()
@@ -104,14 +112,16 @@ def splice_candidates_onto_direct_a(
     fade_n = max(4, int(round(sr * (crossfade_ms / 1000.0))))
     trace: list[dict[str, Any]] = []
 
-    for rep in sorted(replacements, key=lambda r: float(r.get("start", 0.0))):
+    # An edit of an accepted edit is an overlay, not a chronological sort:
+    # a later partial edit may start earlier than the layer it refines.
+    for rep in (replacements if decision_order else sorted(replacements, key=lambda r: float(r.get("start", 0.0)))):
         c_path = Path(str(rep["wav_path"]))
         if not c_path.is_file():
             continue
         p_start = max(0.0, float(rep.get("start", 0.0)))
         p_end = max(p_start, float(rep.get("end", p_start)))
-        s0 = min(n_total, max(0, int(round(p_start * sr))))
-        s1 = min(n_total, max(s0, int(round(p_end * sr))))
+        s0 = min(n_total, max(0, int(round(p_start * sr)) - origin))
+        s1 = min(n_total, max(s0, int(round(p_end * sr)) - origin))
         if s1 <= s0:
             continue
 

@@ -91,6 +91,8 @@ export interface V3CoverRecord {
         rvc_backend?: string
         start: number
         end: number
+        lyrics_snapshot?: { orig_lyrics?: string; new_lyrics?: string }
+        audition?: { start: number; end: number }
         bounded_edit?: boolean
         effective_boundary?: {
           edit_start_sec: number
@@ -111,6 +113,8 @@ export interface V3CoverRecord {
           rvc_backend?: string
           start: number
           end: number
+          lyrics_snapshot?: { orig_lyrics?: string; new_lyrics?: string }
+          audition?: { start: number; end: number }
           bounded_edit?: boolean
           effective_boundary?: {
             edit_start_sec: number
@@ -459,6 +463,7 @@ export const v3Api = {
       label?: string
       output_dir?: string
       rollback_version?: number
+      expected_version?: number
       export_mode?: 'vocal_pcm' | 'master_mix'
       loudness_preset?: 'streaming' | 'hot'
     } = {},

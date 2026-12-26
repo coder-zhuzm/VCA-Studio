@@ -121,6 +121,7 @@ class V3LyricsPreflightRequest(BaseModel):
 
 
 class V3ExportRequest(BaseModel):
+    expected_version: int | None = None
     label: str = ""
     output_dir: str = ""
     rollback_version: int | None = None
@@ -300,7 +301,9 @@ def classify_cover_phrases(
         cand_wav_raw = str(cand.get("wav_path") or "")
         cand_path = Path(cand_wav_raw) if cand_wav_raw else None
         cand_action = str(cand.get("action") or "")
-        blocked_resing = unconfirmed_lyrics and cand_action.startswith("resing_")
+        # A committed phrase may still lack lyrics while a preview carries its own confirmed score.
+        candidate_confirmed = (cand.get("score_snapshot") or {}).get("lyrics_confirmed") is True
+        blocked_resing = unconfirmed_lyrics and not candidate_confirmed and cand_action.startswith("resing_")
         cand_playable = bool(cand_path and not blocked_resing and _is_wav_playable(cand_path))
 
         skip_msg = str(skipped_reasons.get(pid) or "").strip()
@@ -331,7 +334,11 @@ def classify_cover_phrases(
         if include_audio_metrics and cand_playable and cand_path is not None:
             p_start = float(p_obj.get("start") if p_obj.get("start") is not None else d_obj.get("start") or 0.0)
             p_end = float(p_obj.get("end") if p_obj.get("end") is not None else d_obj.get("end") or p_start)
-            monitor_gain_b = _compute_monitor_gain_b(direct_a_path, cand_path, p_start, p_end)
+            audition = cand.get("audition") or {}
+            monitor_gain_b = _compute_monitor_gain_b(
+                direct_a_path, Path(audition["wav_path"]) if audition else cand_path,
+                float(audition.get("start", p_start)), float(audition.get("end", p_end)),
+            )
 
         meta[pid] = {
             "bucket": bucket,
@@ -574,6 +581,66 @@ def _require_candidate(
     return check_res
 
 
+def _take_layers(cov: dict, proj: dict | None, pid: str, take: dict, phrase: dict | None) -> list[dict]:
+    """Resolve the immutable accepted parent chain, oldest first, never the latest preview."""
+    layers: list[dict] = []
+    visited: set[str] = set()
+    while True:
+        identity = str(take.get("take_id") or take.get("wav_path") or "")
+        if identity in visited:
+            raise HTTPException(422, "候选包含循环引用，无法试听或导出。")
+        visited.add(identity)
+        # A complete replacement of an older interval supersedes it, including its
+        # fades. Partial overlaps remain ordered overlays: outside the new interval
+        # the previously accepted PCM is untouched.
+        start, end = float(take.get("start", 0)), float(take.get("end", 0))
+        if not any(float(r.get("start", 0)) <= start and end <= float(r.get("end", 0)) for r in layers):
+            _require_candidate(cov, take, phrase)
+            layers.append(take)
+        base = take.get("accepted_parent")
+        if not base:
+            return list(reversed(layers))
+        if not isinstance(base, dict) or (not base.get("take_id") and not base.get("candidate_wav")):
+            raise HTTPException(422, "候选缺少已采用的原始版本引用。")
+        take, phrase = _resolve_take_for_phrase(
+            cov, proj, pid, base.get("take_id"), legacy_wav_hint=base.get("candidate_wav") or "",
+        )
+        if base.get("content_digest") and file_sha256_digest(take["wav_path"], prefix_len=0) != base["content_digest"]:
+            raise HTTPException(422, "原已采用候选文件摘要不匹配。")
+
+
+def _accepted_phrase(cov: dict, pid: str, current: dict) -> dict:
+    """Pending takes are not inputs to another edit unless the user adopts them."""
+    artifacts = cov.get("artifacts") or {}
+    direct = (artifacts.get("direct_phrase_scores") or {}).get(pid) or current
+    decision = ((cov.get("decisions") or {}).get("phrases") or {}).get(pid) or {}
+    if decision.get("choice") != "B":
+        return copy.deepcopy(direct)
+    tid = decision.get("take_id")
+    rec = ((artifacts.get("candidate_takes") or {}).get(pid) or {}).get(tid) or {}
+    snap = copy.deepcopy(rec.get("score_snapshot") or current)
+    # Older bounded takes stored the whole phrase's notes but the clip's times.
+    if rec.get("bounded_edit"):
+        snap.update(start=current["start"], end=current["end"])
+    return snap
+
+
+def _restore_preview(artifacts: dict, pid: str, rec: dict) -> None:
+    if rec.get("take_id"):
+        artifacts.setdefault("preview_takes", {})[pid] = rec["take_id"]
+        artifacts.setdefault("candidate_manifest", {})[pid] = rec
+
+
+def _sync_diagnostic_lyrics(cov: dict, pid: str, score: dict | None) -> list:
+    diagnostics = copy.deepcopy(cov.get("diagnostics") or [])
+    phrase = next((p for p in (score or {}).get("phrases", []) if str(p.get("id")) == pid), None)
+    if phrase:
+        for diag in diagnostics:
+            if str(diag.get("phrase_id")) == pid:
+                diag["lyrics"] = phrase.get("new_lyrics") or phrase.get("orig_lyrics") or ""
+    return diagnostics
+
+
 def register_v3_routes(
     app: FastAPI,
     *,
@@ -765,18 +832,27 @@ def register_v3_routes(
         undo_stack = list(decisions.get("undo_stack") or [])
 
         prev_entry = copy.deepcopy(phrases_map.get(req.phrase_id))
+        previous_phrase = None
+        artifacts = copy.deepcopy(cov.get("artifacts") or {})
         prev_user_action: str | None = None
         if proj and isinstance(proj.get("score"), dict):
             for p in proj["score"].get("phrases") or []:
                 if str(p.get("id")) == req.phrase_id:
-                    prev_user_action = p.get("user_action")
+                    previous_phrase = _accepted_phrase(cov, req.phrase_id, p)
+                    artifacts.setdefault("direct_phrase_scores", {}).setdefault(req.phrase_id, copy.deepcopy(p))
+                    if prev_entry is not None:
+                        previous_phrase["user_action"] = (
+                            "keep_direct" if prev_entry.get("choice") == "A" else prev_entry.get("action")
+                        )
+                    prev_user_action = previous_phrase.get("user_action")
                     break
 
         resolved_take: dict[str, Any] = {}
         resolved_take_id: str | None = None
         if choice == "B":
             resolved_take, take_phrase = _resolve_take_for_phrase(cov, proj, req.phrase_id, req.take_id)
-            _require_candidate(cov, resolved_take, take_phrase)
+            _take_layers(cov, proj, req.phrase_id, resolved_take, take_phrase)
+            _restore_preview(artifacts, req.phrase_id, resolved_take)
             resolved_take_id = str(resolved_take.get("take_id") or "").strip() or None
 
         undo_stack.append(
@@ -784,6 +860,7 @@ def register_v3_routes(
                 "phrase_id": req.phrase_id,
                 "previous": prev_entry,
                 "previous_user_action": prev_user_action,
+                "previous_phrase": previous_phrase,
                 "ts": utc_now(),
             }
         )
@@ -814,15 +891,27 @@ def register_v3_routes(
             sc = copy.deepcopy(proj["score"])
             for p in sc.get("phrases") or []:
                 if str(p.get("id")) == req.phrase_id:
+                    snap = (
+                        artifacts["direct_phrase_scores"].get(req.phrase_id)
+                        if choice == "A" else resolved_take.get("score_snapshot")
+                    )
+                    if snap:
+                        bounds = {k: p[k] for k in ("start", "end") if k in p}
+                        p.clear()
+                        p.update(copy.deepcopy(snap))
+                        if resolved_take.get("bounded_edit"):
+                            p.update(bounds)
                     p["user_action"] = "keep_direct" if choice == "A" else phrases_map[req.phrase_id]["action"]
             updated_score = sc
 
         try:
             updated = repo.update_v3_cover(
                 cover_id,
-                expected_version=req.expected_version,
+                expected_version=req.expected_version if req.expected_version is not None else cov["version"],
                 bump_version=True,
                 decisions=decisions,
+                artifacts=artifacts,
+                diagnostics=_sync_diagnostic_lyrics(cov, req.phrase_id, updated_score),
                 project_score=updated_score,
                 append_log={"level": "info", "message": f"乐句 {req.phrase_id} 已采用 {choice} 版"},
             )
@@ -853,13 +942,20 @@ def register_v3_routes(
         decisions["phrases"] = phrases_map
         decisions["undo_stack"] = undo_stack
 
-        # Restore project.score user_action atomically in the same transaction
+        artifacts = copy.deepcopy(cov.get("artifacts") or {})
+        prev_take = ((artifacts.get("candidate_takes") or {}).get(pid) or {}).get((prev_entry or {}).get("take_id"))
+        if prev_take:
+            _restore_preview(artifacts, pid, prev_take)
+        # Restore the previous committed score, audio selection and diagnostics atomically.
         proj = repo.get_project(cov["project_id"])
         updated_score: dict[str, Any] | None = None
         if proj and isinstance(proj.get("score"), dict):
             sc = copy.deepcopy(proj["score"])
             for p in sc.get("phrases") or []:
                 if str(p.get("id")) == pid:
+                    if last.get("previous_phrase"):
+                        p.clear()
+                        p.update(copy.deepcopy(last["previous_phrase"]))
                     if "previous_user_action" in last:
                         if last["previous_user_action"] is None:
                             p.pop("user_action", None)
@@ -874,9 +970,11 @@ def register_v3_routes(
         try:
             updated = repo.update_v3_cover(
                 cover_id,
-                expected_version=req.expected_version,
+                expected_version=req.expected_version if req.expected_version is not None else cov["version"],
                 bump_version=True,
                 decisions=decisions,
+                artifacts=artifacts,
+                diagnostics=_sync_diagnostic_lyrics(cov, pid, updated_score),
                 project_score=updated_score,
                 append_log={"level": "info", "message": f"撤销乐句 {pid} 的上次选择"},
             )
@@ -923,7 +1021,7 @@ def register_v3_routes(
             from app.services.score_reflow import plan_bounded_lyric_edit
 
             return plan_bounded_lyric_edit(
-                phrases[idx],
+                _accepted_phrase(cov, req.phrase_id, phrases[idx]),
                 req.new_lyrics,
                 edit_start=req.edit_start,
                 edit_end=req.edit_end,
@@ -948,7 +1046,13 @@ def register_v3_routes(
         target_idx = next((i for i, p in enumerate(phrases_list) if str(p.get("id")) == req.phrase_id), None)
         if target_idx is None:
             raise HTTPException(status_code=404, detail=f"未找到乐句: {req.phrase_id}")
-        target_phrase = phrases_list[target_idx]
+        artifacts = copy.deepcopy(cov.get("artifacts") or {})
+        baseline = _accepted_phrase(cov, req.phrase_id, phrases_list[target_idx])
+        artifacts.setdefault("direct_phrase_scores", {}).setdefault(req.phrase_id, copy.deepcopy(phrases_list[target_idx]))
+        # A whole-phrase retry may reuse the displayed draft confirmation (legacy
+        # workflow); a bounded edit must always build on the actual accepted score.
+        editing_source = baseline if (req.edit_start is not None or req.edit_end is not None) else phrases_list[target_idx]
+        target_phrase = phrases_list[target_idx] = copy.deepcopy(editing_source)
         next_phrase_start = (
             float(phrases_list[target_idx + 1]["start"])
             if (target_idx + 1 < len(phrases_list) and phrases_list[target_idx + 1].get("start") is not None)
@@ -1018,7 +1122,6 @@ def register_v3_routes(
         target_phrase["user_action"] = req.action
         target_phrase["dirty"] = True
 
-        artifacts = copy.deepcopy(cov.get("artifacts") or {})
         proj_dir = Path(proj["project_dir"])
         # A forced retry can share its cache key with a previously approved take.
         # Isolate each attempt so even a failed write can never replace that take.
@@ -1098,6 +1201,25 @@ def register_v3_routes(
         if is_bounded_edit and bounded_plan is not None:
             take_rec["bounded_edit"] = True
             take_rec["effective_boundary"] = bounded_plan["effective_boundary"]
+            take_rec["score_snapshot"] = copy.deepcopy(target_phrase)
+            decision = ((cov.get("decisions") or {}).get("phrases") or {}).get(req.phrase_id) or {}
+            if decision.get("choice") == "B":
+                take_rec["accepted_parent"] = {
+                    key: decision.get(key) for key in ("take_id", "candidate_wav", "content_digest")
+                }
+            layers = _take_layers(cov, proj, req.phrase_id, take_rec, target_phrase)
+            window = (min(r["start"] for r in layers), max(r["end"] for r in layers))
+            from app.services.v3_audio_splice import splice_candidates_onto_direct_a
+
+            preview_path = Path(dispatch_payload["cache_dir"]) / "bounded_audition.wav"
+            splice_candidates_onto_direct_a(
+                direct_vocal_a_path=Path(artifacts["direct_vocal_a"]), replacements=layers,
+                output_path=preview_path, source_window=window, decision_order=True,
+            )
+            take_rec["audition"] = {
+                "start": window[0], "end": window[1], "wav_path": str(preview_path),
+                "content_digest": file_sha256_digest(preview_path, prefix_len=0),
+            }
         manifest = dict(artifacts.get("candidate_manifest") or {})
         manifest[req.phrase_id] = take_rec
         artifacts["candidate_manifest"] = manifest
@@ -1130,6 +1252,11 @@ def register_v3_routes(
             p_traces[req.phrase_id] = tr
             artifacts["phrase_traces"] = p_traces
 
+        # Generating a bounded preview must not commit its words ahead of the audio.
+        # Preserve the original full-phrase missing-lyrics confirmation workflow.
+        if is_bounded_edit or ((cov.get("decisions") or {}).get("phrases") or {}).get(req.phrase_id):
+            score["phrases"][target_idx] = baseline
+        display_phrase = score["phrases"][target_idx]
         # Ensure diagnostics contains an entry for this phrase so Review UI shows it immediately
         diagnostics = copy.deepcopy(cov.get("diagnostics") or [])
         existing_diag = next((d for d in diagnostics if str(d.get("phrase_id")) == req.phrase_id), None)
@@ -1138,7 +1265,7 @@ def register_v3_routes(
                 "phrase_id": req.phrase_id,
                 "start": float(target_phrase.get("start") or 0.0),
                 "end": float(target_phrase.get("end") or 0.0),
-                "lyrics": str(target_phrase.get("new_lyrics") or target_phrase.get("orig_lyrics") or ""),
+                "lyrics": str(display_phrase.get("new_lyrics") or display_phrase.get("orig_lyrics") or ""),
                 "issue_type": "manual_resing",
                 "reason": f"手动指定重做（{req.action}）",
                 "severity": "medium",
@@ -1151,7 +1278,7 @@ def register_v3_routes(
                 new_diag["a_review_reason"] = str(check_res.get("a_review_reason") or "直出 A 异常，请复核")
             diagnostics.append(new_diag)
         else:
-            existing_diag["lyrics"] = target_phrase.get("new_lyrics") or target_phrase.get("orig_lyrics") or ""
+            existing_diag["lyrics"] = display_phrase.get("new_lyrics") or display_phrase.get("orig_lyrics") or ""
             existing_diag["flagged"] = True
             existing_diag["suggested_action"] = req.action
             existing_diag["candidate_ready"] = req.phrase_id in manifest
@@ -1162,7 +1289,7 @@ def register_v3_routes(
         try:
             updated = repo.update_v3_cover(
                 cover_id,
-                expected_version=req.expected_version,
+                expected_version=req.expected_version if req.expected_version is not None else cov["version"],
                 bump_version=True,
                 artifacts=artifacts,
                 diagnostics=diagnostics,
@@ -1187,6 +1314,8 @@ def register_v3_routes(
         cov = repo.get_v3_cover(cover_id)
         if cov is None:
             raise HTTPException(status_code=404, detail="Cover task not found")
+        if req.expected_version is not None and req.expected_version != cov["version"]:
+            raise HTTPException(409, "任务已更新，请刷新后重试。")
         artifacts = copy.deepcopy(cov.get("artifacts") or {})
         export_versions = list(artifacts.get("export_versions") or [])
         direct_a = str(artifacts.get("direct_vocal_a") or "")
@@ -1208,12 +1337,16 @@ def register_v3_routes(
                 raise HTTPException(status_code=404, detail=f"未找到可回退的导出版本 v{req.rollback_version}")
             artifacts["export_versions"] = export_versions
             artifacts["active_export_path"] = target_v["path"]
-            updated = repo.update_v3_cover(
-                cover_id,
-                bump_version=True,
-                artifacts=artifacts,
-                append_log={"level": "info", "message": f"已回退当前导出版本至 v{req.rollback_version}"},
-            )
+            try:
+                updated = repo.update_v3_cover(
+                    cover_id,
+                    expected_version=cov["version"],
+                    bump_version=True,
+                    artifacts=artifacts,
+                    append_log={"level": "info", "message": f"已回退当前导出版本至 v{req.rollback_version}"},
+                )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
             assert updated is not None
             return {"ok": True, "export": target_v, "cover": _attach_cover_view_fields(repo, updated, include_score=True)}
 
@@ -1226,7 +1359,6 @@ def register_v3_routes(
         exports_dir.mkdir(parents=True, exist_ok=True)
 
         next_ver = (max((int(v.get("version", 0)) for v in export_versions), default=1) + 1)
-        out_path = exports_dir / f"{cov['id']}_v{next_ver}.wav"
 
         from app.services.v3_audio_splice import splice_candidates_onto_direct_a
 
@@ -1248,98 +1380,110 @@ def register_v3_routes(
                     actual_d = file_sha256_digest(take_rec.get("wav_path"), prefix_len=0)
                     if not actual_d or actual_d != dec_digest:
                         raise HTTPException(422, f"乐句 {pid} 已采用候选文件摘要不匹配（可能被篡改），请改选 A 或重新生成。")
-                _require_candidate(cov, take_rec, take_phrase)
-                replacements.append(
-                    {
-                        "phrase_id": pid,
-                        "take_id": str(take_rec.get("take_id") or ""),
-                        "content_digest": str(take_rec.get("content_digest") or ""),
-                        "start": float(take_rec.get("start", 0.0)),
-                        "end": float(take_rec.get("end", 0.0)),
-                        "wav_path": str(take_rec["wav_path"]),
-                        "action": dec.get("action") or take_rec.get("action") or "resing_f0",
-                    }
-                )
+                for layer in _take_layers(cov, proj, pid, take_rec, take_phrase):
+                    replacements.append({**layer, "phrase_id": pid})
 
-        splice_info = splice_candidates_onto_direct_a(
-            direct_vocal_a_path=Path(direct_a),
-            replacements=replacements,
-            output_path=out_path,
-        )
-        final_export_path = out_path
-        true_peak_readback: dict[str, Any] | None = None
-        if req.export_mode == "master_mix":
-            mix_out_path = exports_dir / f"{cov['id']}_v{next_ver}_mix.wav"
-            mix_res = orchestrator._dispatch_worker_stage(
-                job_type="auto_mix",
-                payload={
-                    "vocal_path": str(out_path),
-                    "instrumental_path": str(artifacts.get("instrumental") or cov.get("accompaniment_path") or ""),
-                    "backing_harmonies_path": str(artifacts.get("backing_harmonies") or ""),
-                    "output_path": str(mix_out_path),
-                    "loudness_preset": req.loudness_preset,
-                },
-                work_dir=proj_dir / "v3" / f"work_export_mix_v{next_ver}",
-                progress_cb=lambda _s, _p, _m: None,
-                cover_id=cover_id,
+        # The database version only advances on publication. Concurrent attempts may
+        # calculate the same vN but neither may render over the other's WAV files.
+        # Allocate an exclusive directory under the requested export destination.
+        attempt_dir = Path(tempfile.mkdtemp(prefix=f"{cov['id']}_v{next_ver}_", dir=exports_dir))
+        out_path = attempt_dir / f"{cov['id']}_v{next_ver}.wav"
+        published = False
+        try:
+            splice_info = splice_candidates_onto_direct_a(
+                direct_vocal_a_path=Path(direct_a),
+                replacements=replacements,
+                output_path=out_path,
+                decision_order=True,
             )
-            final_export_path = Path(str(mix_res.get("output_path") or mix_out_path))
-            true_peak_readback = mix_res.get("true_peak_readback")
-
-        ver_entry: dict[str, Any] = {
-            "version": next_ver,
-            "export_mode": req.export_mode,
-            "label": req.label.strip()
-            or (
-                f"成品混音 v{next_ver}"
-                if req.export_mode == "master_mix"
-                else (f"精修导出 v{next_ver}（替换 {len(replacements)} 句）" if replacements else f"直出导出 v{next_ver}")
-            ),
-            "path": str(final_export_path),
-            "vocal_pcm_path": str(out_path),
-            "replaced_phrases": [r["phrase_id"] for r in replacements],
-            "splice_trace": splice_info.get("trace") or [],
-            "seam_check": splice_info.get("seam_check") or {},
-            "created_at": utc_now(),
-        }
-        if true_peak_readback is not None:
-            ver_entry["true_peak_readback"] = true_peak_readback
-        export_versions.append(ver_entry)
-        artifacts["export_versions"] = export_versions
-        artifacts["active_export_path"] = str(final_export_path)
-        if is_diagnostics_trace_enabled(settings=repo.get_settings()) or artifacts.get("phrase_traces"):
-            p_traces = copy.deepcopy(artifacts.get("phrase_traces") or {})
-            for rep in replacements:
-                pid = str(rep["phrase_id"])
-                tr = p_traces.setdefault(
-                    pid,
-                    {
-                        "phrase_id": pid,
-                        "action": str(rep.get("action") or ""),
-                        "start": float(rep.get("start") or 0.0),
-                        "end": float(rep.get("end") or 0.0),
-                        "checkpoints": {},
+            final_export_path = out_path
+            true_peak_readback: dict[str, Any] | None = None
+            if req.export_mode == "master_mix":
+                mix_out_path = attempt_dir / f"{cov['id']}_v{next_ver}_mix.wav"
+                mix_res = orchestrator._dispatch_worker_stage(
+                    job_type="auto_mix",
+                    payload={
+                        "vocal_path": str(out_path),
+                        "instrumental_path": str(artifacts.get("instrumental") or cov.get("accompaniment_path") or ""),
+                        "backing_harmonies_path": str(artifacts.get("backing_harmonies") or ""),
+                        "output_path": str(mix_out_path),
+                        "loudness_preset": req.loudness_preset,
                     },
+                    work_dir=proj_dir / "v3" / f"work_export_mix_{attempt_dir.name}",
+                    progress_cb=lambda _s, _p, _m: None,
+                    cover_id=cover_id,
                 )
-                tr.setdefault("checkpoints", {})["export_readback"] = build_audio_checkpoint(
-                    "export_readback",
-                    wav_path=out_path,
-                    start_sec=float(rep.get("start") or 0.0),
-                    end_sec=float(rep.get("end") or 0.0),
-                    backend=f"export_v{next_ver}",
-                )
-                tr.update(localize_first_fault(tr))
-            artifacts["phrase_traces"] = p_traces
+                # The worker may only publish the unique output allocated to this attempt.
+                final_export_path = Path(str(mix_res.get("output_path") or mix_out_path))
+                if final_export_path.resolve() != mix_out_path.resolve() or mix_out_path.is_symlink() or not mix_out_path.is_file():
+                    raise HTTPException(422, "混音未生成本次导出的独立文件。")
+                true_peak_readback = mix_res.get("true_peak_readback")
 
-        updated = repo.update_v3_cover(
-            cover_id,
-            bump_version=True,
-            status="completed",
-            artifacts=artifacts,
-            append_log={"level": "info", "message": f"已导出新版本 v{next_ver}（替换 {len(replacements)} 句，原始 A 保持只读）"},
-        )
-        assert updated is not None
-        return {"ok": True, "export": ver_entry, "cover": _attach_cover_view_fields(repo, updated, include_score=True)}
+            replaced_ids = list(dict.fromkeys(r["phrase_id"] for r in replacements))
+            ver_entry: dict[str, Any] = {
+                "version": next_ver,
+                "export_mode": req.export_mode,
+                "label": req.label.strip()
+                or (
+                    f"成品混音 v{next_ver}"
+                    if req.export_mode == "master_mix"
+                    else (f"精修导出 v{next_ver}（替换 {len(replaced_ids)} 句）" if replacements else f"直出导出 v{next_ver}")
+                ),
+                "path": str(final_export_path),
+                "vocal_pcm_path": str(out_path),
+                "replaced_phrases": replaced_ids,
+                "splice_trace": splice_info.get("trace") or [],
+                "seam_check": splice_info.get("seam_check") or {},
+                "created_at": utc_now(),
+            }
+            if true_peak_readback is not None:
+                ver_entry["true_peak_readback"] = true_peak_readback
+            export_versions.append(ver_entry)
+            artifacts["export_versions"] = export_versions
+            artifacts["active_export_path"] = str(final_export_path)
+            if is_diagnostics_trace_enabled(settings=repo.get_settings()) or artifacts.get("phrase_traces"):
+                p_traces = copy.deepcopy(artifacts.get("phrase_traces") or {})
+                for rep in replacements:
+                    pid = str(rep["phrase_id"])
+                    tr = p_traces.setdefault(
+                        pid,
+                        {
+                            "phrase_id": pid,
+                            "action": str(rep.get("action") or ""),
+                            "start": float(rep.get("start") or 0.0),
+                            "end": float(rep.get("end") or 0.0),
+                            "checkpoints": {},
+                        },
+                    )
+                    tr.setdefault("checkpoints", {})["export_readback"] = build_audio_checkpoint(
+                        "export_readback",
+                        wav_path=out_path,
+                        start_sec=float(rep.get("start") or 0.0),
+                        end_sec=float(rep.get("end") or 0.0),
+                        backend=f"export_v{next_ver}",
+                    )
+                    tr.update(localize_first_fault(tr))
+                artifacts["phrase_traces"] = p_traces
+
+            try:
+                updated = repo.update_v3_cover(
+                    cover_id,
+                    expected_version=cov["version"],
+                    bump_version=True,
+                    status="completed",
+                    artifacts=artifacts,
+                    append_log={"level": "info", "message": f"已导出新版本 v{next_ver}（替换 {len(replaced_ids)} 句，原始 A 保持只读）"},
+                )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            assert updated is not None
+            published = True
+            return {"ok": True, "export": ver_entry, "cover": _attach_cover_view_fields(repo, updated, include_score=True)}
+        finally:
+            if not published:
+                # Only remove the unique directory owned by this failed attempt.
+                # Never unlink a path read from prior export/worker metadata.
+                shutil.rmtree(attempt_dir, ignore_errors=True)
 
     @router.get("/covers/{cover_id}/download")
     def api_v3_download_export(cover_id: str, version: int | None = Query(None)) -> FileResponse:
@@ -1386,8 +1530,11 @@ def register_v3_routes(
             eff_take_id = take_id.strip() or take.strip() or None
             project = repo.get_project(cov["project_id"]) or {}
             take_rec, take_phrase = _resolve_take_for_phrase(cov, project, phrase_id, eff_take_id)
-            _require_candidate(cov, take_rec, take_phrase)
-            p = str(take_rec.get("wav_path") or "")
+            _take_layers(cov, project, phrase_id, take_rec, take_phrase)
+            audition = take_rec.get("audition")
+            if audition:
+                _verify_take_integrity(audition)
+            p = str((audition or take_rec).get("wav_path") or "")
         else:
             raise HTTPException(status_code=400, detail=f"未知音频槽位: {slot}")
         if not p or not Path(p).is_file():

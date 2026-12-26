@@ -5,7 +5,7 @@ Routes ONLY flagged phrases via the Q07 decision table (`clean_local`, `rvc_retr
   - Zero invocations when no phrase is flagged.
   - Default 1 primary attempt per phrase; serial fallback attempt ONLY if primary fails/is rejected,
     the fallback has genuinely distinct evidence, and both per-phrase and per-cover attempt caps allow.
-  - Cross-restart attempt budget persistence via `prior_attempt_history` & `prior_attempts_used`.
+  - Pre-dispatch budget reservations, including failures/worker loss; compatible with prior attempt history and totals.
   - Structured attempt logs (`input_digest`, `method`, `elapsed_ms`, `status`, `rejection_reason`).
   - Strict preservation of user decisions (`existing_decisions`) and direct vocal A (read-only).
   - Deterministic OOM recovery (`release_vram()`) and cancellation short-circuiting.
@@ -16,8 +16,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import sqlite3
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,6 +41,72 @@ ProgressCallback = Callable[[str, float, str, str], None]
 
 DEFAULT_MAX_AUTO_ATTEMPTS_PER_PHRASE = 2
 DEFAULT_MAX_AUTO_ATTEMPTS_PER_COVER = 12
+
+
+class _BudgetWriteError(RuntimeError):
+    """A budget persistence error, not a failure that may resubmit a render."""
+
+
+class _AttemptBudget:
+    """Debit actual submissions, not results. A cover owns one candidates directory.
+
+    The orchestrator only persists returned results. Keep a small write-ahead
+    ledger here too: a killed worker cannot refund work already sent to SVS.
+    BEGIN IMMEDIATE makes checking and claiming the last slots one operation.
+    """
+
+    def __init__(self, directory: Path, history: dict, used: int, per_phrase: int, per_cover: int) -> None:
+        self.path = directory / ".auto-attempts.sqlite3"
+        self.history = history
+        self.used = max(0, used, sum(self.count(pid) for pid in history))
+        self.per_phrase = per_phrase
+        self.per_cover = per_cover
+        if self.path.exists():
+            with closing(sqlite3.connect(self.path)) as db, db:
+                self._sync(db)
+
+    def count(self, pid: str) -> int:
+        # A planning skip (e.g. an existing user decision) submits no work.
+        return sum(r.get("status") != "skipped" for r in self.history.get(pid, []))
+
+    def _sync(self, db: sqlite3.Connection) -> None:
+        db.execute("CREATE TABLE IF NOT EXISTS attempts (slot INTEGER PRIMARY KEY, pid TEXT NOT NULL, record TEXT NOT NULL)")
+        known = {r["budget_slot"]: r for rows in self.history.values() for r in rows if "budget_slot" in r}
+        for slot, pid, record in db.execute("SELECT slot, pid, record FROM attempts ORDER BY slot"):
+            self.used = max(self.used, slot)
+            if slot in known:
+                known[slot].update(json.loads(record))
+            else:
+                self.history.setdefault(pid, []).append(json.loads(record))
+        self.used = max(self.used, sum(self.count(pid) for pid in self.history))
+
+    def reserve(self, records: dict[str, dict]) -> dict[str, dict]:
+        reserved = {}
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._sync(db)
+            for pid, record in records.items():
+                if self.used >= self.per_cover or self.count(pid) >= self.per_phrase:
+                    continue
+                hist = self.history.setdefault(pid, [])
+                self.used += 1
+                row = dict(record, budget_slot=self.used, attempt_index=len(hist) + 1, status="submitted")
+                db.execute("INSERT INTO attempts VALUES (?, ?, ?)", (self.used, pid, json.dumps(row)))
+                hist.append(row)
+                reserved[pid] = row
+        return reserved
+
+    def finish(self, row: dict, **changes: Any) -> None:
+        # Change the original reservation, never append/charge a second attempt.
+        updated = dict(row, **changes)
+        try:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                changed = db.execute("UPDATE attempts SET record=? WHERE slot=?", (json.dumps(updated), row["budget_slot"]))
+                if changed.rowcount != 1:
+                    raise _BudgetWriteError("Automatic attempt reservation disappeared")
+        except sqlite3.Error as exc:
+            raise _BudgetWriteError("Could not finalize automatic attempt reservation") from exc
+        row.update(changes)
 
 
 def _build_span(wav_path: Path, start_sec: float, end_sec: float) -> dict[str, Any]:
@@ -184,9 +252,11 @@ def run_v3_local_refine_pipeline(
 
     # Q07 cross-restart budget persistence & user-decision preservation
     attempt_history: dict[str, list[dict[str, Any]]] = copy.deepcopy(payload.get("prior_attempt_history") or {})
-    auto_attempts_used = int(payload.get("prior_attempts_used") or 0)
     max_per_phrase = max(1, int(payload.get("max_auto_attempts_per_phrase") or DEFAULT_MAX_AUTO_ATTEMPTS_PER_PHRASE))
     max_per_cover = max(1, int(payload.get("max_auto_attempts_per_cover") or DEFAULT_MAX_AUTO_ATTEMPTS_PER_COVER))
+    budget = _AttemptBudget(
+        candidates_dir, attempt_history, int(payload.get("prior_attempts_used") or 0), max_per_phrase, max_per_cover
+    )
     existing_decisions = payload.get("existing_decisions") if isinstance(payload.get("existing_decisions"), dict) else {}
     cancel_flag_path = str(payload.get("cancel_flag_path") or "").strip()
     cancel_check = payload.get("cancel_check")
@@ -212,7 +282,7 @@ def run_v3_local_refine_pipeline(
             "diagnostics": diagnostics,
             "phrase_traces": {},
             "attempt_history": attempt_history,
-            "auto_attempts_used": auto_attempts_used,
+            "auto_attempts_used": budget.used,
             "cancelled": False,
             "direct_only_reason": "",
         }
@@ -237,7 +307,7 @@ def run_v3_local_refine_pipeline(
             "diagnostics": diagnostics,
             "phrase_traces": {},
             "attempt_history": attempt_history,
-            "auto_attempts_used": auto_attempts_used,
+            "auto_attempts_used": budget.used,
             "cancelled": False,
             "direct_only_reason": missing_msg,
         }
@@ -280,38 +350,13 @@ def run_v3_local_refine_pipeline(
         phrase_traces[pid] = tr
         return tr
 
-    def _record_attempt(
-        pid: str,
-        *,
-        method: str,
-        status: str,
-        input_digest: str = "",
-        elapsed_ms: float = 0.0,
-        take_id: str | None = None,
-        first_fault: str = "none",
-        reasons: list[str] | None = None,
-        rejection_reason: str = "",
-        source_tag: str = "lead_dry",
-        count_against_budget: bool = True,
-    ) -> None:
-        nonlocal auto_attempts_used
+    def _record_skip(pid: str, *, method: str, rejection_reason: str, first_fault: str = "none", reasons: list | None = None) -> None:
         hist = attempt_history.setdefault(pid, [])
-        hist.append(
-            {
-                "attempt_index": len(hist) + 1,
-                "take_id": take_id,
-                "method": method,
-                "source_tag": source_tag,
-                "input_digest": input_digest,
-                "elapsed_ms": round(float(elapsed_ms), 2),
-                "status": status,
-                "first_fault": first_fault,
-                "reasons": list(reasons or []),
-                "rejection_reason": rejection_reason,
-            }
-        )
-        if count_against_budget:
-            auto_attempts_used += 1
+        hist.append({
+            "attempt_index": len(hist) + 1, "take_id": None, "method": method, "source_tag": "lead_dry",
+            "input_digest": "", "elapsed_ms": 0.0, "status": "skipped", "first_fault": first_fault,
+            "reasons": list(reasons or []), "rejection_reason": rejection_reason,
+        })
 
     # Step 1: Plan primary + optional fallback routes and enforce user-decision & cap guards
     primary_groups: dict[str, list[dict[str, Any]]] = {}
@@ -329,19 +374,17 @@ def run_v3_local_refine_pipeline(
         if pid in existing_decisions:
             msg = "该句已有用户采用/保留决定，自动精修跳过且不改写用户决定"
             skipped_reasons[pid] = msg
-            _record_attempt(
+            _record_skip(
                 pid,
                 method="keep_user_decision",
-                status="skipped",
                 rejection_reason=msg,
-                count_against_budget=False,
             )
             continue
 
         # Q07: Enforce persisted per-phrase and per-cover attempt caps across restarts
-        prior_cnt = len(attempt_history.get(pid) or [])
-        if prior_cnt >= max_per_phrase or auto_attempts_used >= max_per_cover:
-            msg = f"已达到自动尝试上限（本句 {prior_cnt}/{max_per_phrase}，本任务 {auto_attempts_used}/{max_per_cover}），保留直出 A 待复核"
+        prior_cnt = budget.count(pid)
+        if prior_cnt >= max_per_phrase or budget.used >= max_per_cover:
+            msg = f"已达到自动尝试上限（本句 {prior_cnt}/{max_per_phrase}，本任务 {budget.used}/{max_per_cover}），保留直出 A 待复核"
             skipped_reasons[pid] = msg
             d["candidate_ready"] = False
             d["needs_review"] = True
@@ -363,14 +406,12 @@ def run_v3_local_refine_pipeline(
                     "pre_rvc_guide", reason="blocked_by_lyrics"
                 )
                 tr.update(localize_first_fault(tr))
-                _record_attempt(
+                _record_skip(
                     pid,
                     method=act,
-                    status="skipped",
                     first_fault="lyrics",
                     reasons=list(l_check.get("reasons") or ["lyrics_unconfirmed"]),
                     rejection_reason=str(l_check["message"]),
-                    count_against_budget=False,
                 )
                 continue
         if act == "keep_direct":
@@ -393,14 +434,9 @@ def run_v3_local_refine_pipeline(
     candidate_manifest: dict[str, dict[str, Any]] = {}
     cancelled = False
 
-    def _run_render_subset(act_name: str, sub_items: list[dict[str, Any]], batch_dir: Path) -> None:
+    def _run_render_subset(act_name: str, sub_items: list[dict[str, Any]], batch_dir: Path, slots: dict[str, dict]) -> None:
         pids = [str(d["phrase_id"]) for d in sub_items]
         t_start = time.perf_counter()
-        eff_preset_params = retry_params(preset) if act_name == "rvc_retry" else {
-            "index_rate": float(preset.get("index_rate", 0.70)),
-            "protect": float(preset.get("protect", 0.33)),
-            "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
-        }
         res = run_svs_render_pipeline(
             {
                 "score": score,
@@ -437,12 +473,6 @@ def run_v3_local_refine_pipeline(
         for d in sub_items:
             pid = str(d["phrase_id"])
             phrase_snap = copy.deepcopy(phrases_by_id.get(pid) or {})
-            src_tag = str(phrase_snap.get("source_tag") or "lead_dry")
-            eff_ref = str(phrase_snap.get("reference_vocal_override") or reference_vocal_path)
-            in_dig = _compute_attempt_input_digest(
-                phrase_snap, method=act_name, ref_path=eff_ref, params=eff_preset_params
-            )
-
             tr = phrase_traces.get(pid)
             if tr is not None and pid in svs_traces:
                 tr["checkpoints"].update((svs_traces[pid] or {}).get("checkpoints") or {})
@@ -460,16 +490,13 @@ def run_v3_local_refine_pipeline(
                     if chk:
                         tr["candidate_check"] = chk
                     tr.update(localize_first_fault(tr))
-                _record_attempt(
-                    pid,
-                    method=act_name,
+                budget.finish(
+                    slots[pid],
                     status="rejected",
-                    input_digest=in_dig,
-                    elapsed_ms=per_item_ms,
+                    elapsed_ms=round(per_item_ms, 2),
                     first_fault=str(chk.get("first_fault") or "pre_rvc_guide"),
                     reasons=list(chk.get("reasons") or ["render_skipped"]),
                     rejection_reason=rej_msg,
-                    source_tag=src_tag,
                 )
                 continue
 
@@ -490,16 +517,13 @@ def run_v3_local_refine_pipeline(
                 if tr is not None:
                     tr["candidate_check"] = chk
                     tr.update(localize_first_fault(tr))
-                _record_attempt(
-                    pid,
-                    method=act_name,
+                budget.finish(
+                    slots[pid],
                     status="rejected",
-                    input_digest=in_dig,
-                    elapsed_ms=per_item_ms,
+                    elapsed_ms=round(per_item_ms, 2),
                     first_fault="post_rvc",
                     reasons=["rvc_bypassed"],
                     rejection_reason=rej_msg,
-                    source_tag=src_tag,
                 )
                 continue
 
@@ -583,27 +607,24 @@ def run_v3_local_refine_pipeline(
                     "score_snapshot": phrase_snap,
                     "check_result": check_res,
                 }
+                if tr is not None:
+                    tr["take_id"] = take_id
+                    tr["candidate_check"] = check_res
+                    tr.update(localize_first_fault(tr))
+                budget.finish(
+                    slots[pid],
+                    status="accepted",
+                    elapsed_ms=round(per_item_ms, 2),
+                    take_id=take_id,
+                    first_fault="none",
+                    reasons=[],
+                    rejection_reason="",
+                )
                 # At most 1 current recommended B in candidate_manifest
                 candidate_manifest[pid] = enriched
                 skipped_reasons.pop(pid, None)
                 d["candidate_ready"] = True
                 d["needs_review"] = True
-                if tr is not None:
-                    tr["take_id"] = take_id
-                    tr["candidate_check"] = check_res
-                    tr.update(localize_first_fault(tr))
-                _record_attempt(
-                    pid,
-                    method=act_name,
-                    status="accepted",
-                    input_digest=in_dig,
-                    elapsed_ms=per_item_ms,
-                    take_id=take_id,
-                    first_fault="none",
-                    reasons=[],
-                    rejection_reason="",
-                    source_tag=src_tag,
-                )
             else:
                 d["candidate_ready"] = False
                 d["needs_review"] = True
@@ -612,17 +633,97 @@ def run_v3_local_refine_pipeline(
                 if tr is not None:
                     tr["candidate_check"] = check_res
                     tr.update(localize_first_fault(tr))
-                _record_attempt(
-                    pid,
-                    method=act_name,
+                budget.finish(
+                    slots[pid],
                     status="rejected",
-                    input_digest=in_dig,
-                    elapsed_ms=per_item_ms,
+                    elapsed_ms=round(per_item_ms, 2),
                     first_fault=str(check_res.get("first_fault") or "post_rvc"),
                     reasons=list(check_res.get("reasons") or [str(check_res.get("code") or "rejected")]),
                     rejection_reason=rej_msg,
-                    source_tag=src_tag,
                 )
+
+    def _dispatch(act: str, subset: list[dict[str, Any]], label: str, pct: float) -> list[dict[str, Any]]:
+        """Reserve at the same boundary for batches, isolated retries and fallback."""
+        nonlocal cancelled
+        if _is_cancelled():
+            cancelled = True
+            return []
+
+        # A phrase_id occurs once per submitted batch even if diagnostics contain duplicates.
+        by_id = {str(d["phrase_id"]): d for d in subset}
+        eligible = [pid for pid in by_id if budget.count(pid) < max_per_phrase]
+        params = retry_params(preset) if act == "rvc_retry" else {
+            "index_rate": float(preset.get("index_rate", 0.70)),
+            "protect": float(preset.get("protect", 0.33)),
+            "rms_mix_rate": float(preset.get("rms_mix_rate", 0.80)),
+        }
+        records = {}
+        for pid in eligible[:max(0, max_per_cover - budget.used)]:
+            phrase = phrases_by_id[pid]
+            ref = str(phrase.get("reference_vocal_override") or reference_vocal_path)
+            records[pid] = {
+                "method": act, "source_tag": str(phrase.get("source_tag") or "lead_dry"),
+                "input_digest": _compute_attempt_input_digest(phrase, method=act, ref_path=ref, params=params),
+                "elapsed_ms": 0.0, "take_id": None, "first_fault": "none",
+                "reasons": [], "rejection_reason": "",
+            }
+        batch_dir = candidates_dir / f"{label}_{uuid.uuid4().hex[:10]}"
+        if records:
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            if progress_cb:
+                progress_cb("local_refine", pct, f"生成 {len(records)} 句局部候选（模式: {act}）...", "info")
+            if _is_cancelled():
+                cancelled = True
+                return []
+        slots = budget.reserve(records) if records else {}
+        for pid, item in by_id.items():
+            if pid not in slots:
+                skipped_reasons.setdefault(
+                    pid, f"已达到自动尝试上限（本句 {budget.count(pid)}/{max_per_phrase}，"
+                    f"本任务 {budget.used}/{max_per_cover}），保留直出 A 待复核",
+                )
+                item.update(candidate_ready=False, needs_review=True)
+        if not slots:
+            return []
+
+        t0 = time.perf_counter()
+        try:
+            _run_render_subset(act, [by_id[pid] for pid in slots], batch_dir, slots)
+        except _BudgetWriteError:
+            # Persistence failure is not a rendering failure; never resubmit work for it.
+            raise
+        except Exception as exc:
+            is_oom = _is_oom_error(exc)
+            if is_oom:
+                try:
+                    release_vram()
+                except Exception:
+                    pass
+            fault = "oom" if is_oom else "render_error"
+            msg = f"显存不足（已释放显存并保留直出 A）: {exc}" if is_oom else f"候选生成失败（保留直出 A）: {exc}"
+            elapsed = round(1000.0 * (time.perf_counter() - t0) / len(slots), 2)
+            retry = []
+            for pid, slot in slots.items():
+                # An exception while validating a later item must not re-run an already finalized item.
+                if slot["status"] != "submitted":
+                    continue
+                item = by_id[pid]
+                item.update(candidate_ready=False, needs_review=True)
+                skipped_reasons[pid] = msg
+                tr = phrase_traces.get(pid)
+                if tr is not None:
+                    tr["candidate_check"] = {"ok": False, "code": fault, "message": msg}
+                    tr.update(localize_first_fault(tr))
+                budget.finish(
+                    slot, status="failed", elapsed_ms=elapsed, first_fault=fault,
+                    reasons=[fault], rejection_reason=msg,
+                )
+                if is_oom:
+                    oom_blocked_pids.add(pid)
+                elif len(slots) > 1:
+                    retry.append(item)
+            return retry
+        return []
 
     def _execute_action_groups(groups: dict[str, list[dict[str, Any]]], phase_label: str) -> None:
         nonlocal cancelled
@@ -634,112 +735,11 @@ def run_v3_local_refine_pipeline(
                     rem_pid = str(rem_d["phrase_id"])
                     skipped_reasons.setdefault(rem_pid, "任务已取消，未启动后续尝试")
                 break
-            # P1-02: Enforce per-phrase and per-cover attempt caps strictly (slice batch to remaining budget!)
-            remaining_cover_budget = max(0, max_per_cover - auto_attempts_used)
-            eligible_all = [
-                it
-                for it in items
-                if len(attempt_history.get(str(it["phrase_id"])) or []) < max_per_phrase
-            ]
-            eligible = eligible_all[:remaining_cover_budget]
-            over_budget = eligible_all[remaining_cover_budget:]
-            for rem_d in over_budget:
-                rem_pid = str(rem_d["phrase_id"])
-                prior_cnt = len(attempt_history.get(rem_pid) or [])
-                skipped_reasons.setdefault(
-                    rem_pid,
-                    f"已达到自动尝试上限（本句 {prior_cnt}/{max_per_phrase}，本任务 {auto_attempts_used}/{max_per_cover}），保留直出 A 待复核",
-                )
-                rem_d["candidate_ready"] = False
-                rem_d["needs_review"] = True
-            if not eligible:
-                continue
-
-            batch_attempt = f"{phase_label}_{uuid.uuid4().hex[:10]}"
-            batch_dir = candidates_dir / batch_attempt
-            batch_dir.mkdir(parents=True, exist_ok=True)
-            if progress_cb:
-                pct = 10.0 + 75.0 * (g_idx / total_groups)
-                progress_cb("local_refine", pct, f"批量生成 {len(eligible)} 句局部候选（模式: {act}）...", "info")
-
-            t0 = time.perf_counter()
-            try:
-                _run_render_subset(act, eligible, batch_dir)
-            except Exception as exc:
-                is_oom = _is_oom_error(exc)
-                if is_oom:
-                    try:
-                        release_vram()
-                    except Exception:
-                        pass
-                if len(eligible) > 1 and not is_oom:
-                    for item in eligible:
-                        if _is_cancelled():
-                            cancelled = True
-                            break
-                        pid = str(item["phrase_id"])
-                        prior_cnt = len(attempt_history.get(pid) or [])
-                        if prior_cnt >= max_per_phrase or auto_attempts_used >= max_per_cover:
-                            skipped_reasons.setdefault(
-                                pid,
-                                f"已达到自动尝试上限（本句 {prior_cnt}/{max_per_phrase}，本任务 {auto_attempts_used}/{max_per_cover}），保留直出 A 待复核",
-                            )
-                            item["candidate_ready"] = False
-                            item["needs_review"] = True
-                            continue
-                        iso_dir = candidates_dir / f"iso_{uuid.uuid4().hex[:10]}"
-                        iso_dir.mkdir(parents=True, exist_ok=True)
-                        t_iso = time.perf_counter()
-                        try:
-                            _run_render_subset(act, [item], iso_dir)
-                        except Exception as sub_exc:
-                            sub_oom = _is_oom_error(sub_exc)
-                            if sub_oom:
-                                oom_blocked_pids.add(pid)
-                                try:
-                                    release_vram()
-                                except Exception:
-                                    pass
-                            item["candidate_ready"] = False
-                            item["needs_review"] = True
-                            err_msg = f"显存不足（已释放显存并保留直出 A）: {sub_exc}" if sub_oom else f"候选生成失败（保留直出 A）: {sub_exc}"
-                            skipped_reasons[pid] = err_msg
-                            tr = phrase_traces.get(pid)
-                            if tr is not None:
-                                tr["candidate_check"] = {"ok": False, "code": "oom" if sub_oom else "render_error", "message": err_msg}
-                                tr.update(localize_first_fault(tr))
-                            _record_attempt(
-                                pid,
-                                method=act,
-                                status="failed",
-                                elapsed_ms=(time.perf_counter() - t_iso) * 1000.0,
-                                first_fault="oom" if sub_oom else "render_error",
-                                reasons=["oom" if sub_oom else "render_error"],
-                                rejection_reason=err_msg,
-                            )
-                else:
-                    elapsed_fail = (time.perf_counter() - t0) * 1000.0
-                    for d in eligible:
-                        pid = str(d["phrase_id"])
-                        if is_oom:
-                            oom_blocked_pids.add(pid)
-                        d["candidate_ready"] = False
-                        d["needs_review"] = True
-                        err_msg = f"显存不足（已释放显存并保留直出 A）: {exc}" if is_oom else f"候选生成失败（保留直出 A）: {exc}"
-                        skipped_reasons[pid] = err_msg
-                        tr = phrase_traces.get(pid)
-                        if tr is not None:
-                            tr["candidate_check"] = {"ok": False, "code": "oom" if is_oom else "render_error", "message": err_msg}
-                            tr.update(localize_first_fault(tr))
-                        _record_attempt(
-                            pid,
-                            method=act,
-                            status="failed",
-                            elapsed_ms=elapsed_fail / max(1, len(eligible)),
-                            first_fault="oom" if is_oom else "render_error",
-                            reasons=["oom" if is_oom else "render_error"],
-                            rejection_reason=err_msg,
-                        )
+            pct = 10.0 + 75.0 * (g_idx / total_groups)
+            for item in _dispatch(act, items, phase_label, pct):
+                if cancelled:
+                    break
+                _dispatch(act, [item], "iso", pct)
 
     # Pass 1: Primary attempts (batched by action type)
     _execute_action_groups(primary_groups, "auto")
@@ -756,7 +756,7 @@ def run_v3_local_refine_pipeline(
             fb_act = route.get("fallback")
             if not fb_act or fb_act == route.get("primary"):
                 continue
-            if len(attempt_history.get(pid) or []) >= max_per_phrase or auto_attempts_used >= max_per_cover:
+            if budget.count(pid) >= max_per_phrase or budget.used >= max_per_cover:
                 continue
             phrase = phrases_by_id.get(pid)
             if phrase is None:
@@ -780,7 +780,7 @@ def run_v3_local_refine_pipeline(
         progress_cb(
             "local_refine",
             100.0,
-            f"局部精修完成：生成 {len(candidate_manifest)} 个候选，跳过 {len(skipped_reasons)} 句（累计自动尝试 {auto_attempts_used} 次）",
+            f"局部精修完成：生成 {len(candidate_manifest)} 个候选，跳过 {len(skipped_reasons)} 句（累计自动尝试 {budget.used} 次）",
             "info",
         )
 
@@ -790,7 +790,7 @@ def run_v3_local_refine_pipeline(
         "diagnostics": diagnostics,
         "phrase_traces": phrase_traces,
         "attempt_history": attempt_history,
-        "auto_attempts_used": auto_attempts_used,
+        "auto_attempts_used": budget.used,
         "cancelled": cancelled,
         "direct_only_reason": "SoulX-Singer 权重未就绪，已保留完整直出 A" if soulx_missing_only else "",
     }

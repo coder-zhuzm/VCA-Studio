@@ -625,7 +625,7 @@ def run_three_way_eval(
         "## 盲听文件（严格 EBU R128 -16.0 ± 0.5 LUFS 且峰值 ≤ -1.0 dBFS 复测通过，答案见 eval_summary.json）",
         "",
         "| 盲听编号 | 文件名 | 时长 (s) | 实测 LUFS | 偏差 (dB) | 峰值 (dBFS) | 真峰值 (dBTP / 工具) | 错词/吞字 | 接缝 | 音色自然度 | 总体评价（更好/持平/更差） |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for code, info in blind_map.items():
         tp = info.get("true_peak_readback") or {}
@@ -688,6 +688,8 @@ def write_anonymous_blind_sheet(
         "seam_or_artifacts",
         "overall_verdict",
         "listener_notes",
+        "severe_dropout_observed",
+        "review_time_sec",
     ]
     with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.writer(fh)
@@ -699,12 +701,7 @@ def write_anonymous_blind_sheet(
                     code,
                     Path(str(info.get("blind_wav") or "")).name,
                     info.get("duration_sec", ""),
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
+                    *([""] * (len(headers) - 4)),
                 ]
             )
 
@@ -712,13 +709,14 @@ def write_anonymous_blind_sheet(
         f"# 匿名盲听空白评分表 · {sample_label}",
         "",
         "> 盲听规则：先盲听并填写听写文本，再核对确认歌词。本表已隐藏方法、模型、后端与本地绝对路径。",
+        "> 逐轨记录实际复核秒数与严重失声（有/无/未测）；错/漏/多字为零须填写 0。未知项留空，不当作无异常。",
         "",
-        "| 匿名编号 | 音频文件 | 时长 (s) | 听写文本 | 错/漏/多字 | 音高自然度 (1-5) | 接缝/异音 | 总体评价（更好/持平/更差/不可评） | 备注 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 匿名编号 | 音频文件 | 时长 (s) | 听写文本 | 错/漏/多字 | 音高自然度 (1-5) | 接缝/异音 | 总体评价（更好/持平/更差/不可评） | 备注 | 严重失声（有/无/未测） | 复核耗时 (s) |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for code, info in blind_map.items():
         fname = Path(str(info.get("blind_wav") or "")).name
-        lines.append(f"| `{code}` | `{fname}` | {info.get('duration_sec', '')} | | | | | | |")
+        lines.append(f"| `{code}` | `{fname}` | {info.get('duration_sec', '')} | | | | | | | | |")
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"csv": str(csv_path), "md": str(md_path)}
 
@@ -730,6 +728,35 @@ REQUIRED_Q12_SAFETY_CHECKS: tuple[str, ...] = (
     "unconfirmed_lyrics_auto_resung",
 )
 _VALID_Q12_SPLITS: frozenset[str] = frozenset({"holdout", "dev", "train", "calibration"})
+
+
+_Q12_RATED = ("better_than_a", "tied_with_a", "worse_than_a")
+_Q12_EVIDENCE = ("new_severe_dropout", "new_lyric_error", "review_time_increased")
+
+
+def _q12_text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _q12_flag(value: Any) -> bool | None:
+    """JSON booleans and their explicit CSV representations; blanks/unknowns are not negatives."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return {"true": True, "false": False, "1": True, "0": False}.get(_q12_text(value).casefold())
+
+
+def _q12_dimension(rec: dict[str, Any], aliases: tuple[str, ...], errors: list[str]) -> str:
+    # A sample label can already identify a single voice/model. Named dimensions distinguish
+    # the same clip evaluated with multiple voices or models; aliases cannot add extra votes.
+    raw_values = [rec[k] for k in aliases if rec.get(k) is not None]
+    values = {v.strip().casefold() for v in raw_values if isinstance(v, str) and v.strip()}
+    if any(not isinstance(v, str) for v in raw_values) or len(values) > 1:
+        errors.append(aliases[0])
+        return ""
+    return next(iter(values), "")
+
 
 
 def aggregate_q12_release_gate(
@@ -744,7 +771,15 @@ def aggregate_q12_release_gate(
         integers; missing/invalid checks or any non-zero violation stops release immediately.
       - Record integrity gate: every record must declare non-empty `sample_id`, non-empty `scenario`
         (not `unspecified`), explicit `split` (never defaulting missing split to `holdout`), and valid `verdict`.
-      - Always reports valid denominator alongside total attempted (never hides failures/fallbacks).
+      - One vote per (scenario, sample_id, timbre_id/voice_id, model_id); when IDs are omitted,
+        sample_id must identify a single voice/model evaluation. Replays do not add votes;
+        conflicting observations or splits for the same unit block the scenario.
+      - To recommend enable, every holdout attempt needs explicit new_severe_dropout,
+        new_lyric_error and review_time_increased, relative to direct A after unblinding.
+        Derive these from actual observations (including per-track review_time_sec on the blind
+        sheet); unknown is not False, even for non-rateable outcomes. Known regressions may
+        still justify manual-only without the remaining observations.
+      - Reports submitted rows, duplicates, unique attempts, and the rateable denominator.
       - Recommends enabling a scenario ONLY when holdout valid controls exist, improvements > regressions,
         zero new severe dropouts or lyric errors, and review time did not increase.
     """
@@ -767,85 +802,104 @@ def aggregate_q12_release_gate(
     safety_complete = len(missing_safety_checks) == 0
     safety_passed = safety_complete and len(safety_violations) == 0
 
-    outcome_counts = {
-        "better_than_a": 0,
-        "tied_with_a": 0,
-        "worse_than_a": 0,
-        "unrateable": 0,
-        "not_generated": 0,
-        "fallback_to_a": 0,
-    }
+    outcome_counts = dict.fromkeys((*_Q12_RATED, "unrateable", "not_generated", "fallback_to_a"), 0)
     failures: list[dict[str, Any]] = []
     invalid_records: list[dict[str, Any]] = []
+    duplicate_records: list[dict[str, Any]] = []
+    incomplete_evidence: list[dict[str, Any]] = []
     by_scenario: dict[str, list[dict[str, Any]]] = {}
     invalid_scenarios: set[str] = set()
+    units: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    attempts: dict[str, int] = {}
+    clip_units: dict[tuple[str, str], list[tuple[str, str, str, str]]] = {}
 
-    for idx, rec in enumerate(records):
-        sample_id = str(rec.get("sample_id") or "").strip() if isinstance(rec, dict) else ""
-        scenario = str(rec.get("scenario") or "").strip() if isinstance(rec, dict) else ""
-        split_raw = str(rec.get("split") or "").strip().lower() if isinstance(rec, dict) else ""
-        verdict_raw = str(rec.get("verdict") or "").strip() if isinstance(rec, dict) else ""
+    for idx, raw in enumerate(records):
+        rec = raw if isinstance(raw, dict) else {}
+        sample_id = _q12_text(rec.get("sample_id"))
+        scenario = _q12_text(rec.get("scenario")).casefold() or "unspecified"
+        split = _q12_text(rec.get("split")).casefold()
+        verdict = _q12_text(rec.get("verdict")).casefold()
+        errors = [key for key, ok in (
+            ("sample_id", sample_id), ("scenario", scenario != "unspecified"),
+            ("split", split in _VALID_Q12_SPLITS), ("verdict", verdict in outcome_counts)
+        ) if not ok]
+        timbre = _q12_dimension(rec, ("timbre_id", "voice_id", "timbre", "voice"), errors)
+        model = _q12_dimension(rec, ("model_id", "rvc_model_id", "model"), errors)
+        info = {"index": idx, "sample_id": sample_id, "scenario": scenario, "timbre_id": timbre, "model_id": model}
+        by_scenario.setdefault(scenario, [])
+        attempts[scenario] = attempts.get(scenario, 0) + 1
+        if errors:
+            invalid_scenarios.add(scenario)
+            invalid_records.append({**info, "missing_or_invalid_fields": errors})
+            outcome_counts["unrateable"] += 1
+            continue
 
-        missing_fields: list[str] = []
-        if not isinstance(rec, dict):
-            missing_fields.append("record_not_dict")
-        else:
-            if not sample_id:
-                missing_fields.append("sample_id")
-            if not scenario or scenario.lower() == "unspecified":
-                missing_fields.append("scenario")
-            if not split_raw or split_raw not in _VALID_Q12_SPLITS:
-                missing_fields.append("split")
-            if not verdict_raw or verdict_raw not in outcome_counts:
-                missing_fields.append("verdict")
+        key = (scenario, sample_id.casefold(), timbre, model)
+        evidence = {k: _q12_flag(rec.get(k)) for k in _Q12_EVIDENCE}
+        observation = (split, verdict, *evidence.values())
+        if key in units:
+            first = units[key]
+            conflict = observation != first["observation"]
+            duplicate_records.append({**info, "first_index": first["index"], "conflict": conflict})
+            attempts[scenario] -= 1
+            if conflict:
+                first["conflict"] = True
+                invalid_scenarios.add(scenario)
+                invalid_records.append({**info, "missing_or_invalid_fields": ["conflicting_duplicate"]})
+            continue
+        clip_units.setdefault(key[:2], []).append(key)
+        units[key] = {
+            **info, **evidence, "split": split, "verdict": verdict, "observation": observation,
+            "conflict": False, "reason": str(rec.get("failure_reason") or rec.get("notes") or verdict),
+        }
 
-        eff_scenario = scenario or "unspecified"
-        eff_verdict = verdict_raw if verdict_raw in outcome_counts else "unrateable"
-        outcome_counts[eff_verdict] += 1
-        by_scenario.setdefault(eff_scenario, []).append(
-            rec if isinstance(rec, dict) else {"verdict": eff_verdict, "split": ""}
-        )
+    # Dropping a dimension on a replay must not manufacture a new, unidentified voice/model.
+    # Distinct named voices/models are still independent comparisons of the same clip.
+    for keys in clip_units.values():
+        for pos, left in enumerate(keys):
+            for right in keys[pos + 1:]:
+                if not all(a == b or not a or not b for a, b in zip(left[2:], right[2:])):
+                    continue
+                for key in (left, right):
+                    units[key]["conflict"] = True
+                invalid_scenarios.add(left[0])
+                invalid_records.append({
+                    "index": units[right]["index"], "first_index": units[left]["index"],
+                    "sample_id": units[right]["sample_id"], "scenario": left[0],
+                    "missing_or_invalid_fields": ["ambiguous_voice_or_model_identity"],
+                })
 
-        if missing_fields:
-            invalid_scenarios.add(eff_scenario)
-            invalid_records.append(
-                {
-                    "index": idx,
-                    "sample_id": sample_id,
-                    "scenario": eff_scenario,
-                    "missing_or_invalid_fields": missing_fields,
-                }
-            )
+    for row in units.values():
+        if row["conflict"]:
+            outcome_counts["unrateable"] += 1
+            continue
+        verdict = row["verdict"]
+        outcome_counts[verdict] += 1
+        by_scenario[row["scenario"]].append(row)
+        if row["split"] == "holdout":
+            unknown = [key for key in _Q12_EVIDENCE if row[key] is None]
+            if unknown:
+                info = {k: row[k] for k in ("index", "sample_id", "scenario", "timbre_id", "model_id")}
+                incomplete_evidence.append({**info, "missing_or_invalid_fields": unknown})
+        if verdict in ("worse_than_a", "not_generated", "unrateable", "fallback_to_a") or any(row[k] is True for k in _Q12_EVIDENCE):
+            failures.append({k: row[k] for k in ("sample_id", "scenario", "timbre_id", "model_id", "verdict", "reason")})
 
-        if isinstance(rec, dict) and (
-            eff_verdict in ("worse_than_a", "not_generated", "unrateable")
-            or rec.get("new_severe_dropout")
-            or rec.get("new_lyric_error")
-        ):
-            failures.append(
-                {
-                    "sample_id": sample_id,
-                    "scenario": eff_scenario,
-                    "verdict": eff_verdict,
-                    "reason": str(rec.get("failure_reason") or rec.get("notes") or eff_verdict),
-                }
-            )
-
-    valid_denominator = (
-        outcome_counts["better_than_a"]
-        + outcome_counts["tied_with_a"]
-        + outcome_counts["worse_than_a"]
-    )
+    valid_denominator = sum(outcome_counts[key] for key in _Q12_RATED)
+    incomplete_scenarios = {row["scenario"] for row in incomplete_evidence}
     release_matrix: dict[str, dict[str, Any]] = {}
     for scenario, items in sorted(by_scenario.items()):
-        holdout = [x for x in items if str(x.get("split") or "").strip().lower() == "holdout"]
+        holdout = [x for x in items if x["split"] == "holdout"]
         h_better = sum(1 for x in holdout if x.get("verdict") == "better_than_a")
         h_tied = sum(1 for x in holdout if x.get("verdict") == "tied_with_a")
         h_worse = sum(1 for x in holdout if x.get("verdict") == "worse_than_a")
         h_valid = h_better + h_tied + h_worse
-        severe_dropout = any(bool(x.get("new_severe_dropout")) for x in holdout)
-        lyric_err = any(bool(x.get("new_lyric_error")) for x in holdout)
-        review_slower = any(bool(x.get("review_time_increased")) for x in holdout)
+
+        def observed(key: str) -> bool | None:
+            if any(x[key] is True for x in holdout):
+                return True
+            return False if holdout and all(x[key] is False for x in holdout) else None
+
+        severe_dropout, lyric_err, review_slower = (observed(k) for k in _Q12_EVIDENCE)
 
         if safety_violations:
             decision = "blocked_safety_violation"
@@ -857,11 +911,13 @@ def aggregate_q12_release_gate(
             decision = "blocked_insufficient_evidence"
         elif severe_dropout or lyric_err or review_slower or h_better <= h_worse:
             decision = "keep_manual_only"
+        elif scenario in incomplete_scenarios:
+            decision = "blocked_insufficient_evidence"
         else:
             decision = "recommend_enable"
 
         release_matrix[scenario] = {
-            "total_records": len(items),
+            "total_records": attempts[scenario],
             "holdout_valid_denominator": h_valid,
             "holdout_better": h_better,
             "holdout_tied": h_tied,
@@ -889,7 +945,10 @@ def aggregate_q12_release_gate(
         "safety_checks": safety,
         "missing_safety_checks": missing_safety_checks,
         "safety_violations": safety_violations,
-        "total_attempted": len(records),
+        "submitted_records": len(records),
+        "total_attempted": sum(attempts.values()),
+        "duplicate_records": duplicate_records,
+        "incomplete_evidence": incomplete_evidence,
         "valid_denominator": valid_denominator,
         "invalid_records": invalid_records,
         "outcomes": outcome_counts,
