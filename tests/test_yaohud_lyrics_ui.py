@@ -63,6 +63,8 @@ def workspace(browser):
                                   "singer": "歌手样本", "album": "回归专辑", "duration": 66,
                                   "match_reasons": ["歌手一致"]}]
             elif p == "/api/lyrics/fetch":
+                if state.get("fetch_status"):
+                    return route.fulfill(status=state["fetch_status"], json={"detail": "do-not-echo-private-value"})
                 data.update(mid="opaque/a:1", source="kw", lrc_text=SYNTHETIC, line_count=2)
             elif p == "/api/projects":
                 data["projects"] = [project]
@@ -190,3 +192,16 @@ def test_explicit_id_preview(workspace, source):
     page.get_by_label("歌词预览").wait_for()
     assert state["log"] == [("/api/lyrics/fetch", {"source": [source], "mid": ["local_test-ID"]})]
     assert editor.input_value() == "保留人工输入"
+
+def test_rejects_stale_candidate_without_echoing_error_or_replacing_draft(workspace):
+    page, state = workspace
+    state["fetch_status"] = 409
+    editor = open_lookup(page, "V3")
+    editor.fill("保留当前输入")
+    page.get_by_label("歌名", exact=True).fill("样本")
+    page.get_by_role("button", name="搜索", exact=True).click()
+    page.get_by_role("button", name="预览歌词").click()
+    page.get_by_text("候选已过期或曲目版本已变化", exact=False).wait_for()
+    assert page.get_by_role("button", name="预览歌词").count() == 0
+    assert editor.input_value() == "保留当前输入"
+    assert "do-not-echo-private-value" not in page.locator("body").inner_text()

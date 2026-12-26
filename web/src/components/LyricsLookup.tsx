@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { v2Api, type AppSettingsInfo, type LyricSongCandidate, type LyricSource, type LyricFetchSource } from '../api/v2'
+import { ApiRequestError, v2Api, type AppSettingsInfo, type LyricSongCandidate, type LyricSource, type LyricFetchSource } from '../api/v2'
 import './lyricsLookup.css'
 
 const sourceNames: Record<LyricSource, string> = { qq: 'QQ音乐', wy: '网易云音乐', kw: '酷我音乐' }
@@ -122,6 +122,16 @@ export function LyricsLookup({ currentText, onApply, seed = '', duration, offlin
     }
     return invalidate
   }, [online])
+  const safeFailure: Record<number, string> = {
+    400: '请检查本机密钥与查询条件，再试一次。',
+    401: '密钥未获认可，请在本机重新配置。',
+    403: '该密钥没有此平台的接口权限，可换平台或导入本地歌词。',
+    409: '候选已过期或曲目版本已变化，请重新搜索并核对版本。',
+    422: '缺少可核验的曲目标识或时间轴歌词，请换一个版本或导入本地歌词。',
+    429: '查询过于频繁，请稍后再试。',
+    503: '在线搜词不可用，请检查本机离线设置，或导入本地歌词。',
+    504: '歌词服务超时，请稍后重试或换平台。',
+  }
   const run = async (task: (signal: AbortSignal) => Promise<void>) => {
     if (!online) return
     invalidate()
@@ -130,9 +140,13 @@ export function LyricsLookup({ currentText, onApply, seed = '', duration, offlin
     pending.current = controller
     setBusy(true); setInfo(''); setPreview(null)
     try { await task(controller.signal) }
-    catch {
+    catch (error) {
       // Never echo provider bodies, request URLs or credentials into the UI.
-      if (!controller.signal.aborted) setInfo('请求失败。请检查网络、平台和会员密钥，或导入本地歌词。')
+      if (!controller.signal.aborted) {
+        const status = error instanceof ApiRequestError ? error.status : 0
+        if (status === 409) setSongs([])
+        setInfo(safeFailure[status] ?? '请求失败。请检查网络、平台和会员密钥，或导入本地歌词。')
+      }
     } finally {
       if (generation.current === id) { setBusy(false); pending.current = null }
     }
